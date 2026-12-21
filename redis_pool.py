@@ -1,12 +1,12 @@
 """
-مدیریت متمرکز استخر چنداکانتی Upstash Redis (REST API)
-ویژگی‌ها:
-- تفکیک اکانت اصلی (داده‌های حیاتی مثل کاربران و سهمیه) از استخر کش‌ها
-- توزیع ثابت (Consistent Hash Sharding با blake2b) روی اکانت‌های اضافه
-- سوییچ خودکار (Auto-Failover) با مدارقطع‌کن (Cooldown) در صورت اتمام سقف ۵۰۰ هزار دستور یا خطای شبکه
-- کش لایه اول در RAM (LRU) برای به صفر رساندن دستورات تکراری Redis
-- جداسازی کلیدهای file_id بر اساس برچسب هر ربات (bot_tag) جهت جلوگیری از خطای wrong file identifier
-- اشتراک‌گذاری کلیدهای متادیتا (کپشن، نام موزیک و نتیجه تشخیص Shazam) بین هر دو ربات
+لایه مدیریت استخر چنداکانتی Upstash Redis (از طریق REST API) همراه با کش لایه اول در RAM.
+
+مسئولیت‌ها:
+1. یکسان‌سازی لینک‌های سوشال و نام آهنگ‌ها برای جلوگیری از تکرار در کش.
+2. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core).
+3. پخش هوشمند کش‌های پرمصرف روی استخر اکانت‌های اضافه با SHA-256 Hash Sharding.
+4. جابه‌جایی خودکار (Auto-Failover) در صورت پر شدن سقف ۵۰۰ هزار دستور ماهانه یا خطای شبکه.
+5. جداسازی کامل file_id هر ربات (dl در برابر main) و اشتراک‌گذاری کپشن، متادیتا و کانال پل.
 """
 
 from __future__ import annotations
@@ -19,737 +19,798 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
-import config
-from config import RedisAccount
-
-logger = logging.getLogger("octa_dl.redis")
-
-# پارامترهای ردیابی/اضافی که روی محتوای اصلی پست اثری ندارند و برای یکسان‌سازی کلید کش حذف می‌شوند
-_TRACKING_PARAMS: Set[str] = {
-    "igsh",
-    "igshid",
-    "fqnt",
-    "fbclid",
-    "gclid",
-    "si",
-    "ref",
-    "ref_src",
-    "ref_url",
-    "s",
-    "context",
-    "share_id",
-    "sender_device",
-    "is_from_webapp",
-    "is_copy_url",
-    "web_id",
-    "feature",
-    "app",
-}
-
-# عبارت‌هایی که نشان‌دهنده اتمام سهمیه دستورات ماهانه/روزانه یا Rate Limit در Upstash هستند
-_QUOTA_ERROR_MARKERS: Tuple[str, ...] = (
-    "max requests limit",
-    "limit exceeded",
-    "daily request limit",
-    "monthly request limit",
-    "too many requests",
-    "rate limit",
-    "quota",
+from config import (
+    ADMIN_USER_ID,
+    BOT_CACHE_TAG,
+    CORE_REDIS_ACCOUNT,
+    DAILY_DOWNLOAD_LIMIT,
+    DAILY_RECOGNIZE_LIMIT,
+    EXTRA_REDIS_ACCOUNTS,
+    MUSIC_CACHE_TTL_SECONDS,
+    RAM_CACHE_MAX_ITEMS,
+    SOCIAL_CACHE_TTL_SECONDS,
+    RedisAccount,
 )
 
-# مدت استراحت اکانت در انواع مختلف خطا (ثانیه)
-_COOLDOWN_QUOTA_SECONDS = 1800    # ۳۰ دقیقه برای اتمام سهمیه
-_COOLDOWN_AUTH_SECONDS = 3600     # ۶۰ دقیقه برای خطای توکن/احراز هویت
-_COOLDOWN_TRANSIENT_SECONDS = 60  # ۶۰ ثانیه برای خطای موقت شبکه یا 5xx
+log = logging.getLogger("octa.redis_pool")
+
+# ساعت رسمی ایران (+03:30) جهت صفر شدن دقیق سهمیه‌ها در نیمه‌شب تهران
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+# کلیدواژه‌های خطای اتمام سقف Upstash یا محدودیت نرخ درخواست
+QUOTA_HINTS: Tuple[str, ...] = (
+    "max requests",
+    "limit exceeded",
+    "daily request",
+    "monthly request",
+    "max daily",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "over limit",
+    "readonly",
+)
+
+# پارامترهای ردیابی و تبلیغاتی که قبل از هش کردن لینک پاک می‌شوند
+NOISE_QUERY_KEYS: Set[str] = {
+    "fbclid", "gclid", "dclid", "msclkid", "igsh", "igshid", "fqnt",
+    "si", "feature", "ref", "ref_src", "ref_url", "s", "is_from_webapp",
+    "sender_device", "sender_web_id", "_t", "_r", "img_index",
+    "share_id", "share_app_id", "u_code", "timestamp", "checksum",
+}
+
+# نقشه دامنه‌های معادل و میرورها برای تبدیل به دامنه مرجع واحد
+INSTAGRAM_ALIASES: Set[str] = {
+    "instagram.com", "instagr.am",
+    "ddinstagram.com", "d.ddinstagram.com",
+    "kkinstagram.com", "d.kkinstagram.com",
+    "vxinstagram.com", "eeinstagram.com",
+}
+X_ALIASES: Set[str] = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"}
+
+# زمان‌های استراحت اکانت معیوب (ثانیه)
+COOLDOWN_QUOTA_SEC = 3600.0
+COOLDOWN_NET_MIN_SEC = 40.0
+COOLDOWN_NET_MAX_SEC = 600.0
 
 
-# =========================
-# یکسان‌سازی URL و تولید کلید هش ثابت
-# =========================
+# =========================================================
+# ۱. ابزارهای نرمال‌سازی متن و لینک (تولید کلیدهای یکتا)
+# =========================================================
 
-def normalize_url(url: str) -> str:
-    """
-    یکسان‌سازی لینک شبکه‌های اجتماعی تا لینک‌های هم‌محتوا با پارامترهای ردیابی متفاوت
-    به یک کلید کش مشترک تبدیل شوند.
-    """
-    raw = (url or "").strip()
+def normalize_persian_text(raw: str) -> str:
+    """یکدست‌سازی حروف فارسی/عربی، حذف اعراب و نشانه‌گذاری برای تطبیق دقیق نام آهنگ."""
     if not raw:
         return ""
+    text = (
+        raw.strip()
+        .lower()
+        .replace("\u200c", " ")
+        .replace("ي", "ی")
+        .replace("ى", "ی")
+        .replace("ك", "ک")
+        .replace("ۀ", "ه")
+        .replace("ة", "ه")
+    )
+    text = re.sub(r"[\u064b-\u065f\u0670]", "", text)
+    text = re.sub(r"[^\w\s\u0600-\u06ff]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
-    if not raw.startswith(("http://", "https://")):
-        raw = f"https://{raw}"
 
-    parts = urlsplit(raw)
-    host = (parts.netloc or "").lower().strip()
-    # حذف www و m از ابتدای دامنه
-    for prefix in ("www.", "m.", "mobile."):
-        if host.startswith(prefix):
-            host = host[len(prefix):]
+def normalize_social_url(raw_url: str) -> str:
+    """پاک‌سازی لینک شبکه اجتماعی تا نسخه‌های مختلف یک پست واحد، هش کاملاً یکسانی بسازند."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
 
-    # نگاشت دامنه‌های هم‌ارز به دامنه اصلی
-    if host in {"instagr.am", "ddinstagram.com", "d.ddinstagram.com", "kkinstagram.com", "d.kkinstagram.com"}:
-        host = "instagram.com"
-    elif host in {"twitter.com", "vxtwitter.com", "fxtwitter.com"}:
-        host = "x.com"
-    elif host in {"vxtiktok.com", "tnktok.com"}:
-        host = "tiktok.com"
-
+    parts = urlparse(cleaned)
+    host = (parts.hostname or "").lower()
     path = re.sub(r"/{2,}", "/", parts.path or "/")
-    if len(path) > 1 and path.endswith("/"):
-        path = path[:-1]
 
-    # یکسان‌سازی مسیر /reels/CODE اینستاگرام به /reel/CODE
-    if host == "instagram.com":
-        path = re.sub(r"^/reels/([^/]+)$", r"/reel/\1", path)
+    for sub in ("www.", "m.", "mobile."):
+        if host.startswith(sub):
+            host = host[len(sub):]
 
-    # تبدیل youtu.be/ID و youtube.com/shorts/ID به قالب استاندارد (برای کلید کش)
-    query_pairs = parse_qsl(parts.query, keep_blank_values=False)
-    filtered_query = [
+    if host in INSTAGRAM_ALIASES:
+        host = "instagram.com"
+        path = re.sub(r"^/reels/", "/reel/", path)
+        if len(path) > 1 and not path.endswith("/"):
+            path = f"{path}/"
+    elif host in X_ALIASES:
+        host = "x.com"
+        path = path.rstrip("/")
+    elif host == "youtu.be":
+        video_id = path.strip("/").split("/")[0]
+        if video_id:
+            return f"https://youtube.com/watch?v={video_id}"
+    elif host in {"youtube.com", "music.youtube.com"}:
+        host = "youtube.com"
+        if path.startswith("/shorts/"):
+            short_id = path.split("/shorts/", 1)[1].strip("/").split("/")[0]
+            if short_id:
+                return f"https://youtube.com/shorts/{short_id}"
+        query_map = dict(parse_qsl(parts.query, keep_blank_values=False))
+        if query_map.get("v"):
+            return f"https://youtube.com/watch?v={query_map['v']}"
+
+    filtered_query = sorted(
         (k, v)
-        for k, v in query_pairs
-        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
-    ]
+        for k, v in parse_qsl(parts.query, keep_blank_values=False)
+        if k.lower() not in NOISE_QUERY_KEYS and not k.lower().startswith("utm_")
+    )
 
-    if host == "youtu.be" and len(path) > 1:
-        vid_id = path.lstrip("/").split("/")[0]
-        if vid_id:
-            host = "youtube.com"
-            path = "/watch"
-            filtered_query = [("v", vid_id)]
-    elif host == "youtube.com":
-        m_shorts = re.match(r"^/shorts/([A-Za-z0-9_-]+)$", path)
-        if m_shorts:
-            path = "/watch"
-            filtered_query = [("v", m_shorts.group(1))]
-        else:
-            # در لینک‌های یوتیوب فقط پارامتر v نگه داشته می‌شود
-            filtered_query = [(k, v) for k, v in filtered_query if k in {"v"}]
-    elif host == "instagram.com":
-        # در پست‌های اینستاگرام فقط img_index (در صورت وجود) ممکن است اهمیت داشته باشد
-        filtered_query = [(k, v) for k, v in filtered_query if k in {"img_index"}]
+    if host != "instagram.com" and len(path) > 1:
+        path = path.rstrip("/")
 
-    filtered_query.sort(key=lambda kv: (kv[0], kv[1]))
-    clean_query = urlencode(filtered_query)
-
-    return urlunsplit(("https", host, path, clean_query, ""))
+    return urlunparse(("https", host, path, "", urlencode(filtered_query), ""))
 
 
-def hash_url(url: str) -> str:
-    """تولید هش کوتاه و قطعی (۲۰ کاراکتر هگز) از لینک یکسان‌شده."""
-    canonical = normalize_url(url)
+def compute_url_hash(raw_url: str) -> str:
+    """هش قطعی ۲۰ کاراکتری از لینک تمیزشده (مناسب کلید Redis و callback_data)."""
+    canonical = normalize_social_url(raw_url)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
 
 
-def hash_track(track_key: str) -> str:
-    """تولید هش کوتاه و قطعی برای نام/شناسه موزیک."""
-    norm = re.sub(r"\s+", " ", (track_key or "").strip().lower())
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:20]
+def compute_track_hash(artist: str, title: str) -> str:
+    """هش قطعی ۱۶ کاراکتری از نام خواننده و آهنگ."""
+    seed = f"{normalize_persian_text(artist)}|{normalize_persian_text(title)}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
-def normalize_bot_tag(bot_tag: Optional[str]) -> str:
-    """پاک‌سازی برچسب ربات برای استفاده امن در کلیدهای Redis."""
-    raw = (bot_tag or config.BOT_CACHE_TAG or "dl").strip().lower()
-    cleaned = re.sub(r"[^a-z0-9_-]", "", raw)[:16]
-    return cleaned or "dl"
+def today_tehran_str() -> str:
+    """برگرداندن تاریخ جاری به وقت تهران (YYYY-MM-DD)."""
+    return datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d")
 
 
-def _stable_shard_index(key: str, pool_size: int) -> int:
-    """
-    محاسبه اندیس ثابت شارد با blake2b (برخلاف تابع hash داخلی پایتون،
-    پس از ری‌استارت کانتینر هیچ‌وقت تغییر نمی‌کند).
-    """
-    if pool_size <= 1:
-        return 0
-    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
-    return int.from_bytes(digest, "big") % pool_size
+# =========================================================
+# ۲. کش لایه اول در RAM با سیاست LRU و انقضا
+# =========================================================
 
+class MemoryCache:
+    """جلوگیری از ارسال درخواست‌های تکراری به Upstash جهت حفظ سهمیه ۵۰۰ هزار دستور ماهانه."""
 
-def _mask_url(url: str) -> str:
-    """مخفی‌سازی بخشی از دامنه برای نمایش امن در لاگ و /debug."""
-    try:
-        parts = urlsplit(url)
-        host = parts.netloc
-        if len(host) > 12:
-            host = f"{host[:6]}***{host[-10:]}"
-        return f"{parts.scheme}://{host}"
-    except Exception:
-        return "***"
+    def __init__(self, capacity: int) -> None:
+        self._capacity = max(50, capacity)
+        self._store: OrderedDict[str, Tuple[str, float]] = OrderedDict()
 
-
-# =========================
-# کش لایه اول در RAM (LRU با انقضا)
-# =========================
-
-class _RamLRUCache:
-    """کش سریع در حافظه رم (مقدارها به‌صورت رشته ذخیره می‌شوند تا از تغییر ناخواسته جلوگیری شود)."""
-
-    def __init__(self, max_items: int = 500) -> None:
-        self._max_items = max(50, max_items)
-        self._data: OrderedDict[str, Tuple[float, str]] = OrderedDict()
-        self.hits: int = 0
-        self.misses: int = 0
-
-    def get(self, key: str) -> Optional[str]:
-        item = self._data.get(key)
-        if item is None:
-            self.misses += 1
+    def read(self, key: str) -> Optional[str]:
+        entry = self._store.get(key)
+        if entry is None:
             return None
-        expires_at, value = item
-        if expires_at > 0 and time.monotonic() > expires_at:
-            self._data.pop(key, None)
-            self.misses += 1
+        val, expires_at = entry
+        if expires_at and time.monotonic() >= expires_at:
+            self._store.pop(key, None)
             return None
-        self._data.move_to_end(key)
-        self.hits += 1
-        return value
+        self._store.move_to_end(key)
+        return val
 
-    def set(self, key: str, value: str, ttl: Optional[int] = None) -> None:
-        expires_at = (time.monotonic() + ttl) if (ttl and ttl > 0) else 0.0
-        self._data[key] = (expires_at, value)
-        self._data.move_to_end(key)
-        while len(self._data) > self._max_items:
-            self._data.popitem(last=False)
+    def write(self, key: str, value: str, ttl_sec: float = 300.0) -> None:
+        if not isinstance(value, str):
+            return
+        expires_at = (time.monotonic() + ttl_sec) if ttl_sec > 0 else 0.0
+        self._store[key] = (value, expires_at)
+        self._store.move_to_end(key)
+        self._evict_if_full()
 
-    def delete(self, key: str) -> None:
-        self._data.pop(key, None)
+    def remove(self, key: str) -> None:
+        self._store.pop(key, None)
 
-    def stats(self) -> Dict[str, int]:
-        return {
-            "items": len(self._data),
-            "max_items": self._max_items,
-            "hits": self.hits,
-            "misses": self.misses,
-        }
+    def count(self) -> int:
+        return len(self._store)
+
+    def _evict_if_full(self) -> None:
+        now = time.monotonic()
+        while len(self._store) > self._capacity:
+            first_key, (_, exp) = next(iter(self._store.items()))
+            if exp and now >= exp:
+                self._store.pop(first_key, None)
+            else:
+                self._store.popitem(last=False)
 
 
-# =========================
-# وضعیت سلامت هر اکانت Redis
-# =========================
+# =========================================================
+# ۳. وضعیت سلامت و آمار لحظه‌ای هر نود Upstash
+# =========================================================
 
 @dataclass
-class _AccountState:
+class RedisNode:
     account: RedisAccount
     ok_count: int = 0
     err_count: int = 0
-    cooldown_until: float = 0.0
-    quota_exhausted: bool = False
-    last_error: str = ""
-    last_latency_ms: float = 0.0
+    quota_trips: int = 0
+    fail_streak: int = 0
+    blocked_until: float = 0.0
+    last_err: str = ""
+    last_ms: float = 0.0
 
-    def is_available(self) -> bool:
-        return time.monotonic() >= self.cooldown_until
+    @property
+    def is_blocked(self) -> bool:
+        return time.monotonic() < self.blocked_until
 
-    def mark_ok(self, latency_ms: float) -> None:
+    @property
+    def host_label(self) -> str:
+        try:
+            return urlparse(self.account.url).hostname or "unknown"
+        except Exception:
+            return "unknown"
+
+    def record_ok(self, elapsed_ms: float) -> None:
         self.ok_count += 1
-        self.last_latency_ms = round(latency_ms, 1)
-        if self.quota_exhausted:
-            self.quota_exhausted = False
-        self.last_error = ""
+        self.fail_streak = 0
+        self.blocked_until = 0.0
+        self.last_ms = round(elapsed_ms, 1)
 
-    def mark_error(self, message: str, status_code: int = 0) -> None:
+    def record_error(self, message: str, quota_exceeded: bool) -> None:
         self.err_count += 1
-        msg_short = (message or "unknown_error")[:160]
-        self.last_error = msg_short
-        low = msg_short.lower()
-
-        if status_code == 429 or any(m in low for m in _QUOTA_ERROR_MARKERS):
-            self.quota_exhausted = True
-            self.cooldown_until = time.monotonic() + _COOLDOWN_QUOTA_SECONDS
-            logger.warning(
-                "Upstash account '%s' hit quota/rate limit; cooling down for %ss: %s",
-                self.account.name,
-                _COOLDOWN_QUOTA_SECONDS,
-                msg_short,
-            )
-        elif status_code in (401, 403):
-            self.cooldown_until = time.monotonic() + _COOLDOWN_AUTH_SECONDS
-            logger.error(
-                "Upstash account '%s' auth error (%s); cooling down for %ss",
-                self.account.name,
-                status_code,
-                _COOLDOWN_AUTH_SECONDS,
-            )
+        self.fail_streak += 1
+        self.last_err = (message or "unknown")[:180]
+        if quota_exceeded:
+            self.quota_trips += 1
+            wait_sec = COOLDOWN_QUOTA_SEC
         else:
-            self.cooldown_until = time.monotonic() + _COOLDOWN_TRANSIENT_SECONDS
-            logger.warning(
-                "Upstash account '%s' transient error; cooling down for %ss: %s",
-                self.account.name,
-                _COOLDOWN_TRANSIENT_SECONDS,
-                msg_short,
+            wait_sec = min(
+                COOLDOWN_NET_MIN_SEC * (2 ** min(self.fail_streak - 1, 4)),
+                COOLDOWN_NET_MAX_SEC,
             )
-
-    def cooldown_remaining_sec(self) -> int:
-        rem = self.cooldown_until - time.monotonic()
-        return max(0, int(rem))
-
-
-# =========================
-# مدیر اصلی استخر چنداکانتی Redis
-# =========================
-
-class RedisPoolManager:
-    """مدیریت هوشمند اکانت اصلی و استخر کش‌های Upstash Redis با کش لایه اول RAM."""
-
-    def __init__(self) -> None:
-        self._core: Optional[_AccountState] = (
-            _AccountState(config.CORE_REDIS_ACCOUNT)
-            if config.CORE_REDIS_ACCOUNT
-            else None
+        self.blocked_until = time.monotonic() + wait_sec
+        log.warning(
+            "Redis node [%s] paused for %ds (quota=%s): %s",
+            self.account.name,
+            int(wait_sec),
+            quota_exceeded,
+            self.last_err,
         )
-        self._extra_pool: List[_AccountState] = [
-            _AccountState(acc) for acc in config.EXTRA_REDIS_ACCOUNTS
-        ]
-        # اگر اکانت اضافه‌ای ست نشده باشد، کش‌ها خودکار روی اکانت اصلی قرار می‌گیرند
-        # و با اضافه شدن اکانت‌های بعدی، توزیع روی استخر جدید فعال می‌شود
-        self._cache_pool: List[_AccountState] = (
-            list(self._extra_pool)
-            if self._extra_pool
-            else ([self._core] if self._core else [])
-        )
-        self._all_accounts: List[_AccountState] = []
-        if self._core:
-            self._all_accounts.append(self._core)
-        self._all_accounts.extend(self._extra_pool)
 
-        self._ram = _RamLRUCache(max_items=config.RAM_CACHE_MAX_ITEMS)
-        # جلوگیری از ثبت تکراری کاربر با SADD در هر پیام (صرفه‌جویی در دستورات Upstash)
-        self._registered_users_ram: Set[int] = set()
-        # پشتیبان سهمیه موقت در RAM فقط برای زمانی که تمام اکانت‌های Redis قطع باشند
-        self._ram_quotas: Dict[str, int] = {}
+    def snapshot(self) -> Dict[str, Any]:
+        remaining = max(0, int(self.blocked_until - time.monotonic()))
+        return {
+            "name": self.account.name,
+            "role": "core" if self.account.is_core else "pool",
+            "host": self.host_label,
+            "healthy": not self.is_blocked,
+            "cooldown_sec": remaining,
+            "commands_ok": self.ok_count,
+            "errors": self.err_count,
+            "quota_hits": self.quota_trips,
+            "last_latency_ms": self.last_ms,
+            "last_error": self.last_err,
+        }
 
-        self._client: Optional[httpx.AsyncClient] = None
-        self._client_lock = asyncio.Lock()
 
-        if not self._all_accounts:
-            logger.warning(
-                "No Upstash Redis account configured; operating with in-memory L1 cache only."
+# =========================================================
+# ۴. موتور اصلی استخر چنداکانتی Redis
+# =========================================================
+
+class MultiAccountRedisPool:
+    def __init__(
+        self,
+        core_account: Optional[RedisAccount],
+        extra_accounts: Sequence[RedisAccount],
+        request_timeout: float = 6.0,
+    ) -> None:
+        self._core: Optional[RedisNode] = RedisNode(core_account) if core_account else None
+        self._pool: List[RedisNode] = [RedisNode(acc) for acc in extra_accounts]
+        self._timeout = request_timeout
+
+        self._ram = MemoryCache(RAM_CACHE_MAX_ITEMS)
+        self._seen_users: Set[int] = set()
+        self._fallback_quotas: Dict[str, int] = {}
+        self._fallback_stats: Dict[str, int] = {}
+        self._quota_day: str = today_tehran_str()
+
+        self._http: Optional[httpx.AsyncClient] = None
+        self._loop_id: Optional[int] = None
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._core or self._pool)
+
+    def _client(self) -> httpx.AsyncClient:
+        current_loop = id(asyncio.get_running_loop())
+        if self._http is None or self._http.is_closed or self._loop_id != current_loop:
+            self._http = httpx.AsyncClient(
+                http2=True,
+                timeout=httpx.Timeout(self._timeout, connect=4.0),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=12),
             )
-
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            async with self._client_lock:
-                if self._client is None or self._client.is_closed:
-                    self._client = httpx.AsyncClient(
-                        http2=True,
-                        timeout=httpx.Timeout(connect=5.0, read=6.0, write=6.0, pool=5.0),
-                        limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
-                    )
-        return self._client
+            self._loop_id = current_loop
+        return self._http
 
     async def close(self) -> None:
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+        if self._http and not self._http.is_closed:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+        self._http = None
+        self._loop_id = None
 
-    def _ordered_candidates(self, key: str, use_core: bool = False) -> List[_AccountState]:
-        """انتخاب ترتیب اکانت‌ها بر اساس کلید (Core یا شارد ثابت روی استخر کش)."""
-        if use_core:
-            candidates: List[_AccountState] = []
+    @staticmethod
+    def _detect_quota_error(http_code: int, text: str) -> bool:
+        if http_code in (402, 429):
+            return True
+        lower = (text or "").lower()
+        return any(hint in lower for hint in QUOTA_HINTS)
+
+    def _select_nodes(self, route_key: str, prefer_core: bool) -> List[RedisNode]:
+        """انتخاب نود مقصد با SHA-256 ثابت و ساخت صف Failover از نودهای سالم."""
+        ordered: List[RedisNode] = []
+
+        if prefer_core:
             if self._core:
-                candidates.append(self._core)
-            for acc in self._extra_pool:
-                if acc not in candidates:
-                    candidates.append(acc)
-            return [c for c in candidates if c.is_available()] or candidates
-
-        pool = list(self._cache_pool)
-        # در صورتی که اکانت‌های استخر اضافه همگی به سقف رسیده باشند، اکانت Core آخرین پشتیبان است
-        if self._core and self._core not in pool:
-            fallback_list = [self._core]
+                ordered.append(self._core)
+            if self._pool:
+                idx = int(hashlib.sha256(route_key.encode("utf-8")).hexdigest()[:8], 16) % len(self._pool)
+                ordered.extend(self._pool[idx:] + self._pool[:idx])
         else:
-            fallback_list = []
+            if self._pool:
+                idx = int(hashlib.sha256(route_key.encode("utf-8")).hexdigest()[:8], 16) % len(self._pool)
+                ordered.extend(self._pool[idx:] + self._pool[:idx])
+                if self._core:
+                    ordered.append(self._core)
+            elif self._core:
+                ordered.append(self._core)
 
-        if not pool and not fallback_list:
+        if not ordered:
             return []
 
-        ordered: List[_AccountState] = []
-        if pool:
-            start = _stable_shard_index(key, len(pool))
-            rotated = pool[start:] + pool[:start]
-            healthy = [c for c in rotated if c.is_available()]
-            ordered.extend(healthy)
+        active = [node for node in ordered if not node.is_blocked]
+        if active:
+            return active
 
-        if fallback_list:
-            ordered.extend([c for c in fallback_list if c.is_available()])
+        # اگر تمام نودها موقتاً مسدود بودند، نزدیک‌ترین نود به زمان آزاد شدن تست می‌شود
+        return [min(ordered, key=lambda n: n.blocked_until)]
 
-        # اگر هیچ اکانتی خارج از Cooldown نبود، فقط یک تلاش روی اکانتی که زودتر آزاد می‌شود نکنیم
-        # تا درخواست معطل نشود؛ مگر اینکه خطای موقت تماماً به اتمام رسیده باشد.
-        return ordered
-
-    async def _exec_command(
-        self, state: _AccountState, command: List[Any]
-    ) -> Tuple[bool, Any]:
-        """اجرای یک دستور REST روی یک اکانت مشخص Upstash."""
-        client = await self._get_client()
+    async def _send_command(self, node: RedisNode, cmd: List[Any]) -> Tuple[bool, Any, str]:
+        headers = {
+            "Authorization": f"Bearer {node.account.token}",
+            "Content-Type": "application/json",
+        }
         started = time.monotonic()
         try:
-            resp = await client.post(
-                state.account.url,
-                headers={
-                    "Authorization": f"Bearer {state.account.token}",
-                    "Content-Type": "application/json",
-                },
-                json=command,
-            )
-            elapsed_ms = (time.monotonic() - started) * 1000.0
+            resp = await self._client().post(node.account.url, headers=headers, json=cmd)
+            ms = (time.monotonic() - started) * 1000.0
+            raw = resp.text or ""
 
             if resp.status_code != 200:
-                err_text = resp.text[:200]
-                try:
-                    j = resp.json()
-                    if isinstance(j, dict) and j.get("error"):
-                        err_text = str(j["error"])
-                except Exception:
-                    pass
-                state.mark_error(err_text, status_code=resp.status_code)
-                return False, None
+                err = f"HTTP {resp.status_code}: {raw[:140]}"
+                node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                return False, None, err
 
-            data = resp.json()
-            if isinstance(data, dict) and data.get("error"):
-                state.mark_error(str(data["error"]), status_code=200)
-                return False, None
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("error"):
+                err = str(payload["error"])
+                node.record_error(err, self._detect_quota_error(200, err))
+                return False, None, err
 
-            state.mark_ok(elapsed_ms)
-            return True, data.get("result") if isinstance(data, dict) else None
+            node.record_ok(ms)
+            return True, (payload.get("result") if isinstance(payload, dict) else None), ""
         except Exception as exc:
-            state.mark_error(f"{type(exc).__name__}: {exc}")
-            return False, None
+            err = f"{type(exc).__name__}: {exc}"
+            node.record_error(err, quota_exceeded=False)
+            return False, None, err
 
-    # -------------------------
-    # عملیات پایه GET / SET / DEL
-    # -------------------------
+    async def _send_pipeline(
+        self, node: RedisNode, cmds: List[List[Any]]
+    ) -> Tuple[bool, List[Any], str]:
+        headers = {
+            "Authorization": f"Bearer {node.account.token}",
+            "Content-Type": "application/json",
+        }
+        started = time.monotonic()
+        try:
+            resp = await self._client().post(f"{node.account.url}/pipeline", headers=headers, json=cmds)
+            ms = (time.monotonic() - started) * 1000.0
+            raw = resp.text or ""
 
-    async def get_raw(self, key: str, use_core: bool = False) -> Optional[str]:
-        cached = self._ram.get(key)
-        if cached is not None:
-            return cached
+            if resp.status_code != 200:
+                err = f"HTTP {resp.status_code}: {raw[:140]}"
+                node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                return False, [], err
 
-        candidates = self._ordered_candidates(key, use_core=use_core)
-        for idx, state in enumerate(candidates):
-            ok, result = await self._exec_command(state, ["GET", key])
-            if not ok:
-                continue
-            if result is not None:
-                val = result if isinstance(result, str) else str(result)
-                # ذخیره کوتاه‌مدت در RAM برای کاهش شدید تعداد دستورات GET
-                self._ram.set(key, val, ttl=600)
-                return val
-            # اگر شارد اول سالم بود ولی مقدار نداشت (idx == 0)،
-            # فقط زمانی سراغ اکانت بعدی می‌رویم که اکانت اصلی استخر در Cooldown باشد
-            if idx == 0 and not self._has_degraded_cache_account(use_core):
-                return None
+            items = resp.json()
+            if not isinstance(items, list):
+                err = str(items)[:150]
+                node.record_error(err, self._detect_quota_error(200, err))
+                return False, [], err
+
+            parsed: List[Any] = []
+            for item in items:
+                if isinstance(item, dict) and item.get("error"):
+                    err = str(item["error"])
+                    if self._detect_quota_error(200, err):
+                        node.record_error(err, quota_exceeded=True)
+                        return False, [], err
+                    parsed.append(None)
+                elif isinstance(item, dict):
+                    parsed.append(item.get("result"))
+                else:
+                    parsed.append(None)
+
+            node.record_ok(ms)
+            return True, parsed, ""
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            node.record_error(err, quota_exceeded=False)
+            return False, [], err
+
+    async def execute(
+        self, cmd: List[Any], route_key: str = "", use_core: bool = False
+    ) -> Tuple[bool, Any]:
+        rk = route_key or (str(cmd[1]) if len(cmd) > 1 else str(cmd[0]))
+        for node in self._select_nodes(rk, prefer_core=use_core):
+            ok, result, _ = await self._send_command(node, cmd)
+            if ok:
+                return True, result
+        return False, None
+
+    async def execute_pipeline(
+        self, cmds: List[List[Any]], route_key: str = "", use_core: bool = False
+    ) -> Tuple[bool, List[Any]]:
+        if not cmds:
+            return True, []
+        rk = route_key or (str(cmds[0][1]) if len(cmds[0]) > 1 else "batch")
+        for node in self._select_nodes(rk, prefer_core=use_core):
+            ok, results, _ = await self._send_pipeline(node, cmds)
+            if ok:
+                return True, results
+        return False, []
+
+    # ---------------------------------------------------------
+    # عملیات پایه خواندن و نوشتن (همراه با کش RAM)
+    # ---------------------------------------------------------
+
+    async def get_str(
+        self, key: str, use_core: bool = False, ram_ttl: float = 300.0
+    ) -> Optional[str]:
+        hit = self._ram.read(key)
+        if hit is not None:
+            return hit
+        ok, val = await self.execute(["GET", key], route_key=key, use_core=use_core)
+        if ok and val is not None:
+            text = str(val)
+            if ram_ttl > 0:
+                self._ram.write(key, text, ttl_sec=ram_ttl)
+            return text
         return None
 
-    def _has_degraded_cache_account(self, use_core: bool) -> bool:
-        target = self._all_accounts if use_core else self._cache_pool
-        return any(not s.is_available() for s in target)
-
-    async def set_raw(
+    async def set_str(
         self,
         key: str,
         value: str,
         ttl: Optional[int] = None,
         use_core: bool = False,
+        ram_ttl: float = 300.0,
     ) -> bool:
-        ram_ttl = min(ttl, 1800) if (ttl and ttl > 0) else 600
-        self._ram.set(key, value, ttl=ram_ttl)
-
-        candidates = self._ordered_candidates(key, use_core=use_core)
+        if ram_ttl > 0:
+            self._ram.write(key, value, ttl_sec=ram_ttl)
         cmd: List[Any] = ["SET", key, value]
         if ttl and ttl > 0:
-            cmd.extend(["EX", str(int(ttl))])
+            cmd.extend(["EX", int(ttl)])
+        ok, _ = await self.execute(cmd, route_key=key, use_core=use_core)
+        return ok
 
-        for state in candidates:
-            ok, _ = await self._exec_command(state, cmd)
-            if ok:
-                return True
-        return False
+    async def delete_key(self, key: str, use_core: bool = False) -> bool:
+        self._ram.remove(key)
+        ok, _ = await self.execute(["DEL", key], route_key=key, use_core=use_core)
+        return ok
 
-    async def delete_raw(self, key: str, use_core: bool = False) -> bool:
-        self._ram.delete(key)
-        candidates = self._ordered_candidates(key, use_core=use_core)
-        deleted_any = False
-        for state in candidates:
-            ok, _ = await self._exec_command(state, ["DEL", key])
-            if ok:
-                deleted_any = True
-                if not self._has_degraded_cache_account(use_core):
-                    break
-        return deleted_any
-
-    async def get_json(self, key: str, use_core: bool = False) -> Optional[Dict[str, Any]]:
-        raw = await self.get_raw(key, use_core=use_core)
+    async def get_json(
+        self, key: str, use_core: bool = False, ram_ttl: float = 300.0
+    ) -> Optional[Any]:
+        raw = await self.get_str(key, use_core=use_core, ram_ttl=ram_ttl)
         if not raw:
             return None
         try:
-            obj = json.loads(raw)
-            return obj if isinstance(obj, dict) else None
+            return json.loads(raw)
         except Exception:
+            self._ram.remove(key)
             return None
 
     async def set_json(
         self,
         key: str,
-        data: Dict[str, Any],
+        obj: Any,
         ttl: Optional[int] = None,
         use_core: bool = False,
+        ram_ttl: float = 300.0,
     ) -> bool:
         try:
-            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            encoded = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         except Exception as exc:
-            logger.warning("Failed to serialize JSON for Redis key %s: %s", key, exc)
+            log.error("JSON serialization failed for %s: %s", key, exc)
             return False
-        return await self.set_raw(key, raw, ttl=ttl, use_core=use_core)
+        return await self.set_str(key, encoded, ttl=ttl, use_core=use_core, ram_ttl=ram_ttl)
 
-    # -------------------------
-    # کش محتوای شبکه‌های اجتماعی (file_id اختصاصی + متادیتای مشترک)
-    # -------------------------
-
-    def _social_media_key(self, url: str, bot_tag: Optional[str] = None) -> str:
-        return f"octa:soc:{normalize_bot_tag(bot_tag)}:{hash_url(url)}"
-
-    def _shared_meta_key(self, url: str) -> str:
-        return f"octa:socmeta:{hash_url(url)}"
-
-    def _shared_music_info_key(self, url: str) -> str:
-        return f"octa:socmusic:{hash_url(url)}"
-
-    def _music_fid_key(self, track_key: str, bot_tag: Optional[str] = None) -> str:
-        return f"octa:music_fid:{normalize_bot_tag(bot_tag)}:{hash_track(track_key)}"
+    # ---------------------------------------------------------
+    # کش‌های اختصاصی هر ربات + کش‌های مشترک دو ربات
+    # ---------------------------------------------------------
 
     async def get_social_media_cache(
-        self, url: str, bot_tag: Optional[str] = None
+        self, url_hash: str, bot_tag: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """دریافت file_idهای کش‌شده اختصاصی یک ربات برای لینک داده‌شده."""
-        if not url:
-            return None
-        return await self.get_json(self._social_media_key(url, bot_tag), use_core=False)
+        tag = (bot_tag or BOT_CACHE_TAG).lower()
+        data = await self.get_json(f"octa:soc:{tag}:{url_hash}", use_core=False, ram_ttl=600.0)
+        return data if isinstance(data, dict) else None
 
-    async def set_social_media_cache(
-        self,
-        url: str,
-        payload: Dict[str, Any],
-        bot_tag: Optional[str] = None,
-        ttl: Optional[int] = None,
+    async def save_social_media_cache(
+        self, url_hash: str, payload: Dict[str, Any], bot_tag: Optional[str] = None
     ) -> bool:
-        """ذخیره file_idهای اختصاصی یک ربات برای لینک داده‌شده."""
-        if not url:
-            return False
-        data = dict(payload)
-        data.setdefault("url", normalize_url(url))
-        data.setdefault("cached_at", int(time.time()))
+        tag = (bot_tag or BOT_CACHE_TAG).lower()
+        body = {**payload, "ts": int(time.time())}
         return await self.set_json(
-            self._social_media_key(url, bot_tag),
-            data,
-            ttl=ttl or config.SOCIAL_CACHE_TTL_SECONDS,
+            f"octa:soc:{tag}:{url_hash}",
+            body,
+            ttl=SOCIAL_CACHE_TTL_SECONDS,
             use_core=False,
+            ram_ttl=600.0,
         )
 
-    async def get_shared_social_meta(self, url: str) -> Optional[Dict[str, Any]]:
-        """دریافت متادیتای مشترک (کپشن، پلتفرم، نوع پست و نام موزیک) بین هر دو ربات."""
-        if not url:
-            return None
-        return await self.get_json(self._shared_meta_key(url), use_core=False)
+    async def get_social_meta(self, url_hash: str) -> Optional[Dict[str, Any]]:
+        """متادیتای مشترک (لینک تمیز، کپشن، نام آهنگ و وجود ویدیو)."""
+        data = await self.get_json(f"octa:socmeta:{url_hash}", use_core=False, ram_ttl=900.0)
+        return data if isinstance(data, dict) else None
 
-    async def set_shared_social_meta(
-        self,
-        url: str,
-        meta: Dict[str, Any],
-        ttl: Optional[int] = None,
-    ) -> bool:
-        if not url:
-            return False
-        data = dict(meta)
-        data["url"] = normalize_url(url)
-        data["updated_at"] = int(time.time())
-        return await self.set_json(
-            self._shared_meta_key(url),
-            data,
-            ttl=ttl or config.SOCIAL_CACHE_TTL_SECONDS,
-            use_core=False,
-        )
-
-    async def merge_shared_social_meta(
-        self,
-        url: str,
-        updates: Dict[str, Any],
-        ttl: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """ادغام امن اطلاعات جدید (مثلاً کپشن یا متادیتای موزیک) در کش مشترک."""
-        current = await self.get_shared_social_meta(url) or {}
+    async def save_social_meta(self, url_hash: str, updates: Dict[str, Any]) -> bool:
+        """ادغام هوشمند متادیتای جدید با مقادیر قبلی بدون پاک شدن کپشن یا نام آهنگ."""
+        current = await self.get_social_meta(url_hash) or {}
+        merged = dict(current)
         for k, v in updates.items():
-            if v is not None and v != "":
-                current[k] = v
-        await self.set_shared_social_meta(url, current, ttl=ttl)
-        return current
-
-    async def get_url_music_info(self, url: str) -> Optional[Dict[str, Any]]:
-        """
-        دریافت نتیجه تشخیص موزیک (Shazam/ACRCloud/متادیتا) برای یک لینک.
-        مقدار {"found": False} هم کوتاه‌مدت کش می‌شود تا روی ویدیوهای بدون موزیک فشار تکراری نیاید.
-        """
-        if not url:
-            return None
-        return await self.get_json(self._shared_music_info_key(url), use_core=False)
-
-    async def set_url_music_info(self, url: str, info: Dict[str, Any]) -> bool:
-        if not url:
-            return False
-        found = bool(info.get("found"))
-        # اگر موزیک پیدا شد ۳۰ روز کش شود؛ اگر پیدا نشد ۲۴ ساعت (تا در صورت خطای موقت قفل نشود)
-        ttl = config.SOCIAL_CACHE_TTL_SECONDS if found else 86400
-        data = dict(info)
-        data["checked_at"] = int(time.time())
+            if v not in (None, ""):
+                merged[k] = v
+            elif k not in merged:
+                merged[k] = v
+        merged["updated_at"] = int(time.time())
         return await self.set_json(
-            self._shared_music_info_key(url), data, ttl=ttl, use_core=False
-        )
-
-    async def get_music_file_id(
-        self, track_key: str, bot_tag: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
-        """دریافت file_id کش‌شده یک فایل MP3 برای ربات مشخص."""
-        if not track_key:
-            return None
-        return await self.get_json(self._music_fid_key(track_key, bot_tag), use_core=False)
-
-    async def set_music_file_id(
-        self,
-        track_key: str,
-        data: Dict[str, Any],
-        bot_tag: Optional[str] = None,
-        ttl: Optional[int] = None,
-    ) -> bool:
-        if not track_key:
-            return False
-        return await self.set_json(
-            self._music_fid_key(track_key, bot_tag),
-            data,
-            ttl=ttl or config.MUSIC_CACHE_TTL_SECONDS,
+            f"octa:socmeta:{url_hash}",
+            merged,
+            ttl=SOCIAL_CACHE_TTL_SECONDS,
             use_core=False,
+            ram_ttl=900.0,
         )
 
-    # -------------------------
-    # مدیریت کاربران و سهمیه ربات دانلودر عمومی (روی اکانت Core)
-    # -------------------------
+    async def get_bridge_cache(self, url_hash: str) -> Optional[Dict[str, Any]]:
+        """مشخصات پیام فایل سنگین (>20MB ویدیو یا >5MB عکس) در کانال خصوصی پل."""
+        data = await self.get_json(f"octa:bridge:{url_hash}", use_core=False, ram_ttl=900.0)
+        return data if isinstance(data, dict) else None
 
-    async def register_user(self, user_id: int) -> None:
-        if user_id <= 0 or user_id in self._registered_users_ram:
-            return
-        if len(self._registered_users_ram) > 10000:
-            self._registered_users_ram.clear()
-        self._registered_users_ram.add(user_id)
+    async def save_bridge_cache(self, url_hash: str, payload: Dict[str, Any]) -> bool:
+        body = {**payload, "ts": int(time.time())}
+        return await self.set_json(
+            f"octa:bridge:{url_hash}",
+            body,
+            ttl=SOCIAL_CACHE_TTL_SECONDS,
+            use_core=False,
+            ram_ttl=900.0,
+        )
 
-        candidates = self._ordered_candidates("octa:dl:users", use_core=True)
-        for state in candidates:
-            ok, _ = await self._exec_command(state, ["SADD", "octa:dl:users", str(user_id)])
-            if ok:
-                break
+    async def get_music_file_cache(
+        self, track_hash: str, bot_tag: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        tag = (bot_tag or BOT_CACHE_TAG).lower()
+        data = await self.get_json(f"octa:music_fid:{tag}:{track_hash}", use_core=False, ram_ttl=900.0)
+        return data if isinstance(data, dict) else None
 
-    async def get_user_count(self) -> int:
-        candidates = self._ordered_candidates("octa:dl:users", use_core=True)
-        for state in candidates:
-            ok, result = await self._exec_command(state, ["SCARD", "octa:dl:users"])
-            if ok and result is not None:
+    async def save_music_file_cache(
+        self, track_hash: str, payload: Dict[str, Any], bot_tag: Optional[str] = None
+    ) -> bool:
+        tag = (bot_tag or BOT_CACHE_TAG).lower()
+        body = {**payload, "ts": int(time.time())}
+        return await self.set_json(
+            f"octa:music_fid:{tag}:{track_hash}",
+            body,
+            ttl=MUSIC_CACHE_TTL_SECONDS,
+            use_core=False,
+            ram_ttl=900.0,
+        )
+
+    async def get_music_meta(self, track_hash: str) -> Optional[Dict[str, Any]]:
+        data = await self.get_json(f"octa:music_meta:{track_hash}", use_core=False, ram_ttl=1200.0)
+        return data if isinstance(data, dict) else None
+
+    async def save_music_meta(self, track_hash: str, meta: Dict[str, Any]) -> bool:
+        body = {**meta, "updated_at": int(time.time())}
+        return await self.set_json(
+            f"octa:music_meta:{track_hash}",
+            body,
+            ttl=MUSIC_CACHE_TTL_SECONDS,
+            use_core=False,
+            ram_ttl=1200.0,
+        )
+
+    async def save_callback_ref(
+        self, token: str, payload: Dict[str, Any], ttl_seconds: int = 7 * 86400
+    ) -> bool:
+        """ذخیره مرجع کوتاه دکمه‌های شیشه‌ای (برای رعایت محدودیت ۶۴ بایتی تلگرام)."""
+        return await self.set_json(
+            f"octa:cb:{token}",
+            payload,
+            ttl=ttl_seconds,
+            use_core=False,
+            ram_ttl=3600.0,
+        )
+
+    async def get_callback_ref(self, token: str) -> Optional[Dict[str, Any]]:
+        data = await self.get_json(f"octa:cb:{token}", use_core=False, ram_ttl=3600.0)
+        if isinstance(data, dict):
+            return data
+        # اگر کلید callback منقضی شده بود، مستقیم از متادیتای مشترک بازیابی می‌شود
+        meta = await self.get_social_meta(token)
+        if meta and meta.get("canonical_url"):
+            return {
+                "url": meta["canonical_url"],
+                "url_hash": token,
+                "platform": meta.get("platform", ""),
+            }
+        return None
+
+    # ---------------------------------------------------------
+    # کاربران، سهمیه روزانه و آمار ربات دانلودر (روی اکانت Core)
+    # ---------------------------------------------------------
+
+    async def register_user(self, user_id: int) -> bool:
+        if not user_id or user_id <= 0:
+            return False
+        if user_id in self._seen_users:
+            return True
+        self._seen_users.add(user_id)
+        ok, _ = await self.execute(
+            ["SADD", "octa:dl:users", str(user_id)],
+            route_key="octa:dl:users",
+            use_core=True,
+        )
+        return ok
+
+    async def get_users_count(self) -> int:
+        ok, count = await self.execute(
+            ["SCARD", "octa:dl:users"], route_key="octa:dl:users", use_core=True
+        )
+        if ok and count is not None:
+            try:
+                return int(count)
+            except (TypeError, ValueError):
+                pass
+        return len(self._seen_users)
+
+    async def get_all_user_ids(self) -> List[int]:
+        ok, raw_list = await self.execute(
+            ["SMEMBERS", "octa:dl:users"], route_key="octa:dl:users", use_core=True
+        )
+        if ok and isinstance(raw_list, list):
+            ids: List[int] = []
+            for item in raw_list:
                 try:
-                    return int(result)
+                    ids.append(int(item))
                 except (TypeError, ValueError):
-                    pass
-        return len(self._registered_users_ram)
+                    continue
+            return ids
+        return list(self._seen_users)
+
+    @staticmethod
+    def _limit_of(action: str) -> int:
+        return DAILY_RECOGNIZE_LIMIT if action == "rec" else DAILY_DOWNLOAD_LIMIT
 
     async def check_and_consume_quota(
-        self, user_id: int, action: str = "download"
+        self, user_id: int, action: str = "dl"
     ) -> Tuple[bool, int, int]:
-        """
-        بررسی و مصرف اتمیک یک واحد از سهمیه روزانه کاربر عادی.
-        خروجی: (allowed, used, limit)
-        مدیر ربات (ADMIN_USER_ID) همیشه معاف است.
-        """
-        if config.ADMIN_USER_ID > 0 and user_id == config.ADMIN_USER_ID:
-            return True, 0, 0
+        """بررسی و کسر ۱ سهمیه روزانه (خروجی: مجاز بودن، مقدار مصرف‌شده، سقف کل)."""
+        limit = self._limit_of(action)
+        if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
+            return True, 0, limit
 
-        limit = (
-            config.DAILY_RECOGNIZE_LIMIT
-            if action == "recognize"
-            else config.DAILY_DOWNLOAD_LIMIT
+        day = today_tehran_str()
+        if day != self._quota_day:
+            self._fallback_quotas.clear()
+            self._quota_day = day
+
+        key = f"octa:dl:quota:{action}:{day}:{user_id}"
+        ok, res = await self.execute_pipeline(
+            [["INCR", key], ["EXPIRE", key, 172800]],
+            route_key=key,
+            use_core=True,
         )
-        if limit <= 0:
-            return True, 0, 0
 
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        key = f"octa:dl:quota:{action}:{today}:{user_id}"
-
-        # محاسبه ثانیه باقی‌مانده تا پایان روز + ۱ ساعت حاشیه امن
-        now_utc = datetime.now(timezone.utc)
-        secs_passed = now_utc.hour * 3600 + now_utc.minute * 60 + now_utc.second
-        ttl = max(3600, 86400 - secs_passed + 3600)
-
-        candidates = self._ordered_candidates(key, use_core=True)
-        for state in candidates:
-            ok, val = await self._exec_command(state, ["INCR", key])
-            if not ok or val is None:
-                continue
+        if ok and res and res[0] is not None:
             try:
-                used = int(val)
+                used = int(res[0])
             except (TypeError, ValueError):
-                return True, 0, limit
-            if used == 1:
-                await self._exec_command(state, ["EXPIRE", key, str(ttl)])
+                used = 1
+            self._fallback_quotas[key] = used
             if used > limit:
+                await self.execute(["DECR", key], route_key=key, use_core=True)
+                self._fallback_quotas[key] = limit
                 return False, limit, limit
             return True, used, limit
 
-        # پشتیبان موقت در RAM فقط در صورت قطع بودن همه اکانت‌های Redis (Fail-Open با سقف سبک)
-        if len(self._ram_quotas) > 5000:
-            self._ram_quotas.clear()
-        used_ram = self._ram_quotas.get(key, 0) + 1
-        self._ram_quotas[key] = used_ram
-        if used_ram > limit:
+        # پشتیبان حافظه محلی در صورت قطع هم‌زمان تمام نودهای Redis
+        used = self._fallback_quotas.get(key, 0) + 1
+        if used > limit:
             return False, limit, limit
-        return True, used_ram, limit
+        self._fallback_quotas[key] = used
+        return True, used, limit
 
-    # -------------------------
-    # گزارش سلامت و وضعیت تمام اکانت‌ها (برای /debug و /health)
-    # -------------------------
+    async def refund_quota(self, user_id: int, action: str = "dl") -> None:
+        """برگرداندن سهمیه کاربر در صورت خطای کامل دانلود."""
+        limit = self._limit_of(action)
+        if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
+            return
+        key = f"octa:dl:quota:{action}:{today_tehran_str()}:{user_id}"
+        if self._fallback_quotas.get(key, 0) > 0:
+            self._fallback_quotas[key] -= 1
+        ok, new_val = await self.execute(["DECR", key], route_key=key, use_core=True)
+        if ok and new_val is not None:
+            try:
+                if int(new_val) < 0:
+                    await self.execute(["SET", key, "0", "EX", 172800], route_key=key, use_core=True)
+            except (TypeError, ValueError):
+                pass
 
-    async def get_status(self, ping: bool = False) -> Dict[str, Any]:
-        accounts_report: List[Dict[str, Any]] = []
-        for state in self._all_accounts:
-            ping_ok: Optional[bool] = None
-            if ping:
-                ok, res = await self._exec_command(state, ["PING"])
-                ping_ok = bool(ok and str(res).upper() == "PONG")
+    async def bump_stat(self, metric: str, step: int = 1) -> None:
+        self._fallback_stats[metric] = self._fallback_stats.get(metric, 0) + step
+        if not self.is_configured:
+            return
+        await self.execute(
+            ["HINCRBY", "octa:dl:stats", metric, int(step)],
+            route_key="octa:dl:stats",
+            use_core=True,
+        )
 
-            accounts_report.append(
-                {
-                    "name": state.account.name,
-                    "role": "core" if state.account.is_core else "cache_pool",
-                    "endpoint": _mask_url(state.account.url),
-                    "available": state.is_available(),
-                    "quota_exhausted": state.quota_exhausted,
-                    "cooldown_remaining_sec": state.cooldown_remaining_sec(),
-                    "ok_count": state.ok_count,
-                    "err_count": state.err_count,
-                    "last_latency_ms": state.last_latency_ms,
-                    "last_error": state.last_error or None,
-                    "ping_ok": ping_ok,
-                }
-            )
+    async def get_stats(self) -> Dict[str, int]:
+        ok, raw = await self.execute(
+            ["HGETALL", "octa:dl:stats"], route_key="octa:dl:stats", use_core=True
+        )
+        if ok and isinstance(raw, list):
+            result: Dict[str, int] = {}
+            for i in range(0, len(raw) - 1, 2):
+                try:
+                    result[str(raw[i])] = int(raw[i + 1])
+                except (TypeError, ValueError):
+                    continue
+            return result
+        return dict(self._fallback_stats)
 
+    # ---------------------------------------------------------
+    # تست سلامت و گزارش‌دهی برای /debug و /health
+    # ---------------------------------------------------------
+
+    async def ping_all(self) -> List[Dict[str, Any]]:
+        nodes = ([self._core] if self._core else []) + list(self._pool)
+        if not nodes:
+            return []
+        checks = await asyncio.gather(*(self._send_command(n, ["PING"]) for n in nodes))
+        output: List[Dict[str, Any]] = []
+        for node, (ok, val, err) in zip(nodes, checks):
+            info = node.snapshot()
+            info["ping_ok"] = bool(ok and str(val).upper() == "PONG")
+            if err:
+                info["ping_error"] = err
+            output.append(info)
+        return output
+
+    def get_status_report(self) -> Dict[str, Any]:
+        nodes = ([self._core] if self._core else []) + list(self._pool)
+        snaps = [n.snapshot() for n in nodes]
         return {
-            "total_accounts": len(self._all_accounts),
-            "healthy_accounts": sum(1 for s in self._all_accounts if s.is_available()),
-            "cache_pool_size": len(self._cache_pool),
-            "using_shared_core_for_cache": bool(self._core and not self._extra_pool),
-            "ram_cache": self._ram.stats(),
-            "accounts": accounts_report,
+            "configured": self.is_configured,
+            "total_accounts": len(snaps),
+            "healthy_accounts": sum(1 for s in snaps if s["healthy"]),
+            "core_enabled": bool(self._core),
+            "extra_pool_count": len(self._pool),
+            "ram_cache_items": self._ram.count(),
+            "accounts": snaps,
         }
 
 
-# نمونه سراسری قابل استفاده در تمام ماژول‌های پروژه
-redis_pool = RedisPoolManager()
+# نمونه سراسری قابل ایمپورت در فایل‌های downloader.py، music_engine.py و main.py
+redis_pool = MultiAccountRedisPool(
+    core_account=CORE_REDIS_ACCOUNT,
+    extra_accounts=EXTRA_REDIS_ACCOUNTS,
+)
