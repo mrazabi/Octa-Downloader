@@ -1,13 +1,14 @@
 """
 هسته اصلی سرویس دانلودر عمومی (Telegram Webhook) + موتور دانلودر (Worker API) روی Railway دوم.
 
-ویژگی‌های کلیدی:
-- کاملاً مبتنی بر FastAPI و Webhook (سازگار ۱۰۰٪ با قابلیت App Sleeping روی Railway)
-- جداسازی کامل امنیتی: توکن @AIOctabot هرگز روی این سرور قرار نمی‌گیرد
-- پشتیبانی از پست‌های اسلایدی بومی تلگرام با sendRichMessage (InputRichBlockSlideshow) + Fallback خودکار به sendMediaGroup
-- دکمه‌های شیشه‌ای درخواستی (On-Demand) زیر محتوا: «🎵 تشخیص موزیک این محتوا» و «📝 دریافت کپشن»
-- پشتیبانی از کانال خصوصی پل (BRIDGE_CHANNEL_ID) جهت انتقال فایل‌های سنگین (>20MB ویدیو / >5MB عکس) با ترافیک خروجی صفر روی Railway اول
-- سرو امن فایل‌های موقت امضاشده (/temp/{file_name}?exp=...&sig=...) با پشتیبانی GET و HEAD
+اصلاحات نسخه جدید:
+- تطبیق ساختار JSON متد sendRichMessage با استاندارد رسمی Telegram Bot API:
+  * InputRichBlockPhoto ← photo به صورت آبجکت InputMediaPhoto
+  * InputRichBlockVideo ← video به صورت آبجکت InputMediaVideo
+  * InputRichBlockSlideshow ← caption به صورت آبجکت RichBlockCaption ({"text": ...})
+- ثبت آخرین خطای احتمالی sendRichMessage در /debug و لاگ Railway برای عیب‌یابی شفاف
+- افزودن دستور ادمینی /inspect <لینک> جهت تست زنده و لحظه‌ای تمام ۷ لایه استخراج اینستاگرام داخل تلگرام
+- افزودن دستور ادمینی /clearcache <لینک> جهت پاک کردن فوری کش قدیمی یک پست در Redis
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import hmac
 import html
 import json
 import logging
-import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from config import (
@@ -57,8 +57,8 @@ from downloader import (
     download_slide_to_temp,
     extract_social_media,
     extract_social_url,
+    inspect_instagram_layers,
     recognize_music_for_social_url,
-    recognize_music_from_source,
     temp_store,
 )
 from music_engine import (
@@ -76,6 +76,9 @@ log = logging.getLogger("octa.main")
 
 START_TIME = time.time()
 
+# ثبت آخرین خطای متد sendRichMessage برای نمایش در دستور /debug
+_last_rich_error: str = ""
+
 # الگوهای تشخیص درخواست موزیک روی ریپلای یا کنار لینک
 MUSIC_INTENT_RE = re.compile(
     r"(آهنگ|اهنگ|موزیک|موزیك|موسيقى|موسیقی|ترانه|اسمش\s*چیه|اسم\s*آهنگ|اسم\s*اهنگ|"
@@ -83,7 +86,6 @@ MUSIC_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# نگهداری مرجع تسک‌های پس‌زمینه برای جلوگیری از حذف زودهنگام توسط Garbage Collector
 _background_tasks: Set[asyncio.Task] = set()
 _cleanup_task: Optional[asyncio.Task] = None
 
@@ -142,7 +144,6 @@ async def tg_api(
     files: Optional[Dict[str, Any]] = None,
     timeout: float = 55.0,
 ) -> Dict[str, Any]:
-    """فراخوانی مستقیم متدهای Telegram Bot API (شامل متد جدید sendRichMessage)."""
     if not DOWNLOADER_BOT_TOKEN:
         return {"ok": False, "description": "DOWNLOADER_BOT_TOKEN is not configured"}
 
@@ -189,7 +190,6 @@ async def tg_send_message(
 
     res = await tg_api("sendMessage", json_payload=payload, timeout=20.0)
     if not res.get("ok") and parse_mode:
-        # پشتیبان در صورت خطای تگ‌های HTML
         payload.pop("parse_mode", None)
         res = await tg_api("sendMessage", json_payload=payload, timeout=20.0)
     return res.get("result") if res.get("ok") else None
@@ -245,7 +245,6 @@ async def tg_answer_callback(
 
 
 async def tg_register_webhook() -> Dict[str, Any]:
-    """ثبت خودکار Webhook روی Railway دوم هنگام بالا آمدن سرویس."""
     if not DOWNLOADER_BOT_TOKEN or not PUBLIC_BASE_URL:
         return {"ok": False, "reason": "DOWNLOADER_BOT_TOKEN or PUBLIC_BASE_URL missing"}
 
@@ -268,7 +267,6 @@ async def tg_register_webhook() -> Dict[str, Any]:
 
 
 def _extract_file_id_from_message(msg: Dict[str, Any]) -> Tuple[str, str]:
-    """استخراج (media_type, file_id) از آبجکت Message برگردانده‌شده توسط تلگرام."""
     if not isinstance(msg, dict):
         return "", ""
     if msg.get("video") and isinstance(msg["video"], dict):
@@ -285,7 +283,7 @@ def _extract_file_id_from_message(msg: Dict[str, Any]) -> Tuple[str, str]:
 def _extract_slides_file_ids_from_rich_response(
     msg: Dict[str, Any]
 ) -> List[Dict[str, str]]:
-    """استخراج لیست file_idهای اسلایدها از پاسخ متد sendRichMessage برای کش کردن در Redis."""
+    """استخراج لیست file_idهای اسلایدها از پاسخ sendRichMessage جهت کش کردن در Redis."""
     extracted: List[Dict[str, str]] = []
     if not isinstance(msg, dict):
         return extracted
@@ -299,8 +297,13 @@ def _extract_slides_file_ids_from_rich_response(
                     fid = p[-1].get("file_id")
                     if fid:
                         extracted.append({"media_type": "photo", "file_id": str(fid)})
-                elif isinstance(p, dict) and p.get("file_id"):
-                    extracted.append({"media_type": "photo", "file_id": str(p["file_id"])})
+                elif isinstance(p, dict):
+                    if p.get("file_id"):
+                        extracted.append({"media_type": "photo", "file_id": str(p["file_id"])})
+                    elif isinstance(p.get("photo"), list) and p["photo"]:
+                        fid = p["photo"][-1].get("file_id")
+                        if fid:
+                            extracted.append({"media_type": "photo", "file_id": str(fid)})
             elif btype in ("video", "animation"):
                 v = node.get("video") or node.get("animation")
                 if isinstance(v, dict) and v.get("file_id"):
@@ -323,7 +326,6 @@ def _extract_slides_file_ids_from_rich_response(
 def _build_action_keyboard(
     url_hash: str, has_video: bool, has_caption: bool
 ) -> Optional[Dict[str, Any]]:
-    """ساخت دکمه‌های درخواستی «🎵 تشخیص موزیک این محتوا» و «📝 دریافت کپشن»."""
     row: List[Dict[str, str]] = []
     if has_video:
         row.append(
@@ -354,17 +356,10 @@ async def _send_single_media_to_user(
     platform: str = "social",
     cached_file_id: str = "",
 ) -> Tuple[bool, str, str]:
-    """
-    ارسال یک عکس یا ویدیوی تکی:
-    ۱) ابتدا با file_id کش‌شده یا HTTP URL مستقیم (ترافیک خروجی صفر)
-    ۲) در صورت رد لینک توسط تلگرام یا حجم بالا ← دانلود روی دیسک و آپلود Multipart
-    خروجی: (ok, file_id, error_msg)
-    """
     is_photo = slide.media_type == "photo"
     method = "sendPhoto" if is_photo else "sendVideo"
     field_name = "photo" if is_photo else "video"
 
-    # مسیر ۱: ارسال با file_id کش‌شده یا HTTP URL مستقیم (بدون مصرف ترافیک)
     direct_value = cached_file_id or (slide.direct_url if slide.telegram_direct_safe else "")
     if direct_value:
         payload: Dict[str, Any] = {
@@ -394,7 +389,6 @@ async def _send_single_media_to_user(
             return True, fid or cached_file_id, ""
         log.info("Direct URL %s failed (%s); falling back to upload", method, res.get("description"))
 
-    # مسیر ۲: دانلود روی سرور دوم و آپلود Multipart به تلگرام
     if slide.too_large:
         max_mb = (
             MAX_UPLOAD_PHOTO_BYTES if is_photo else MAX_UPLOAD_VIDEO_BYTES
@@ -452,10 +446,12 @@ async def _send_slideshow_rich_message(
     reply_to: Optional[int],
 ) -> Tuple[bool, List[Dict[str, str]], str]:
     """
-    ارسال پست اسلایدی بومی تلگرام با متد جدید sendRichMessage و بلوک InputRichBlockSlideshow.
-    هر آیتم در items شامل:
-      {"media_type": "photo"|"video", "value": "<url|file_id>", "local_path": Path|None, "mime": str, "filename": str}
+    ارسال پست اسلایدی بومی تلگرام با ساختار رسمی Telegram Bot API برای sendRichMessage:
+    - InputRichBlockPhoto: {"type": "photo", "photo": {"type": "photo", "media": "..."}}
+    - InputRichBlockVideo: {"type": "video", "video": {"type": "video", "media": "...", "supports_streaming": true}}
+    - InputRichBlockSlideshow: {"type": "slideshow", "blocks": [...], "caption": {"text": "..."}}
     """
+    global _last_rich_error
     blocks: List[Dict[str, Any]] = []
     open_handles: List[Any] = []
     multipart_files: Dict[str, Any] = {}
@@ -481,13 +477,24 @@ async def _send_slideshow_rich_message(
                     continue
 
             if mtype == "photo":
-                blocks.append({"type": "photo", "photo": media_ref})
+                blocks.append(
+                    {
+                        "type": "photo",
+                        "photo": {
+                            "type": "photo",
+                            "media": media_ref,
+                        },
+                    }
+                )
             else:
                 blocks.append(
                     {
                         "type": "video",
-                        "video": media_ref,
-                        "supports_streaming": True,
+                        "video": {
+                            "type": "video",
+                            "media": media_ref,
+                            "supports_streaming": True,
+                        },
                     }
                 )
 
@@ -499,7 +506,7 @@ async def _send_slideshow_rich_message(
             "blocks": blocks,
         }
         if caption:
-            slideshow_block["caption"] = caption[:1024]
+            slideshow_block["caption"] = {"text": caption[:1024]}
 
         rich_message_obj: Dict[str, Any] = {
             "is_rtl": True,
@@ -535,10 +542,14 @@ async def _send_slideshow_rich_message(
             res = await tg_api("sendRichMessage", json_payload=payload, timeout=75.0)
 
         if res.get("ok"):
+            _last_rich_error = ""
             fids = _extract_slides_file_ids_from_rich_response(res.get("result") or {})
             return True, fids, ""
 
-        return False, [], str(res.get("description") or "sendRichMessage rejected")
+        err_desc = str(res.get("description") or "sendRichMessage rejected")
+        _last_rich_error = f"{res.get('error_code', '')} {err_desc}".strip()[:220]
+        log.warning("sendRichMessage rejected: %s", _last_rich_error)
+        return False, [], err_desc
     finally:
         for fh in open_handles:
             try:
@@ -562,11 +573,9 @@ async def _send_media_group_fallback(
     any_sent = False
     last_err = ""
 
-    # تقسیم‌بندی به بسته‌های حداکثر ۱۰ اسلاید (سقف رسمی sendMediaGroup)
     for chunk_start in range(0, len(items), 10):
         chunk = items[chunk_start : chunk_start + 10]
         if len(chunk) == 1:
-            # یک اسلاید باقی‌مانده در بسته آخر به صورت تکی ارسال می‌شود
             single = chunk[0]
             mtype = single["media_type"]
             method = "sendPhoto" if mtype == "photo" else "sendVideo"
@@ -577,7 +586,13 @@ async def _send_media_group_fallback(
                     res = await tg_api(
                         method,
                         data={"chat_id": str(chat_id), "caption": caption if chunk_start == 0 else ""},
-                        files={field: (single.get("filename") or "media.bin", fp, single.get("mime") or "application/octet-stream")},
+                        files={
+                            field: (
+                                single.get("filename") or "media.bin",
+                                fp,
+                                single.get("mime") or "application/octet-stream",
+                            )
+                        },
                         timeout=120.0,
                     )
             else:
@@ -684,10 +699,6 @@ async def _deliver_slideshow_to_user(
     reply_to: Optional[int],
     cached_slides: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[bool, List[Dict[str, str]], str]:
-    """
-    مدیریت کامل ارسال پست اسلایدی (اول کش/HTTP URL با sendRichMessage،
-    سپس دانلود اسلایدهای نامناسب و تلاش مجدد، و در نهایت Fallback به sendMediaGroup).
-    """
     caption = _brand_footer()
     temp_ids_to_clean: List[str] = []
 
@@ -719,11 +730,9 @@ async def _deliver_slideshow_to_user(
         if not valid_slides:
             return False, [], "حجم فایل‌های این پست بیش از سقف مجاز تلگرام است."
 
-        # آماده‌سازی اسلایدها: هر اسلاید زیر سقف HTTP URL مستقیم می‌رود؛
-        # فقط اسلایدهای نیازمند آپلود روی دیسک سرور دوم دانلود می‌شوند (با کنترل سقف مجموع حجم)
         prepared_items: List[Dict[str, Any]] = []
         total_upload_bytes = 0
-        max_total_multipart = 46 * 1024 * 1024  # محافظت از سقف ۵۰MB درخواست و رم Railway
+        max_total_multipart = 46 * 1024 * 1024
 
         for slide in valid_slides:
             if slide.telegram_direct_safe and not slide.needs_bridge:
@@ -757,7 +766,6 @@ async def _deliver_slideshow_to_user(
                         temp_store.delete_file(rec.file_id)
 
         if len(prepared_items) == 1:
-            # اگر فقط یک اسلاید قابل ارسال ماند، تکی ارسال شود
             only_slide: MediaSlide = prepared_items[0]["slide"]
             ok_s, fid_s, err_s = await _send_single_media_to_user(
                 chat_id=chat_id,
@@ -770,19 +778,19 @@ async def _deliver_slideshow_to_user(
             )
             return ok_s, ([{"media_type": only_slide.media_type, "file_id": fid_s}] if fid_s else []), err_s
 
-        # تلاش ۱: ارسال بومی اسلایدشو با sendRichMessage
+        # تلاش ۱: ارسال اسلایدر بومی تلگرام با sendRichMessage
         ok, fids, err = await _send_slideshow_rich_message(
             chat_id, prepared_items, caption, reply_markup, reply_to
         )
         if ok:
             return True, fids, ""
 
-        log.info("sendRichMessage attempt 1 failed (%s)", err)
-
-        # اگر خطای HTTP URL از سمت تلگرام رخ داد، اسلایدهای URL را دانلود کرده و دوباره تلاش می‌کنیم
-        if any(p["local_path"] is None for p in prepared_items) and any(
-            k in err.lower() for k in ("http", "url", "webpage", "failed to get", "wrong file")
-        ):
+        # اگر خطا از نوع دانلود نشدن HTTP URL توسط تلگرام بود، اسلایدها دانلود شده و دوباره با sendRichMessage تست می‌شوند
+        err_low = err.lower()
+        url_fetch_error = any(
+            k in err_low for k in ("http", "url", "webpage", "failed to get", "wrong file")
+        )
+        if url_fetch_error and any(p["local_path"] is None for p in prepared_items):
             for item in prepared_items:
                 if item["local_path"] is not None:
                     continue
@@ -805,12 +813,36 @@ async def _deliver_slideshow_to_user(
                 return True, fids_retry, ""
             err = err_retry
 
-        # تلاش ۲ (Fallback قطعی): ارسال با sendMediaGroup + دکمه‌ها زیر آلبوم
+        # تلاش ۲ (Fallback قطعی): ارسال با sendMediaGroup + دکمه‌های شیشه‌ای زیر آلبوم
         ok_mg, fids_mg, err_mg = await _send_media_group_fallback(
             chat_id, prepared_items, caption, reply_markup, reply_to
         )
         if ok_mg:
             return True, fids_mg, ""
+
+        # اگر sendMediaGroup هم با URL خطا داد، دانلود محلی انجام شده و با فایل‌های لوکال sendMediaGroup زده می‌شود
+        if any(p["local_path"] is None for p in prepared_items):
+            for item in prepared_items:
+                if item["local_path"] is not None:
+                    continue
+                rec = await download_slide_to_temp(
+                    item["slide"],
+                    fallback_page_url=extracted.canonical_url,
+                    platform=extracted.platform,
+                )
+                if rec and rec.path.exists() and (total_upload_bytes + rec.size_bytes <= max_total_multipart):
+                    total_upload_bytes += rec.size_bytes
+                    temp_ids_to_clean.append(rec.file_id)
+                    item["local_path"] = rec.path
+                    item["mime"] = rec.mime_type
+                    item["filename"] = rec.filename
+
+            ok_mg2, fids_mg2, err_mg2 = await _send_media_group_fallback(
+                chat_id, prepared_items, caption, reply_markup, reply_to
+            )
+            if ok_mg2:
+                return True, fids_mg2, ""
+            return False, [], err_mg2 or err_mg or err
 
         return False, [], err_mg or err
     finally:
@@ -828,16 +860,11 @@ async def _upload_slide_to_bridge_channel(
     fallback_page_url: str = "",
     platform: str = "social",
 ) -> Optional[Dict[str, Any]]:
-    """
-    آپلود یک فایل سنگین داخل کانال خصوصی پل (BRIDGE_CHANNEL_ID) توسط ربات دانلودر،
-    جهت کپی مستقیم توسط @AIOctabot با ترافیک خروجی صفر روی Railway اول.
-    """
     if not BRIDGE_CHANNEL_ID or not DOWNLOADER_BOT_TOKEN:
         return None
     if slide.too_large:
         return None
 
-    # اگر فایل قبلاً روی دیسک دانلود نشده، همین الان دانلودش کن
     local_path: Optional[Path] = Path(slide.local_path) if slide.local_path else None
     temp_fid_created = ""
 
@@ -896,7 +923,6 @@ async def _upload_slide_to_bridge_channel(
         log.warning("Bridge upload failed for %s: %s", url_hash, res.get("description"))
         return None
     finally:
-        # پس از آپلود موفق به کانال پل، فایل موقت از دیسک پاک می‌شود تا فضا آزاد بماند
         if temp_fid_created:
             temp_store.delete_file(temp_fid_created)
         elif slide.temp_file_id:
@@ -907,7 +933,7 @@ async def _upload_slide_to_bridge_channel(
 
 
 # =========================================================
-# ۵. پردازشگر پیام‌ها و دکمه‌های ربات دانلودر عمومی (Webhook)
+# ۵. پردازشگر پیام‌ها، دستورات ادمین و دکمه‌های ربات دانلودر عمومی
 # =========================================================
 
 async def _handle_public_download(
@@ -920,7 +946,6 @@ async def _handle_public_download(
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
 
-    # اگر کاربر در متن پیام صراحتاً آهنگ این لینک را خواسته (مثل «آهنگشو بفرست»)
     if want_music_directly:
         await _handle_public_recognize_flow(
             chat_id=chat_id,
@@ -931,7 +956,7 @@ async def _handle_public_download(
         )
         return
 
-    allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="dl")
+    allowed, _, limit = await redis_pool.check_and_consume_quota(user_id, action="dl")
     if not allowed:
         await tg_send_message(
             chat_id=chat_id,
@@ -1011,7 +1036,6 @@ async def _handle_public_download(
                 await tg_send_message(chat_id, err_txt, reply_to=message_id, parse_mode="")
             return
 
-        # ثبت مرجع دکمه‌های شیشه‌ای
         await redis_pool.save_callback_ref(
             url_hash,
             {
@@ -1070,7 +1094,6 @@ async def _handle_public_download(
                     )
                 return
 
-        # شکست کامل ارسال ← بازگرداندن سهمیه کاربر
         await redis_pool.refund_quota(user_id, action="dl")
         await redis_pool.bump_stat("dl_failed")
         fail_text = f"❌ خطا در ارسال فایل: {err or 'مشکل موقت در ارتباط با تلگرام یا سرور مبدا.'}"
@@ -1095,7 +1118,6 @@ async def _handle_public_recognize_flow(
     raw_url: str,
     url_hash: str,
 ) -> None:
-    """تشخیص موزیک و ارسال فایل MP3 کامل در ربات دانلودر عمومی."""
     allowed, _, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
     if not allowed:
         await tg_send_message(
@@ -1146,27 +1168,24 @@ async def _handle_public_recognize_flow(
 
         caption_audio = f"🎵 <b>{html.escape(music_res.display_name())}</b>\n{_brand_footer()}"
 
-        # حالت الف: ارسال فوری از کش Redis ربات دانلودر
         if music_res.cached_file_id:
-            res = await tg_api(
-                "sendAudio",
-                json_payload={
-                    "chat_id": chat_id,
-                    "audio": music_res.cached_file_id,
-                    "caption": caption_audio,
-                    "parse_mode": "HTML",
-                    "reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}
-                    if reply_to
-                    else None,
-                },
-                timeout=30.0,
-            )
+            audio_payload: Dict[str, Any] = {
+                "chat_id": chat_id,
+                "audio": music_res.cached_file_id,
+                "caption": caption_audio,
+                "parse_mode": "HTML",
+            }
+            if reply_to:
+                audio_payload["reply_parameters"] = {
+                    "message_id": reply_to,
+                    "allow_sending_without_reply": True,
+                }
+            res = await tg_api("sendAudio", json_payload=audio_payload, timeout=30.0)
             if res.get("ok"):
                 await tg_delete_message(chat_id, status_mid)
                 await redis_pool.bump_stat("rec_cache_hit")
                 return
 
-        # حالت ب: آپلود فایل MP3 آماده روی دیسک محلی و ذخیره file_id در Redis
         local_p = Path(music_res.local_path) if music_res.local_path else None
         try:
             if local_p and local_p.exists():
@@ -1244,7 +1263,6 @@ async def _handle_caption_callback(
         )
         return
 
-    # ارسال متن کامل کپشن (در صورت طولانی بودن در قطعات ۳۸۰۰ کاراکتری)
     header = "📝 کپشن پست:\n\n"
     full_text = f"{header}{caption}"
     for i in range(0, len(full_text), 3800):
@@ -1258,7 +1276,6 @@ async def _handle_caption_callback(
 
 
 async def _handle_admin_debug(chat_id: int, reply_to: int) -> None:
-    """گزارش جامع وضعیت سیستم، اکانت‌های Redis، کانال پل و آمار سرویس برای ادمین."""
     uptime_min = int((time.time() - START_TIME) // 60)
     cfg = get_config_summary()
     pings = await redis_pool.ping_all()
@@ -1273,9 +1290,13 @@ async def _handle_admin_debug(chat_id: int, reply_to: int) -> None:
         f"🔐 Worker Secret: {'✅ فعال' if cfg['worker_secret_configured'] else '❌ تنظیم نشده'}",
         f"🌉 کانال خصوصی پل (&gt;20MB): {'✅ فعال' if cfg['bridge_channel_enabled'] else '⚪ غیرفعال'}",
         f"🗂 فایل‌های موقت فعال: <code>{tmp_stats['active_files']}</code> ({tmp_stats['total_mb']} MB)",
-        "",
-        "🗄 <b>وضعیت استخر Upstash Redis:</b>",
     ]
+
+    if _last_rich_error:
+        lines.append(f"⚠️ آخرین خطای sendRichMessage: <code>{html.escape(_last_rich_error)}</code>")
+
+    lines.append("")
+    lines.append("🗄 <b>وضعیت استخر Upstash Redis:</b>")
     if not pings:
         lines.append("• ❌ هیچ اکانت Redis تنظیم نشده است.")
     else:
@@ -1293,12 +1314,80 @@ async def _handle_admin_debug(chat_id: int, reply_to: int) -> None:
         for k, v in sorted(stats.items()):
             lines.append(f"• <code>{html.escape(k)}</code>: {v}")
 
+    lines.append("")
+    lines.append("🔎 دستورات ادمین: <code>/inspect &lt;لینک&gt;</code> | <code>/clearcache &lt;لینک&gt;</code>")
+
     await tg_send_message(chat_id, "\n".join(lines), reply_to=reply_to, parse_mode="HTML")
 
 
+async def _handle_admin_inspect(chat_id: int, reply_to: int, target_url: str) -> None:
+    """تست زنده تمام لایه‌های استخراج اینستاگرام و نمایش گزارش دقیق در تلگرام."""
+    wait_msg = await tg_send_message(
+        chat_id, "🔍 در حال تست هم‌زمان تمام ۷ لایه استخراج اینستاگرام...", reply_to=reply_to, parse_mode=""
+    )
+    wait_mid = int(wait_msg["message_id"]) if wait_msg else 0
+
+    report = await inspect_instagram_layers(target_url)
+    url_hash = str(report.get("url_hash") or "")
+    cached_dl = await redis_pool.get_social_media_cache(url_hash, bot_tag=BOT_CACHE_TAG) if url_hash else None
+    meta = await redis_pool.get_social_meta(url_hash) if url_hash else None
+
+    lines = [
+        "🔬 <b>گزارش زنده لایه‌های استخراج اینستاگرام</b>",
+        f"🔗 لینک نرمال: <code>{html.escape(str(report.get('canonical', '')))}</code>",
+        f"🆔 Shortcode: <code>{html.escape(str(report.get('shortcode', '')))}</code> | Hash: <code>{html.escape(url_hash)}</code>",
+    ]
+    if cached_dl:
+        c_slides = len(cached_dl.get("slides") or []) if cached_dl.get("is_slideshow") else 1
+        lines.append(f"💾 کش فعلی در Redis (dl): <code>{c_slides}</code> اسلاید (slideshow={cached_dl.get('is_slideshow')})")
+    else:
+        lines.append("💾 کش فعلی در Redis (dl): خالی")
+
+    if meta:
+        lines.append(f"📝 کپشن در متادیتا: <code>{len(str(meta.get('caption') or ''))}</code> کاراکتر")
+
+    lines.append("")
+    layers = report.get("layers") or {}
+    if report.get("error"):
+        lines.append(f"❌ {html.escape(str(report['error']))}")
+    else:
+        for name, status in layers.items():
+            icon = "✅" if str(status).startswith("OK") else ("⚠️" if str(status).startswith("EMPTY") else "❌")
+            lines.append(f"• {icon} <b>{html.escape(name)}</b>: <code>{html.escape(str(status))}</code>")
+
+    if _last_rich_error:
+        lines.append("")
+        lines.append(f"⚠️ آخرین خطای sendRichMessage: <code>{html.escape(_last_rich_error)}</code>")
+
+    out_text = "\n".join(lines)
+    if wait_mid:
+        await tg_edit_message(chat_id, wait_mid, out_text, parse_mode="HTML")
+    else:
+        await tg_send_message(chat_id, out_text, reply_to=reply_to, parse_mode="HTML")
+
+
+async def _handle_admin_clearcache(chat_id: int, reply_to: int, target_url: str) -> None:
+    """پاک کردن کش قدیمی یک لینک از Redis (برای هر دو ربات، متادیتا و کانال پل)."""
+    canonical = normalize_social_url(target_url)
+    url_hash = compute_url_hash(canonical)
+    keys = [
+        f"octa:soc:{BOT_CACHE_TAG}:{url_hash}",
+        f"octa:soc:main:{url_hash}",
+        f"octa:socmeta:{url_hash}",
+        f"octa:bridge:{url_hash}",
+        f"octa:cb:{url_hash}",
+    ]
+    for k in keys:
+        await redis_pool.delete_key(k, use_core=False)
+    await tg_send_message(
+        chat_id,
+        f"🧹 کش Redis برای لینک زیر پاک شد:\n<code>{html.escape(canonical)}</code>\nHash: <code>{url_hash}</code>",
+        reply_to=reply_to,
+        parse_mode="HTML",
+    )
+
+
 async def _process_telegram_update(update: Dict[str, Any]) -> None:
-    """پردازش ناهمگام آپدیت‌های دریافتی از Webhook ربات دانلودر عمومی."""
-    # ۱. پردازش دکمه‌های شیشه‌ای (CallbackQuery)
     cb = update.get("callback_query")
     if isinstance(cb, dict):
         cb_id = str(cb.get("id") or "")
@@ -1339,7 +1428,6 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         await tg_answer_callback(cb_id)
         return
 
-    # ۲. پردازش پیام‌های متنی و ریپلای
     msg = update.get("message")
     if not isinstance(msg, dict):
         return
@@ -1356,7 +1444,6 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
     if user_id:
         await redis_pool.register_user(user_id)
 
-    # دستورات پایه
     if text.startswith("/start"):
         welcome = (
             f"👋 سلام! به ربات دانلودر هوشمند <b>{html.escape(BRAND_NAME)}</b> خوش آمدید.\n\n"
@@ -1388,21 +1475,54 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         await tg_send_message(chat_id, help_txt, reply_to=message_id, parse_mode="HTML")
         return
 
-    if text.startswith("/debug") and ADMIN_USER_ID and user_id == ADMIN_USER_ID:
-        await _handle_admin_debug(chat_id, message_id)
-        return
+    # دستورات اختصاصی ادمین
+    if ADMIN_USER_ID and user_id == ADMIN_USER_ID:
+        if text.startswith("/debug"):
+            await _handle_admin_debug(chat_id, message_id)
+            return
 
-    if text.startswith("/setwebhook") and ADMIN_USER_ID and user_id == ADMIN_USER_ID:
-        wh_res = await tg_register_webhook()
-        await tg_send_message(
-            chat_id,
-            f"🔗 نتیجه ثبت Webhook:\n<code>{html.escape(json.dumps(wh_res, ensure_ascii=False)[:1000])}</code>",
-            reply_to=message_id,
-            parse_mode="HTML",
-        )
-        return
+        if text.startswith("/setwebhook"):
+            wh_res = await tg_register_webhook()
+            await tg_send_message(
+                chat_id,
+                f"🔗 نتیجه ثبت Webhook:\n<code>{html.escape(json.dumps(wh_res, ensure_ascii=False)[:1000])}</code>",
+                reply_to=message_id,
+                parse_mode="HTML",
+            )
+            return
 
-    # بررسی ریپلای با درخواست موزیک روی پیامی که قبلاً لینک داشته
+        if text.startswith("/inspect"):
+            target = extract_social_url(text)
+            if not target and isinstance(msg.get("reply_to_message"), dict):
+                rep = msg["reply_to_message"]
+                target = extract_social_url((rep.get("text") or rep.get("caption") or "").strip())
+            if not target:
+                await tg_send_message(
+                    chat_id,
+                    "لطفاً لینک اینستاگرام را جلوی دستور بفرستید (یا روی پیام لینک ریپلای کنید):\n<code>/inspect https://www.instagram.com/p/...</code>",
+                    reply_to=message_id,
+                    parse_mode="HTML",
+                )
+                return
+            await _handle_admin_inspect(chat_id, message_id, target)
+            return
+
+        if text.startswith("/clearcache"):
+            target = extract_social_url(text)
+            if not target and isinstance(msg.get("reply_to_message"), dict):
+                rep = msg["reply_to_message"]
+                target = extract_social_url((rep.get("text") or rep.get("caption") or "").strip())
+            if not target:
+                await tg_send_message(
+                    chat_id,
+                    "لطفاً لینک را جلوی دستور بفرستید (یا روی لینک ریپلای کنید):\n<code>/clearcache https://www.instagram.com/p/...</code>",
+                    reply_to=message_id,
+                    parse_mode="HTML",
+                )
+                return
+            await _handle_admin_clearcache(chat_id, message_id, target)
+            return
+
     reply_msg = msg.get("reply_to_message")
     if isinstance(reply_msg, dict) and MUSIC_INTENT_RE.search(text):
         replied_text = (reply_msg.get("text") or reply_msg.get("caption") or "").strip()
@@ -1417,7 +1537,6 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
             )
             return
 
-    # استخراج لینک شبکه اجتماعی از پیام
     found_url = extract_social_url(text)
     if found_url:
         want_music = bool(MUSIC_INTENT_RE.search(text.replace(found_url, "")))
@@ -1430,7 +1549,6 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         )
         return
 
-    # پیام متنی بدون لینک در چت خصوصی
     if chat.get("type") == "private" and text and not text.startswith("/"):
         await tg_send_message(
             chat_id=chat_id,
@@ -1508,7 +1626,6 @@ async def lifespan(app: FastAPI):
     log.info("Starting Octa-Downloader service (App Sleeping ready)...")
     _cleanup_task = asyncio.create_task(_periodic_temp_cleanup())
 
-    # ثبت خودکار Webhook ربات دانلودر عمومی در پس‌زمینه (بدون کند کردن زمان بیدار شدن سرور)
     if DOWNLOADER_BOT_TOKEN and PUBLIC_BASE_URL:
         _spawn_bg(tg_register_webhook())
 
@@ -1529,7 +1646,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Octa Downloader Bot & Worker API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -1556,7 +1673,6 @@ async def telegram_webhook(
     request: Request,
     x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
 ) -> Dict[str, bool]:
-    """دریافت فوری آپدیت‌های تلگرام و انتقال پردازش به پس‌زمینه جهت پاسخ زیر ۵۰ میلی‌ثانیه."""
     if WEBHOOK_SECRET_TOKEN:
         if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
             x_telegram_bot_api_secret_token, WEBHOOK_SECRET_TOKEN
@@ -1580,10 +1696,6 @@ async def serve_signed_temp_file(
     exp: int = Query(...),
     sig: str = Query(...),
 ):
-    """
-    تحویل امن فایل‌های موقت امضاشده (ویدیو/عکس زیر 20MB و فایل‌های MP3) به سرورهای تلگرام.
-    پشتیبانی هم‌زمان از GET و HEAD (برای بررسی هدر توسط تلگرام).
-    """
     rec = temp_store.verify_and_get(file_name, exp=exp, sig=sig)
     if not rec or not rec.path.exists():
         raise HTTPException(status_code=404, detail="Temp file expired or invalid signature")
@@ -1630,6 +1742,7 @@ async def worker_status(
         "redis": redis_report,
         "temp_store": temp_store.stats(),
         "stats": await redis_pool.get_stats(),
+        "last_rich_error": _last_rich_error,
     }
 
 
@@ -1638,12 +1751,6 @@ async def worker_download(
     req: WorkerDownloadRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """
-    موتور اصلی دانلود برای @AIOctabot (ترافیک خروجی صفر روی Railway اول):
-    - زیر 20MB ویدیو / 5MB عکس سازگار با تلگرام ← direct_url (ترافیک هر دو سرور صفر)
-    - زیر 20MB ویدیو / 5MB عکس ناسازگار با تلگرام ← temp_url امضاشده (تلگرام مستقیم از Railway دوم می‌کشد)
-    - بالای 20MB ویدیو / 5MB عکس ← آپلود در کانال خصوصی پل و برگرداندن bridge_channel_id + bridge_message_id
-    """
     _verify_worker_secret(x_worker_secret)
     await redis_pool.bump_stat("api_download_calls")
 
@@ -1651,7 +1758,6 @@ async def worker_download(
     url_hash = compute_url_hash(canonical)
     bot_tag = (req.bot_tag or "main").lower()
 
-    # لایه ۰: بررسی کش اختصاصی @AIOctabot در استخر چنداکانتی Redis
     if not req.force_download_indices:
         cached_media = await redis_pool.get_social_media_cache(url_hash, bot_tag=bot_tag)
         if cached_media:
@@ -1666,7 +1772,6 @@ async def worker_download(
                 "meta": meta,
             }
 
-        # بررسی کش کانال خصوصی پل (برای فایل‌های سنگینی که قبلاً آپلود شده‌اند)
         if req.use_bridge and BRIDGE_CHANNEL_ID:
             bridge_cached = await redis_pool.get_bridge_cache(url_hash)
             if bridge_cached and bridge_cached.get("items"):
@@ -1685,7 +1790,6 @@ async def worker_download(
     if not extracted.ok or not extracted.slides:
         return extracted.to_public_dict()
 
-    # ثبت مرجع دکمه‌های شیشه‌ای در Redis مشترک
     await redis_pool.save_callback_ref(
         url_hash,
         {
@@ -1709,7 +1813,6 @@ async def worker_download(
             enriched_slides.append(slide_dict)
             continue
 
-        # تصمیم‌گیری هوشمند برای هر اسلاید بر اساس شرط حجم و نیاز به دانلود روی سرور دوم
         must_download = (
             slide.needs_bridge
             or (not slide.telegram_direct_safe)
@@ -1727,7 +1830,6 @@ async def worker_download(
                     slide_dict["too_large"] = True
                     slide_dict["delivery"] = "too_large"
                 else:
-                    # در صورت شکست دانلود محلی، لینک مستقیم حفظ می‌شود تا شانس آخر بررسی شود
                     slide_dict["delivery"] = "direct_url"
                 enriched_slides.append(slide_dict)
                 continue
@@ -1735,7 +1837,6 @@ async def worker_download(
             slide_dict["size_bytes"] = slide.size_bytes
             slide_dict["needs_bridge"] = slide.needs_bridge
 
-            # اگر حجم واقعی فایل از سقف HTTP URL تلگرام (>20MB ویدیو / >5MB عکس) بیشتر بود:
             if slide.needs_bridge and req.use_bridge and BRIDGE_CHANNEL_ID and DOWNLOADER_BOT_TOKEN:
                 br = await _upload_slide_to_bridge_channel(
                     slide=slide,
@@ -1752,17 +1853,14 @@ async def worker_download(
                     enriched_slides.append(slide_dict)
                     continue
 
-            # فایل زیر 20MB/5MB (یا حالت نبود کانال پل) ← تحویل با لینک موقت امضاشده
             slide_dict["delivery"] = "temp_url"
             slide_dict["temp_file_id"] = rec.file_id
             slide_dict["temp_url"] = rec.signed_url
             enriched_slides.append(slide_dict)
         else:
-            # حالت ایده‌آل (ویدیو ≤ 20MB / عکس ≤ 5MB روی هاست سازگار) ← HTTP URL مستقیم
             slide_dict["delivery"] = "direct_url"
             enriched_slides.append(slide_dict)
 
-    # ذخیره کش کانال پل در صورتی که کل پست از طریق کانال پل آماده شده باشد
     if bridge_records and len(bridge_records) == len(extracted.slides):
         await redis_pool.save_bridge_cache(
             url_hash,
@@ -1784,11 +1882,6 @@ async def worker_prepare_temp(
     req: WorkerPrepareTempRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """
-    اندپوینت پشتیبان سریع برای زمانی که @AIOctabot یک direct_url را به تلگرام داده
-    ولی تلگرام خطای failed to get HTTP URL content برگردانده است:
-    سرور دوم همان اسلایدها را دانلود کرده و temp_url امضاشده (یا کانال پل) برمی‌گرداند.
-    """
     _verify_worker_secret(x_worker_secret)
     await redis_pool.bump_stat("api_prepare_temp_calls")
 
@@ -1805,10 +1898,6 @@ async def worker_recognize_music(
     req: WorkerRecognizeRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """
-    تشخیص موزیک درخواستی (On-Demand) و آماده‌سازی فایل MP3 زیر ۱۹ مگابایت با لینک موقت امضاشده
-    جهت ارسال مستقیم توسط @AIOctabot با ترافیک خروجی صفر روی Railway اول.
-    """
     _verify_worker_secret(x_worker_secret)
     await redis_pool.bump_stat("api_recognize_calls")
 
@@ -1846,7 +1935,6 @@ async def worker_music_search(
     req: WorkerMusicSearchRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """جستجو و دانلود مستقیم MP3 (با تگ ID3 برند @AIOctabot و لینک موقت امضاشده)."""
     _verify_worker_secret(x_worker_secret)
     await redis_pool.bump_stat("api_music_search_calls")
 
