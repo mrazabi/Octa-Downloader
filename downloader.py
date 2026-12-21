@@ -1,12 +1,12 @@
 """
 موتور مرکزی استخراج، دانلود چندلایه، مدیریت لینک‌های موقت امضاشده و تشخیص موزیک (On-Demand).
 
-نسخه اصلاح‌شده با پشتیبانی کامل از پست‌های اسلایدی اینستاگرام روی آی‌پی دیتاسنتر Railway:
-1. پارس دقیق contextJSON (دابل-دیکد JSON) در صفحه Embed اینستاگرام (تمام اسلایدها + کپشن کامل)
-2. پشتیبانی از هر دو ساختار GraphQL قدیمی (edge_sidecar_to_children) و جدید (carousel_media)
-3. اسکن چنداسلایدی هوشمند روی میرورها (/p/{shortcode}/1, /2, /3, ...) + استخراج کپشن از OpenGraph
-4. انتخاب خودکار نتیجه‌ای با بیشترین تعداد اسلاید و ادغام کپشن برای پست‌های /p/
-5. سنجش حجم بدون دانلود (HEAD / Range) برای شرط 20MB ویدیو و 5MB عکس
+نسخه ارتقایافته برای استخراج قطعی پست‌های اسلایدی و کپشن اینستاگرام روی آی‌پی Railway:
+1. اولویت vxinstagram.com (دارای پشتیبانی رسمی از آلبوم‌ها و مسیر /p/{shortcode}/{idx}/) + eeinstagram / zzinstagram / kkinstagram
+2. عدم توقف زودهنگام روی نتیجه ۱ اسلایدی؛ مقایسه بین میرورها و انتخاب بیشترین تعداد اسلاید + کامل‌ترین کپشن
+3. لایه جدید ig_page_sjs جهت استخراج مستقیم JSON داخل تگ‌های <script type="application/json" data-sjs>
+4. پارس دقیق contextJSON در Embed + GraphQL با چند doc_id
+5. تابع تشخیصی inspect_instagram_layers جهت تست زنده تمام لایه‌ها از طریق دستور ادمینی /inspect در تلگرام
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ log = logging.getLogger("octa.downloader")
 SOCIAL_URL_RE = re.compile(
     r"(https?://(?:www\.|m\.|mobile\.|vt\.|vm\.|d\.)?"
     r"(?:instagram\.com|instagr\.am|ddinstagram\.com|kkinstagram\.com|vxinstagram\.com|"
+    r"eeinstagram\.com|zzinstagram\.com|"
     r"tiktok\.com|youtube\.com|youtu\.be|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|"
     r"pin\.it|pinterest\.com|aparat\.com|reddit\.com|redd\.it|facebook\.com|fb\.watch|"
     r"threads\.net|threads\.com|soundcloud\.com|vimeo\.com|dailymotion\.com|twitch\.tv)"
@@ -101,8 +102,9 @@ TELEGRAM_FRIENDLY_HOSTS = (
     "redditmedia.com",
     "aparat.com",
     "cdn.aparat.com",
-    "kkinstagram.com",
     "vxinstagram.com",
+    "kkinstagram.com",
+    "eeinstagram.com",
 )
 
 TELEGRAM_UNFRIENDLY_HOSTS = (
@@ -466,6 +468,16 @@ def _clean_caption(text: str) -> str:
     if not text:
         return ""
     cleaned = html.unescape(text).replace("\r\n", "\n").strip()
+    # حذف عبارات پیش‌فرض و بی‌معنی که برخی میرورها به جای کپشن واقعی برمی‌گردانند
+    low = cleaned.lower()
+    if low in {
+        "instagram",
+        "view on instagram",
+        "watch on instagram",
+        "vxinstagram",
+        "kkinstagram",
+    }:
+        return ""
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned[:3800]
 
@@ -571,7 +583,7 @@ async def _probe_all_slides(slides: List[MediaSlide]) -> List[MediaSlide]:
 
 
 # =========================================================
-# ۶. لایه‌های استخراج اینستاگرام (GraphQL / Embed contextJSON / Mirrors Multi-Slide)
+# ۶. لایه‌های استخراج اینستاگرام (Page data-sjs / Embed / GraphQL / Mirrors Multi-Slide)
 # =========================================================
 
 def _extract_ig_shortcode(url: str) -> Optional[str]:
@@ -580,7 +592,6 @@ def _extract_ig_shortcode(url: str) -> Optional[str]:
 
 
 def _pick_best_ig_candidate(candidates: Any) -> Tuple[str, int, int]:
-    """انتخاب باکیفیت‌ترین عکس یا ویدیو از لیست candidates / video_versions اینستاگرام."""
     if not isinstance(candidates, list) or not candidates:
         return "", 0, 0
     best = max(
@@ -596,16 +607,9 @@ def _pick_best_ig_candidate(candidates: Any) -> Tuple[str, int, int]:
 def _parse_ig_node_to_result(
     node: Dict[str, Any], raw_url: str, canonical: str, url_hash: str, layer_name: str
 ) -> Optional[ExtractionResult]:
-    """
-    پارس هوشمند هر دو ساختار اینستاگرام:
-    1) ساختار GraphQL (edge_sidecar_to_children / display_url / video_url)
-    2) ساختار جدید REST/Polaris (carousel_media / image_versions2 / video_versions)
-    """
     slides: List[MediaSlide] = []
 
-    # حالت ۱: اسلایدشو در ساختار GraphQL (edge_sidecar_to_children)
     sidecar = (node.get("edge_sidecar_to_children") or {}).get("edges") or []
-    # حالت ۲: اسلایدشو در ساختار جدید (carousel_media)
     carousel_media = node.get("carousel_media") or []
 
     if sidecar:
@@ -693,7 +697,6 @@ def _parse_ig_node_to_result(
     if not slides:
         return None
 
-    # استخراج متن کامل کپشن از هر دو ساختار
     caption = ""
     cap_edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
     if cap_edges and isinstance(cap_edges[0], dict):
@@ -730,12 +733,7 @@ def _parse_ig_node_to_result(
 
 
 def _extract_embedded_json_object(body: str, key_name: str) -> Optional[Dict[str, Any]]:
-    """
-    استخراج دقیق آبجکت یا رشته JSON داخل HTML صفحه Embed اینستاگرام با JSONDecoder.raw_decode
-    (بدون شکستن روی آکولادهای تودرتو یا کوتیشن‌های escape‌شده مثل contextJSON).
-    """
     decoder = json.JSONDecoder()
-    # حالت ۱: مقدار رشته JSON داخل کلید "contextJSON":"{\"context\":...}"
     for pattern in (rf'"{re.escape(key_name)}"\s*:\s*', rf'\\"{re.escape(key_name)}\\"\s*:\s*'):
         for m in re.finditer(pattern, body):
             pos = m.end()
@@ -758,6 +756,96 @@ def _extract_embedded_json_object(body: str, key_name: str) -> Optional[Dict[str
                             return parsed
                 except Exception:
                     continue
+    return None
+
+
+def _find_ig_media_node_recursive(obj: Any, shortcode: str) -> Optional[Dict[str, Any]]:
+    """جستجوی بازگشتی برای یافتن آبجکت اصلی پست (carousel_media یا edge_sidecar_to_children) در JSON صفحه."""
+    if isinstance(obj, dict):
+        code = obj.get("code") or obj.get("shortcode") or ""
+        has_media = bool(
+            obj.get("carousel_media")
+            or obj.get("edge_sidecar_to_children")
+            or obj.get("video_versions")
+            or obj.get("image_versions2")
+            or obj.get("display_url")
+        )
+        if has_media and (not code or str(code) == shortcode):
+            if obj.get("carousel_media") or obj.get("edge_sidecar_to_children"):
+                return obj
+            if str(code) == shortcode:
+                return obj
+
+        for key in ("xdt_shortcode_media", "shortcode_media", "xdt_api__v1__media__shortcode__web_info"):
+            val = obj.get(key)
+            if isinstance(val, dict):
+                if isinstance(val.get("items"), list) and val["items"] and isinstance(val["items"][0], dict):
+                    return val["items"][0]
+                return val
+
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found = _find_ig_media_node_recursive(v, shortcode)
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                found = _find_ig_media_node_recursive(item, shortcode)
+                if found:
+                    return found
+    return None
+
+
+async def _extract_instagram_page_sjs(
+    shortcode: str, raw_url: str, canonical: str, url_hash: str
+) -> Optional[ExtractionResult]:
+    """
+    لایه جدید ۲۰۲۶: استخراج کل اسلایدها و کپشن از تگ‌های
+    <script type="application/json" data-sjs> داخل صفحه اصلی پست اینستاگرام.
+    """
+    client = _get_http_client()
+    page_url = f"https://www.instagram.com/p/{shortcode}/"
+    try:
+        resp = await client.get(
+            page_url,
+            headers={
+                "User-Agent": DEFAULT_BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "none",
+            },
+            timeout=10.0,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return None
+        body = resp.text
+
+        scripts = re.findall(
+            r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>',
+            body,
+            re.DOTALL | re.IGNORECASE,
+        )
+        best: Optional[ExtractionResult] = None
+        for raw_json in scripts:
+            if shortcode not in raw_json and "carousel_media" not in raw_json and "edge_sidecar_to_children" not in raw_json:
+                continue
+            try:
+                parsed_json = json.loads(raw_json)
+            except Exception:
+                continue
+            node = _find_ig_media_node_recursive(parsed_json, shortcode)
+            if isinstance(node, dict):
+                cand = _parse_ig_node_to_result(node, raw_url, canonical, url_hash, "ig_page_sjs")
+                if cand and (best is None or len(cand.slides) > len(best.slides)):
+                    best = cand
+                    if best.is_slideshow:
+                        return best
+        return best
+    except Exception as exc:
+        log.debug("IG page data-sjs failed for %s: %s", shortcode, exc)
     return None
 
 
@@ -789,7 +877,7 @@ async def _extract_instagram_graphql(
             "https://www.instagram.com/api/graphql",
         ):
             try:
-                resp = await client.post(endpoint, headers=headers, data=form_data, timeout=9.0)
+                resp = await client.post(endpoint, headers=headers, data=form_data, timeout=8.0)
                 if resp.status_code != 200:
                     continue
                 payload = resp.json()
@@ -817,10 +905,6 @@ async def _extract_instagram_graphql(
 async def _extract_instagram_embed(
     shortcode: str, raw_url: str, canonical: str, url_hash: str
 ) -> Tuple[Optional[ExtractionResult], str, bool]:
-    """
-    استخراج از صفحه عمومی embed/captioned اینستاگرام.
-    خروجی: (ExtractionResult | None, extracted_caption, looks_like_carousel)
-    """
     client = _get_http_client()
     embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
     try:
@@ -832,13 +916,12 @@ async def _extract_instagram_embed(
                 "Accept-Language": "en-US,en;q=0.9",
                 "Sec-Fetch-Mode": "navigate",
             },
-            timeout=10.0,
+            timeout=9.0,
         )
         if resp.status_code != 200 or not resp.text:
             return None, "", False
         body = resp.text
 
-        # تلاش ۱: دیکد کامل contextJSON (دارای کل اسلایدهای کاروسل + کپشن کامل)
         ctx = _extract_embedded_json_object(body, "contextJSON")
         if isinstance(ctx, dict):
             gql = ctx.get("gql_data") if isinstance(ctx.get("gql_data"), dict) else {}
@@ -855,7 +938,6 @@ async def _extract_instagram_embed(
                 if parsed:
                     return parsed, parsed.caption, parsed.is_slideshow
 
-        # تلاش ۲: جستجوی مستقیم آبجکت gql_data یا shortcode_media در اسکریپت‌های صفحه
         for key in ("gql_data", "shortcode_media"):
             obj = _extract_embedded_json_object(body, key)
             if isinstance(obj, dict):
@@ -867,7 +949,6 @@ async def _extract_instagram_embed(
                     if parsed:
                         return parsed, parsed.caption, parsed.is_slideshow
 
-        # استخراج کپشن از HTML (حتی اگر JSON داخل صفحه نباشد، برای ادغام با لایه میرور ارزشمند است)
         caption = ""
         m_cap = re.search(
             r'<div class="Caption"[^>]*>(.*?)<div class="CaptionComments"',
@@ -882,7 +963,6 @@ async def _extract_instagram_embed(
             )
         if m_cap:
             cap_html = m_cap.group(1)
-            # حذف نام کاربری ابتدای کپشن
             cap_html = re.sub(
                 r'<a[^>]+class="CaptionUsername"[^>]*>.*?</a>',
                 "",
@@ -893,7 +973,6 @@ async def _extract_instagram_embed(
             cap_html = re.sub(r"<[^>]+>", " ", cap_html)
             caption = _clean_caption(cap_html)
 
-        # تشخیص اینکه آیا این پست در HTML نشانه‌ای از چنداسلایدی بودن دارد یا خیر
         looks_carousel = bool(
             re.search(
                 r"(edge_sidecar_to_children|GraphSidecar|Sidecar|coreSpriteRightChevron|carousel_media)",
@@ -902,7 +981,6 @@ async def _extract_instagram_embed(
             )
         )
 
-        # اگر نشانه‌ای از اسلایدشو بود، تک‌عکس EmbeddedMediaImage را برنمی‌گردانیم تا لایه میرور کل اسلایدها را بگیرد
         slides: List[MediaSlide] = []
         m_vid = re.search(r'"video_url"\s*:\s*"([^"]+)"', body)
         if m_vid:
@@ -937,10 +1015,12 @@ async def _extract_instagram_embed(
     return None, "", False
 
 
-def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, bool]:
-    """استخراج لیست ویدیوها/عکس‌ها، کپشن و تشخیص grid از HTML صفحه میرور."""
+def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, bool, str]:
+    """
+    استخراج ویدیوها/عکس‌ها، کپشن، وضعیت grid و لینک oEmbed از HTML صفحه میرور.
+    """
     caption = ""
-    for prop in ("og:description", "twitter:description"):
+    for prop in ("og:description", "twitter:description", "description"):
         m_desc = re.search(
             rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
             page,
@@ -953,8 +1033,23 @@ def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, b
                 re.IGNORECASE,
             )
         if m_desc:
-            caption = _clean_caption(m_desc.group(1))
-            break
+            cand_cap = _clean_caption(m_desc.group(1))
+            if cand_cap:
+                caption = cand_cap
+                break
+
+    oembed_url = ""
+    m_oe = re.search(
+        r'<link[^>]+type=["\']application/json\+oembed["\'][^>]+href=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) or re.search(
+        r'<link[^>]+href=["\']([^"\']+)["\'][^>]+type=["\']application/json\+oembed["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if m_oe:
+        oembed_url = urljoin(base_url, html.unescape(m_oe.group(1).strip()))
 
     video_urls = re.findall(
         r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
@@ -994,198 +1089,239 @@ def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, b
                 seen.add(clean_u)
                 slides.append(MediaSlide(index=len(slides), media_type="photo", direct_url=clean_u))
 
-    return slides, caption, is_grid
+    return slides, caption, is_grid, oembed_url
+
+
+async def _resolve_mirror_media_url(
+    client: httpx.AsyncClient, url: str, mirror_host: str
+) -> Tuple[str, str]:
+    """
+    اگر لینک رسانه روی خود دامنه میرور باشد (مثل /images/... یا d.vxinstagram.com)،
+    یک گام ریدایرکت را دنبال کرده و لینک نهایی fbcdn (و نوع رسانه) را برمی‌گرداند.
+    """
+    if not url or not urlparse(url).hostname:
+        return url, ""
+    if mirror_host not in (urlparse(url).hostname or "").lower():
+        return url, ""
+    try:
+        r = await client.get(
+            url,
+            headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
+            follow_redirects=False,
+            timeout=7.0,
+        )
+        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+            final_u = urljoin(url, r.headers["location"].strip())
+            if "instagram.com/p/" not in final_u.lower():
+                return final_u, ""
+        if r.status_code == 200:
+            ct = (r.headers.get("content-type") or "").lower()
+            if ct.startswith("image/"):
+                return url, "photo"
+            if ct.startswith("video/"):
+                return url, "video"
+    except Exception:
+        pass
+    return url, ""
 
 
 async def _probe_mirror_slide(
     client: httpx.AsyncClient, mirror_host: str, shortcode: str, idx: int
 ) -> Tuple[Optional[MediaSlide], str]:
     """
-    استخراج دقیق اسلاید شماره idx (۱، ۲، ۳، ...) از میرورهای سازگار با InstaFix (kkinstagram / vxinstagram).
-    خروجی: (MediaSlide | None, caption)
+    استخراج اسلاید شماره idx (۱، ۲، ۳، ...) با پشتیبانی از مسیر رسمی با اسلش انتهایی
+    (/p/{shortcode}/{idx}/ در vxinstagram.com) و همچنین حالت بدون اسلش.
     """
-    target_url = f"https://{mirror_host}/p/{shortcode}/{idx}"
+    candidate_urls = (
+        f"https://{mirror_host}/p/{shortcode}/{idx}/",
+        f"https://{mirror_host}/p/{shortcode}/{idx}",
+    )
+
+    for target_url in candidate_urls:
+        try:
+            resp = await client.get(
+                target_url,
+                headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
+                follow_redirects=False,
+                timeout=8.0,
+            )
+
+            # اگر فقط به نسخه با اسلش یا بدون اسلش ریدایرکت شد، ادامه می‌دهیم به مسیر بعدی
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc:
+                    continue
+                full_loc = urljoin(target_url, loc)
+                if full_loc.rstrip("/") == target_url.rstrip("/") and full_loc != target_url:
+                    continue
+                if "/grid/" in full_loc.lower() or "instagram.com/p/" in full_loc.lower():
+                    return None, ""
+                resolved_u, ct_kind = await _resolve_mirror_media_url(client, full_loc, mirror_host)
+                if "instagram.com/p/" in resolved_u.lower():
+                    return None, ""
+                is_vid = ct_kind == "video" or bool(re.search(r"(\.mp4|/videos/)", resolved_u, re.IGNORECASE))
+                is_img = ct_kind == "photo" or bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", resolved_u, re.IGNORECASE))
+                mtype = "video" if (is_vid and not is_img) else "photo"
+                return MediaSlide(index=idx - 1, media_type=mtype, direct_url=resolved_u), ""
+
+            if resp.status_code == 200:
+                ct = (resp.headers.get("content-type") or "").lower()
+                if ct.startswith("image/"):
+                    return MediaSlide(index=idx - 1, media_type="photo", direct_url=target_url), ""
+                if ct.startswith("video/"):
+                    return MediaSlide(index=idx - 1, media_type="video", direct_url=target_url), ""
+
+                if resp.text:
+                    og_slides, cap, _, _ = _extract_og_meta(resp.text, target_url)
+                    if og_slides:
+                        chosen = og_slides[0]
+                        resolved_u, ct_kind = await _resolve_mirror_media_url(
+                            client, chosen.direct_url, mirror_host
+                        )
+                        chosen.direct_url = resolved_u
+                        if ct_kind:
+                            chosen.media_type = ct_kind
+                        chosen.index = idx - 1
+                        return chosen, cap
+                    # صفحه 200 بدون هیچ رسانه یعنی این شماره اسلاید وجود ندارد
+                    return None, ""
+
+            if resp.status_code in (400, 404, 410):
+                return None, ""
+        except Exception as exc:
+            log.debug("Mirror slide probe %s #%d failed: %s", mirror_host, idx, exc)
+            continue
+
+    return None, ""
+
+
+async def _extract_single_mirror_host(
+    host: str, shortcode: str, is_reel: bool, raw_url: str, canonical: str, url_hash: str
+) -> Optional[ExtractionResult]:
+    """استخراج کامل از یک میزبان میرور مشخص (شامل ریشه، oEmbed برای کپشن و اسکن اسلایدهای ۱ تا ۲۰)."""
+    client = _get_http_client()
+    kind = "reel" if is_reel else "p"
+    root_url = f"https://{host}/{kind}/{shortcode}/"
+
     try:
         resp = await client.get(
-            target_url,
+            root_url,
             headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
             follow_redirects=False,
-            timeout=8.0,
+            timeout=9.0,
         )
 
-        # حالت ۱: ریدایرکت مستقیم ۳۰۰ به فایل واقعی روی fbcdn.net یا سرور رسانه
+        root_caption = ""
+        root_slides: List[MediaSlide] = []
+        is_grid = False
+        oembed_url = ""
+
         if resp.status_code in (301, 302, 303, 307, 308):
             loc = (resp.headers.get("location") or "").strip()
-            if not loc:
-                return None, ""
-            full_loc = urljoin(target_url, loc)
-            if "/grid/" in full_loc.lower() or "instagram.com/p/" in full_loc.lower():
-                return None, ""
-            # اگر ریدایرکت به آدرس صفحه دیگری از همان میرور بود (مثلاً d.kkinstagram.com)، یک گام دنبال کن
-            if urlparse(full_loc).hostname and mirror_host in urlparse(full_loc).hostname:
-                try:
-                    resp2 = await client.get(
-                        full_loc,
-                        headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
-                        follow_redirects=False,
-                        timeout=8.0,
+            if loc:
+                full_loc = urljoin(root_url, loc)
+                if "/grid/" in full_loc.lower():
+                    is_grid = True
+                elif full_loc.startswith("http") and "instagram.com/p/" not in full_loc.lower():
+                    resolved_u, ct_kind = await _resolve_mirror_media_url(client, full_loc, host)
+                    is_img = ct_kind == "photo" or bool(
+                        re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", resolved_u, re.IGNORECASE)
                     )
-                    if resp2.status_code in (301, 302, 303, 307, 308) and resp2.headers.get("location"):
-                        full_loc = urljoin(full_loc, resp2.headers["location"].strip())
-                    elif resp2.status_code == 200 and (resp2.headers.get("content-type") or "").startswith(("image/", "video/")):
-                        ct2 = (resp2.headers.get("content-type") or "").lower()
-                        return (
-                            MediaSlide(
-                                index=idx - 1,
-                                media_type="photo" if ct2.startswith("image/") else "video",
-                                direct_url=full_loc,
-                            ),
-                            "",
+                    root_slides.append(
+                        MediaSlide(
+                            index=0,
+                            media_type="photo" if is_img else "video",
+                            direct_url=resolved_u,
                         )
-                    elif resp2.status_code >= 400:
-                        return None, ""
+                    )
+        elif resp.status_code == 200 and resp.text:
+            root_slides, root_caption, is_grid, oembed_url = _extract_og_meta(resp.text, root_url)
+            for s in root_slides:
+                resolved_u, ct_kind = await _resolve_mirror_media_url(client, s.direct_url, host)
+                s.direct_url = resolved_u
+                if ct_kind:
+                    s.media_type = ct_kind
+
+            # اگر کپشن در og:description نبود ولی لینک oEmbed موجود بود، کپشن را از oEmbed می‌گیریم
+            if not root_caption and oembed_url:
+                try:
+                    ro = await client.get(oembed_url, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=6.0)
+                    if ro.status_code == 200:
+                        od = ro.json()
+                        root_caption = _clean_caption(
+                            str(od.get("title") or od.get("author_name") or "")
+                        )
                 except Exception:
                     pass
 
-            is_vid = bool(re.search(r"(\.mp4|/videos/)", full_loc, re.IGNORECASE))
-            is_img = bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", full_loc, re.IGNORECASE))
-            mtype = "video" if (is_vid and not is_img) else "photo"
-            return MediaSlide(index=idx - 1, media_type=mtype, direct_url=full_loc), ""
+        # برای پست‌های /p/ اگر گرید بود یا تعداد اسلاید ریشه ≤ ۱ بود، اسلایدهای ۱ تا ۲۰ را اسکن کن
+        probed_slides: List[MediaSlide] = []
+        if not is_reel and (is_grid or len(root_slides) <= 1):
+            seen_urls = set()
+            seen_paths = set()
+            for idx in range(1, MAX_SLIDES_PER_POST + 1):
+                slide_item, cap_i = await _probe_mirror_slide(client, host, shortcode, idx)
+                if cap_i and not root_caption:
+                    root_caption = cap_i
+                if not slide_item or not slide_item.direct_url:
+                    break
+                u_clean = slide_item.direct_url
+                u_path = urlparse(u_clean).path
+                if u_clean in seen_urls or (u_path and len(u_path) > 15 and u_path in seen_paths):
+                    break
+                seen_urls.add(u_clean)
+                if u_path:
+                    seen_paths.add(u_path)
+                probed_slides.append(slide_item)
 
-        # حالت ۲: بازگشت مستقیم خود فایل با کد 200
-        if resp.status_code == 200:
-            ct = (resp.headers.get("content-type") or "").lower()
-            if ct.startswith("image/"):
-                return MediaSlide(index=idx - 1, media_type="photo", direct_url=target_url), ""
-            if ct.startswith("video/"):
-                return MediaSlide(index=idx - 1, media_type="video", direct_url=target_url), ""
-
-            # حالت ۳: صفحه HTML دارای تگ‌های OpenGraph اختصاصی همین اسلاید
-            if resp.text:
-                og_slides, cap, _ = _extract_og_meta(resp.text, target_url)
-                if og_slides:
-                    chosen = og_slides[0]
-                    # اگر خود og:image لینک داخلی میرور (/images/...) بود، آدرس واقعی نهایی را حل می‌کنیم
-                    if urlparse(chosen.direct_url).hostname and mirror_host in urlparse(chosen.direct_url).hostname:
-                        try:
-                            r_media = await client.get(
-                                chosen.direct_url,
-                                headers={"User-Agent": TELEGRAM_BOT_UA},
-                                follow_redirects=False,
-                                timeout=7.0,
-                            )
-                            if r_media.status_code in (301, 302, 303, 307, 308) and r_media.headers.get("location"):
-                                chosen.direct_url = urljoin(
-                                    chosen.direct_url, r_media.headers["location"].strip()
-                                )
-                        except Exception:
-                            pass
-                    chosen.index = idx - 1
-                    return chosen, cap
+        final_slides = probed_slides if len(probed_slides) >= len(root_slides) else root_slides
+        if final_slides:
+            return ExtractionResult(
+                ok=True,
+                url=raw_url,
+                canonical_url=canonical,
+                url_hash=url_hash,
+                platform="instagram",
+                source_layer=f"ig_mirror:{host}({len(final_slides)})",
+                slides=final_slides[:MAX_SLIDES_PER_POST],
+                caption=root_caption,
+                has_video=any(s.media_type == "video" for s in final_slides),
+                is_slideshow=len(final_slides) > 1,
+            )
     except Exception as exc:
-        log.debug("Mirror slide probe %s #%d failed: %s", mirror_host, idx, exc)
-    return None, ""
+        log.debug("Mirror %s failed for %s: %s", host, shortcode, exc)
+    return None
 
 
 async def _extract_instagram_mirror(
     shortcode: str, is_reel: bool, raw_url: str, canonical: str, url_hash: str
 ) -> Optional[ExtractionResult]:
     """
-    لایه میرورها (kkinstagram / vxinstagram / eeinstagram) با پشتیبانی کامل از اسلایدشو و کپشن:
-    - برای ریلز: استخراج سریع لینک مستقیم + کپشن OpenGraph
-    - برای پست‌های /p/: اسکن شماره‌به‌شماره اسلایدها (/p/{shortcode}/1, /2, /3, ...) تا یافتن کل کاروسل
+    بررسی هوشمند میرورها:
+    - برای پست‌های /p/: اولویت اول با vxinstagram.com (پشتیبانی رسمی از کل آلبوم)
+    - روی نتیجه ۱ اسلایدی متوقف نمی‌شود و میرورهای بعدی را چک می‌کند تا کل اسلایدها و کپشن را بیابد.
     """
-    client = _get_http_client()
-    kind = "reel" if is_reel else "p"
-    mirror_hosts = ("kkinstagram.com", "vxinstagram.com", "eeinstagram.com")
+    mirror_hosts = (
+        ("vxinstagram.com", "kkinstagram.com", "eeinstagram.com", "zzinstagram.com")
+        if is_reel
+        else ("vxinstagram.com", "eeinstagram.com", "zzinstagram.com", "kkinstagram.com")
+    )
 
+    best: Optional[ExtractionResult] = None
     for host in mirror_hosts:
-        root_url = f"https://{host}/{kind}/{shortcode}/"
-        try:
-            resp = await client.get(
-                root_url,
-                headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
-                follow_redirects=False,
-                timeout=9.0,
-            )
-
-            root_caption = ""
-            root_slides: List[MediaSlide] = []
-            is_grid = False
-
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = (resp.headers.get("location") or "").strip()
-                if loc:
-                    full_loc = urljoin(root_url, loc)
-                    if "/grid/" in full_loc.lower():
-                        is_grid = True
-                    elif full_loc.startswith("http") and "instagram.com/p/" not in full_loc.lower():
-                        is_img = bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", full_loc, re.IGNORECASE))
-                        root_slides.append(
-                            MediaSlide(
-                                index=0,
-                                media_type="photo" if is_img else "video",
-                                direct_url=full_loc,
-                            )
-                        )
-            elif resp.status_code == 200 and resp.text:
-                root_slides, root_caption, is_grid = _extract_og_meta(resp.text, root_url)
-                # تبدیل لینک‌های داخلی میرور در og:image/og:video به لینک مستقیم fbcdn
-                for s in root_slides:
-                    if urlparse(s.direct_url).hostname and host in urlparse(s.direct_url).hostname:
-                        try:
-                            rm = await client.get(
-                                s.direct_url,
-                                headers={"User-Agent": TELEGRAM_BOT_UA},
-                                follow_redirects=False,
-                                timeout=7.0,
-                            )
-                            if rm.status_code in (301, 302, 303, 307, 308) and rm.headers.get("location"):
-                                s.direct_url = urljoin(s.direct_url, rm.headers["location"].strip())
-                        except Exception:
-                            pass
-
-            # برای پست‌های /p/ اگر گرید بود یا تک‌اسلاید برگشت، اسلایدهای ۱ تا ۲۰ را شماره‌به‌شماره بررسی می‌کنیم
-            probed_slides: List[MediaSlide] = []
-            if not is_reel and (is_grid or len(root_slides) <= 1):
-                seen_urls = set()
-                # جهت مقایسه تکراری نبودن، مسیر فایل (بدون پارامترهای موقت) را هم بررسی می‌کنیم
-                seen_paths = set()
-                for idx in range(1, MAX_SLIDES_PER_POST + 1):
-                    slide_item, cap_i = await _probe_mirror_slide(client, host, shortcode, idx)
-                    if cap_i and not root_caption:
-                        root_caption = cap_i
-                    if not slide_item or not slide_item.direct_url:
-                        break
-                    u_clean = slide_item.direct_url
-                    u_path = urlparse(u_clean).path
-                    if u_clean in seen_urls or (u_path and len(u_path) > 15 and u_path in seen_paths):
-                        # رسیدن به تکرار یعنی اسلایدهای پست تمام شده‌اند
-                        break
-                    seen_urls.add(u_clean)
-                    if u_path:
-                        seen_paths.add(u_path)
-                    probed_slides.append(slide_item)
-
-            final_slides = probed_slides if len(probed_slides) >= len(root_slides) else root_slides
-            if final_slides:
-                return ExtractionResult(
-                    ok=True,
-                    url=raw_url,
-                    canonical_url=canonical,
-                    url_hash=url_hash,
-                    platform="instagram",
-                    source_layer=f"ig_mirror:{host}({len(final_slides)})",
-                    slides=final_slides[:MAX_SLIDES_PER_POST],
-                    caption=root_caption,
-                    has_video=any(s.media_type == "video" for s in final_slides),
-                    is_slideshow=len(final_slides) > 1,
-                )
-        except Exception as exc:
-            log.debug("Mirror %s failed: %s", host, exc)
+        cand = await _extract_single_mirror_host(
+            host, shortcode, is_reel, raw_url, canonical, url_hash
+        )
+        if not cand:
             continue
+        best = _merge_best_result(best, cand)
+        # فقط زمانی سریع متوقف می‌شویم که یا ریلز باشد (دارای ویدیو) یا اسلایدشو (≥۲ اسلاید) پیدا شده باشد
+        if is_reel and best and best.slides:
+            return best
+        if not is_reel and best and best.is_slideshow:
+            return best
 
-    return None
+    return best
 
 
 # =========================================================
@@ -1475,13 +1611,12 @@ async def _extract_ytdlp(
 
 
 # =========================================================
-# ۱۰. هماهنگ‌کننده اصلی استخراج لینک (با ادغام هوشمند اسلایدها و کپشن)
+# ۱۰. هماهنگ‌کننده اصلی استخراج لینک + ابزار عیب‌یابی زنده /inspect
 # =========================================================
 
 def _merge_best_result(
     primary: Optional[ExtractionResult], secondary: Optional[ExtractionResult], extra_caption: str = ""
 ) -> Optional[ExtractionResult]:
-    """انتخاب نتیجه‌ای که تعداد اسلاید بیشتری دارد و ادغام کپشن و متادیتای موزیک."""
     if not primary and not secondary:
         return None
     if not primary:
@@ -1528,35 +1663,46 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, emb_res, emb_cap)
                 if not result:
+                    tried.append("ig_page_sjs")
+                    sjs_res = await _extract_instagram_page_sjs(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, sjs_res)
+                if not result:
                     tried.append("ig_graphql")
                     gql_res = await _extract_instagram_graphql(
                         shortcode, raw_url, canonical, url_hash
                     )
                     result = _merge_best_result(result, gql_res)
             else:
-                # برای پست‌های /p/: اول Embed (سریع و دارای contextJSON کامل روی Railway)،
-                # سپس در صورت نیافتن اسلایدشو، GraphQL و اسکن چنداسلایدی میرورها
-                tried.append("ig_embed")
-                emb_res, emb_cap, looks_carousel = await _extract_instagram_embed(
-                    shortcode, raw_url, canonical, url_hash
+                # برای پست‌های /p/ (تکی و اسلایدی):
+                # ۱) میرورهای دارای پشتیبانی آلبوم (vxinstagram اولویت اول)
+                tried.append("ig_mirror")
+                result = await _extract_instagram_mirror(
+                    shortcode, False, raw_url, canonical, url_hash
                 )
-                # اگر embed فقط تک‌عکس HTML بود (نه contextJSON)، حتماً میرور چنداسلایدی را هم چک می‌کنیم
-                if emb_res and emb_res.is_slideshow:
-                    result = emb_res
-                else:
-                    result = emb_res
+
+                # ۲) اگر هنوز اسلایدشو یا کپشن کامل نشده، Embed و Page data-sjs و GraphQL بررسی می‌شوند
+                if not result or not result.is_slideshow or not result.caption:
+                    tried.append("ig_embed")
+                    emb_res, emb_cap, _ = await _extract_instagram_embed(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, emb_res, emb_cap)
+
+                if not result or not result.is_slideshow or not result.caption:
+                    tried.append("ig_page_sjs")
+                    sjs_res = await _extract_instagram_page_sjs(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, sjs_res)
+
+                if not result or not result.is_slideshow:
                     tried.append("ig_graphql")
                     gql_res = await _extract_instagram_graphql(
                         shortcode, raw_url, canonical, url_hash
                     )
-                    result = _merge_best_result(result, gql_res, emb_cap)
-
-                    if not result or not result.is_slideshow or looks_carousel:
-                        tried.append("ig_mirror")
-                        mir_res = await _extract_instagram_mirror(
-                            shortcode, False, raw_url, canonical, url_hash
-                        )
-                        result = _merge_best_result(result, mir_res, emb_cap)
+                    result = _merge_best_result(result, gql_res)
 
     elif platform == "x":
         tried.append("fxtwitter_api")
@@ -1613,6 +1759,60 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
     )
 
     return result
+
+
+async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
+    """تست زنده تک‌تک لایه‌های استخراج اینستاگرام جهت عیب‌یابی سریع در دستور ادمینی /inspect."""
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+    shortcode = _extract_ig_shortcode(canonical)
+    is_reel = "/reel/" in canonical.lower()
+    report: Dict[str, Any] = {
+        "canonical": canonical,
+        "url_hash": url_hash,
+        "shortcode": shortcode or "",
+        "is_reel": is_reel,
+        "layers": {},
+    }
+    if not shortcode:
+        report["error"] = "Shortcode اینستاگرام در لینک پیدا نشد."
+        return report
+
+    async def _fmt(label: str, coro: Any) -> None:
+        t0 = time.monotonic()
+        try:
+            res = await coro
+            ms = int((time.monotonic() - t0) * 1000)
+            if isinstance(res, tuple):
+                ext_res, cap_extra, carousel_hint = res
+                if ext_res:
+                    report["layers"][label] = (
+                        f"OK ({ms}ms) | layer={ext_res.source_layer} | slides={len(ext_res.slides)} | cap={len(ext_res.caption)}"
+                    )
+                else:
+                    report["layers"][label] = (
+                        f"EMPTY ({ms}ms) | cap={len(cap_extra)} | carousel_hint={carousel_hint}"
+                    )
+            elif isinstance(res, ExtractionResult) and res.slides:
+                first_host = urlparse(res.slides[0].direct_url).hostname or ""
+                report["layers"][label] = (
+                    f"OK ({ms}ms) | slides={len(res.slides)} | cap={len(res.caption)} | host={first_host}"
+                )
+            else:
+                report["layers"][label] = f"EMPTY ({ms}ms)"
+        except Exception as exc:
+            report["layers"][label] = f"ERR: {type(exc).__name__}: {str(exc)[:80]}"
+
+    await asyncio.gather(
+        _fmt("vxinstagram", _extract_single_mirror_host("vxinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
+        _fmt("eeinstagram", _extract_single_mirror_host("eeinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
+        _fmt("zzinstagram", _extract_single_mirror_host("zzinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
+        _fmt("kkinstagram", _extract_single_mirror_host("kkinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
+        _fmt("ig_embed", _extract_instagram_embed(shortcode, raw_url, canonical, url_hash)),
+        _fmt("ig_page_sjs", _extract_instagram_page_sjs(shortcode, raw_url, canonical, url_hash)),
+        _fmt("ig_graphql", _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)),
+    )
+    return report
 
 
 # =========================================================
