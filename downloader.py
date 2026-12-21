@@ -646,4 +646,1388 @@ def _parse_ig_node_to_result(
                 else:
                     media_url = str(child.get("video_url") or "")
             else:
-                cands = (child.get("image
+                cands = (child.get("image_versions2") or {}).get("candidates")
+                if cands:
+                    media_url, w, h = _pick_best_ig_candidate(cands)
+                else:
+                    media_url = str(child.get("display_url") or "")
+            if not media_url:
+                continue
+            thumb_u, _, _ = _pick_best_ig_candidate(
+                (child.get("image_versions2") or {}).get("candidates") or []
+            )
+            slides.append(
+                MediaSlide(
+                    index=idx,
+                    media_type="video" if is_vid else "photo",
+                    direct_url=media_url,
+                    width=w,
+                    height=h,
+                    duration=int(float(child.get("video_duration") or 0)),
+                    thumb_url=thumb_u or str(child.get("display_url") or ""),
+                )
+            )
+    else:
+        is_vid = bool(node.get("is_video") or node.get("video_url") or node.get("video_versions"))
+        media_url = node.get("video_url") if is_vid else node.get("display_url")
+        w = int((node.get("dimensions") or {}).get("width") or 0)
+        h = int((node.get("dimensions") or {}).get("height") or 0)
+        if not media_url:
+            if is_vid and node.get("video_versions"):
+                media_url, w, h = _pick_best_ig_candidate(node["video_versions"])
+            elif (node.get("image_versions2") or {}).get("candidates"):
+                media_url, w, h = _pick_best_ig_candidate(node["image_versions2"]["candidates"])
+        if media_url:
+            slides.append(
+                MediaSlide(
+                    index=0,
+                    media_type="video" if is_vid else "photo",
+                    direct_url=str(media_url),
+                    width=w,
+                    height=h,
+                    duration=int(float(node.get("video_duration") or 0)),
+                    thumb_url=str(node.get("display_url") or ""),
+                )
+            )
+
+    if not slides:
+        return None
+
+    # استخراج متن کامل کپشن از هر دو ساختار
+    caption = ""
+    cap_edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
+    if cap_edges and isinstance(cap_edges[0], dict):
+        caption = _clean_caption((cap_edges[0].get("node") or {}).get("text") or "")
+    elif isinstance(node.get("caption"), dict):
+        caption = _clean_caption(node["caption"].get("text") or "")
+    elif isinstance(node.get("caption"), str):
+        caption = _clean_caption(node["caption"])
+
+    owner = node.get("owner") or node.get("user") or {}
+    author = (owner.get("username") or owner.get("full_name") or "") if isinstance(owner, dict) else ""
+
+    music_info = node.get("clips_music_attribution_info") or {}
+    music_artist = (music_info.get("artist_name") or "").strip()
+    music_title = (music_info.get("song_name") or "").strip()
+    if music_title.lower() in {"original audio", "صدای اصلی", "original sound"}:
+        music_artist, music_title = "", ""
+
+    return ExtractionResult(
+        ok=True,
+        url=raw_url,
+        canonical_url=canonical,
+        url_hash=url_hash,
+        platform="instagram",
+        source_layer=layer_name,
+        slides=slides,
+        caption=caption,
+        author=author,
+        music_artist=music_artist,
+        music_title=music_title,
+        has_video=any(s.media_type == "video" for s in slides),
+        is_slideshow=len(slides) > 1,
+    )
+
+
+def _extract_embedded_json_object(body: str, key_name: str) -> Optional[Dict[str, Any]]:
+    """
+    استخراج دقیق آبجکت یا رشته JSON داخل HTML صفحه Embed اینستاگرام با JSONDecoder.raw_decode
+    (بدون شکستن روی آکولادهای تودرتو یا کوتیشن‌های escape‌شده مثل contextJSON).
+    """
+    decoder = json.JSONDecoder()
+    # حالت ۱: مقدار رشته JSON داخل کلید "contextJSON":"{\"context\":...}"
+    for pattern in (rf'"{re.escape(key_name)}"\s*:\s*', rf'\\"{re.escape(key_name)}\\"\s*:\s*'):
+        for m in re.finditer(pattern, body):
+            pos = m.end()
+            if pos >= len(body):
+                continue
+            ch = body[pos]
+            if ch == "{":
+                try:
+                    obj, _ = decoder.raw_decode(body, pos)
+                    if isinstance(obj, dict):
+                        return obj
+                except Exception:
+                    continue
+            elif ch == '"':
+                try:
+                    raw_str, _ = decoder.raw_decode(body, pos)
+                    if isinstance(raw_str, str) and raw_str.lstrip().startswith("{"):
+                        parsed = json.loads(raw_str)
+                        if isinstance(parsed, dict):
+                            return parsed
+                except Exception:
+                    continue
+    return None
+
+
+async def _extract_instagram_graphql(
+    shortcode: str, raw_url: str, canonical: str, url_hash: str
+) -> Optional[ExtractionResult]:
+    client = _get_http_client()
+    headers = {
+        "User-Agent": DEFAULT_BROWSER_UA,
+        "X-IG-App-ID": IG_WEB_APP_ID,
+        "X-ASBD-ID": "129477",
+        "X-FB-LSD": "AVqbxe3J_YA",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"https://www.instagram.com/p/{shortcode}/",
+        "Origin": "https://www.instagram.com",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Accept": "*/*",
+    }
+
+    for doc_id in IG_GRAPHQL_DOC_IDS:
+        form_data = {
+            "variables": json.dumps({"shortcode": shortcode}, separators=(",", ":")),
+            "doc_id": doc_id,
+            "lsd": "AVqbxe3J_YA",
+        }
+        for endpoint in (
+            "https://www.instagram.com/graphql/query",
+            "https://www.instagram.com/api/graphql",
+        ):
+            try:
+                resp = await client.post(endpoint, headers=headers, data=form_data, timeout=9.0)
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                data_obj = payload.get("data") or {}
+                node = (
+                    data_obj.get("xdt_shortcode_media")
+                    or data_obj.get("shortcode_media")
+                    or data_obj.get("xdt_api__v1__media__shortcode__web_info")
+                )
+                if isinstance(node, dict):
+                    if isinstance(node.get("items"), list) and node["items"]:
+                        node = node["items"][0]
+                    res = _parse_ig_node_to_result(
+                        node, raw_url, canonical, url_hash, f"ig_graphql:{doc_id[:6]}"
+                    )
+                    if res:
+                        return res
+            except Exception as exc:
+                log.debug("IG GraphQL %s (%s) failed: %s", endpoint, doc_id, exc)
+                continue
+
+    return None
+
+
+async def _extract_instagram_embed(
+    shortcode: str, raw_url: str, canonical: str, url_hash: str
+) -> Tuple[Optional[ExtractionResult], str, bool]:
+    """
+    استخراج از صفحه عمومی embed/captioned اینستاگرام.
+    خروجی: (ExtractionResult | None, extracted_caption, looks_like_carousel)
+    """
+    client = _get_http_client()
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+    try:
+        resp = await client.get(
+            embed_url,
+            headers={
+                "User-Agent": DEFAULT_BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-Fetch-Mode": "navigate",
+            },
+            timeout=10.0,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return None, "", False
+        body = resp.text
+
+        # تلاش ۱: دیکد کامل contextJSON (دارای کل اسلایدهای کاروسل + کپشن کامل)
+        ctx = _extract_embedded_json_object(body, "contextJSON")
+        if isinstance(ctx, dict):
+            gql = ctx.get("gql_data") if isinstance(ctx.get("gql_data"), dict) else {}
+            node = (
+                gql.get("shortcode_media")
+                or ctx.get("shortcode_media")
+                or ctx.get("media")
+                or (ctx.get("context") or {}).get("media")
+            )
+            if isinstance(node, dict):
+                parsed = _parse_ig_node_to_result(
+                    node, raw_url, canonical, url_hash, "ig_embed_context_json"
+                )
+                if parsed:
+                    return parsed, parsed.caption, parsed.is_slideshow
+
+        # تلاش ۲: جستجوی مستقیم آبجکت gql_data یا shortcode_media در اسکریپت‌های صفحه
+        for key in ("gql_data", "shortcode_media"):
+            obj = _extract_embedded_json_object(body, key)
+            if isinstance(obj, dict):
+                node = obj.get("shortcode_media") if key == "gql_data" else obj
+                if isinstance(node, dict):
+                    parsed = _parse_ig_node_to_result(
+                        node, raw_url, canonical, url_hash, f"ig_embed_{key}"
+                    )
+                    if parsed:
+                        return parsed, parsed.caption, parsed.is_slideshow
+
+        # استخراج کپشن از HTML (حتی اگر JSON داخل صفحه نباشد، برای ادغام با لایه میرور ارزشمند است)
+        caption = ""
+        m_cap = re.search(
+            r'<div class="Caption"[^>]*>(.*?)<div class="CaptionComments"',
+            body,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if not m_cap:
+            m_cap = re.search(
+                r'<div class="Caption"[^>]*>(.*?)</div>',
+                body,
+                re.DOTALL | re.IGNORECASE,
+            )
+        if m_cap:
+            cap_html = m_cap.group(1)
+            # حذف نام کاربری ابتدای کپشن
+            cap_html = re.sub(
+                r'<a[^>]+class="CaptionUsername"[^>]*>.*?</a>',
+                "",
+                cap_html,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            cap_html = re.sub(r"<br\s*/?>", "\n", cap_html, flags=re.IGNORECASE)
+            cap_html = re.sub(r"<[^>]+>", " ", cap_html)
+            caption = _clean_caption(cap_html)
+
+        # تشخیص اینکه آیا این پست در HTML نشانه‌ای از چنداسلایدی بودن دارد یا خیر
+        looks_carousel = bool(
+            re.search(
+                r"(edge_sidecar_to_children|GraphSidecar|Sidecar|coreSpriteRightChevron|carousel_media)",
+                body,
+                re.IGNORECASE,
+            )
+        )
+
+        # اگر نشانه‌ای از اسلایدشو بود، تک‌عکس EmbeddedMediaImage را برنمی‌گردانیم تا لایه میرور کل اسلایدها را بگیرد
+        slides: List[MediaSlide] = []
+        m_vid = re.search(r'"video_url"\s*:\s*"([^"]+)"', body)
+        if m_vid:
+            vurl = m_vid.group(1).replace("\\u0026", "&").replace("\\/", "/")
+            slides.append(MediaSlide(index=0, media_type="video", direct_url=vurl))
+        else:
+            m_img = re.search(
+                r'<img[^>]+class="EmbeddedMediaImage"[^>]+src="([^"]+)"', body, re.IGNORECASE
+            )
+            if m_img:
+                iurl = html.unescape(m_img.group(1))
+                slides.append(MediaSlide(index=0, media_type="photo", direct_url=iurl))
+
+        if slides:
+            res = ExtractionResult(
+                ok=True,
+                url=raw_url,
+                canonical_url=canonical,
+                url_hash=url_hash,
+                platform="instagram",
+                source_layer="ig_embed_html",
+                slides=slides,
+                caption=caption,
+                has_video=any(s.media_type == "video" for s in slides),
+                is_slideshow=False,
+            )
+            return res, caption, looks_carousel
+
+        return None, caption, looks_carousel
+    except Exception as exc:
+        log.debug("IG Embed failed for %s: %s", shortcode, exc)
+    return None, "", False
+
+
+def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, bool]:
+    """استخراج لیست ویدیوها/عکس‌ها، کپشن و تشخیص grid از HTML صفحه میرور."""
+    caption = ""
+    for prop in ("og:description", "twitter:description"):
+        m_desc = re.search(
+            rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
+            page,
+            re.IGNORECASE,
+        )
+        if not m_desc:
+            m_desc = re.search(
+                rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
+                page,
+                re.IGNORECASE,
+            )
+        if m_desc:
+            caption = _clean_caption(m_desc.group(1))
+            break
+
+    video_urls = re.findall(
+        r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) + re.findall(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::secure_url)?["\']',
+        page,
+        re.IGNORECASE,
+    )
+    image_urls = re.findall(
+        r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) + re.findall(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+        page,
+        re.IGNORECASE,
+    )
+
+    is_grid = any("/grid/" in html.unescape(u).lower() for u in image_urls)
+    slides: List[MediaSlide] = []
+    seen = set()
+
+    for vu in video_urls:
+        clean_u = urljoin(base_url, html.unescape(vu).strip())
+        if clean_u.startswith("http") and clean_u not in seen:
+            seen.add(clean_u)
+            slides.append(MediaSlide(index=len(slides), media_type="video", direct_url=clean_u))
+
+    if not slides:
+        for iu in image_urls:
+            clean_u = urljoin(base_url, html.unescape(iu).strip())
+            if "/grid/" in clean_u.lower():
+                continue
+            if clean_u.startswith("http") and clean_u not in seen:
+                seen.add(clean_u)
+                slides.append(MediaSlide(index=len(slides), media_type="photo", direct_url=clean_u))
+
+    return slides, caption, is_grid
+
+
+async def _probe_mirror_slide(
+    client: httpx.AsyncClient, mirror_host: str, shortcode: str, idx: int
+) -> Tuple[Optional[MediaSlide], str]:
+    """
+    استخراج دقیق اسلاید شماره idx (۱، ۲، ۳، ...) از میرورهای سازگار با InstaFix (kkinstagram / vxinstagram).
+    خروجی: (MediaSlide | None, caption)
+    """
+    target_url = f"https://{mirror_host}/p/{shortcode}/{idx}"
+    try:
+        resp = await client.get(
+            target_url,
+            headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
+            follow_redirects=False,
+            timeout=8.0,
+        )
+
+        # حالت ۱: ریدایرکت مستقیم ۳۰۰ به فایل واقعی روی fbcdn.net یا سرور رسانه
+        if resp.status_code in (301, 302, 303, 307, 308):
+            loc = (resp.headers.get("location") or "").strip()
+            if not loc:
+                return None, ""
+            full_loc = urljoin(target_url, loc)
+            if "/grid/" in full_loc.lower() or "instagram.com/p/" in full_loc.lower():
+                return None, ""
+            # اگر ریدایرکت به آدرس صفحه دیگری از همان میرور بود (مثلاً d.kkinstagram.com)، یک گام دنبال کن
+            if urlparse(full_loc).hostname and mirror_host in urlparse(full_loc).hostname:
+                try:
+                    resp2 = await client.get(
+                        full_loc,
+                        headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
+                        follow_redirects=False,
+                        timeout=8.0,
+                    )
+                    if resp2.status_code in (301, 302, 303, 307, 308) and resp2.headers.get("location"):
+                        full_loc = urljoin(full_loc, resp2.headers["location"].strip())
+                    elif resp2.status_code == 200 and (resp2.headers.get("content-type") or "").startswith(("image/", "video/")):
+                        ct2 = (resp2.headers.get("content-type") or "").lower()
+                        return (
+                            MediaSlide(
+                                index=idx - 1,
+                                media_type="photo" if ct2.startswith("image/") else "video",
+                                direct_url=full_loc,
+                            ),
+                            "",
+                        )
+                    elif resp2.status_code >= 400:
+                        return None, ""
+                except Exception:
+                    pass
+
+            is_vid = bool(re.search(r"(\.mp4|/videos/)", full_loc, re.IGNORECASE))
+            is_img = bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", full_loc, re.IGNORECASE))
+            mtype = "video" if (is_vid and not is_img) else "photo"
+            return MediaSlide(index=idx - 1, media_type=mtype, direct_url=full_loc), ""
+
+        # حالت ۲: بازگشت مستقیم خود فایل با کد 200
+        if resp.status_code == 200:
+            ct = (resp.headers.get("content-type") or "").lower()
+            if ct.startswith("image/"):
+                return MediaSlide(index=idx - 1, media_type="photo", direct_url=target_url), ""
+            if ct.startswith("video/"):
+                return MediaSlide(index=idx - 1, media_type="video", direct_url=target_url), ""
+
+            # حالت ۳: صفحه HTML دارای تگ‌های OpenGraph اختصاصی همین اسلاید
+            if resp.text:
+                og_slides, cap, _ = _extract_og_meta(resp.text, target_url)
+                if og_slides:
+                    chosen = og_slides[0]
+                    # اگر خود og:image لینک داخلی میرور (/images/...) بود، آدرس واقعی نهایی را حل می‌کنیم
+                    if urlparse(chosen.direct_url).hostname and mirror_host in urlparse(chosen.direct_url).hostname:
+                        try:
+                            r_media = await client.get(
+                                chosen.direct_url,
+                                headers={"User-Agent": TELEGRAM_BOT_UA},
+                                follow_redirects=False,
+                                timeout=7.0,
+                            )
+                            if r_media.status_code in (301, 302, 303, 307, 308) and r_media.headers.get("location"):
+                                chosen.direct_url = urljoin(
+                                    chosen.direct_url, r_media.headers["location"].strip()
+                                )
+                        except Exception:
+                            pass
+                    chosen.index = idx - 1
+                    return chosen, cap
+    except Exception as exc:
+        log.debug("Mirror slide probe %s #%d failed: %s", mirror_host, idx, exc)
+    return None, ""
+
+
+async def _extract_instagram_mirror(
+    shortcode: str, is_reel: bool, raw_url: str, canonical: str, url_hash: str
+) -> Optional[ExtractionResult]:
+    """
+    لایه میرورها (kkinstagram / vxinstagram / eeinstagram) با پشتیبانی کامل از اسلایدشو و کپشن:
+    - برای ریلز: استخراج سریع لینک مستقیم + کپشن OpenGraph
+    - برای پست‌های /p/: اسکن شماره‌به‌شماره اسلایدها (/p/{shortcode}/1, /2, /3, ...) تا یافتن کل کاروسل
+    """
+    client = _get_http_client()
+    kind = "reel" if is_reel else "p"
+    mirror_hosts = ("kkinstagram.com", "vxinstagram.com", "eeinstagram.com")
+
+    for host in mirror_hosts:
+        root_url = f"https://{host}/{kind}/{shortcode}/"
+        try:
+            resp = await client.get(
+                root_url,
+                headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
+                follow_redirects=False,
+                timeout=9.0,
+            )
+
+            root_caption = ""
+            root_slides: List[MediaSlide] = []
+            is_grid = False
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").strip()
+                if loc:
+                    full_loc = urljoin(root_url, loc)
+                    if "/grid/" in full_loc.lower():
+                        is_grid = True
+                    elif full_loc.startswith("http") and "instagram.com/p/" not in full_loc.lower():
+                        is_img = bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", full_loc, re.IGNORECASE))
+                        root_slides.append(
+                            MediaSlide(
+                                index=0,
+                                media_type="photo" if is_img else "video",
+                                direct_url=full_loc,
+                            )
+                        )
+            elif resp.status_code == 200 and resp.text:
+                root_slides, root_caption, is_grid = _extract_og_meta(resp.text, root_url)
+                # تبدیل لینک‌های داخلی میرور در og:image/og:video به لینک مستقیم fbcdn
+                for s in root_slides:
+                    if urlparse(s.direct_url).hostname and host in urlparse(s.direct_url).hostname:
+                        try:
+                            rm = await client.get(
+                                s.direct_url,
+                                headers={"User-Agent": TELEGRAM_BOT_UA},
+                                follow_redirects=False,
+                                timeout=7.0,
+                            )
+                            if rm.status_code in (301, 302, 303, 307, 308) and rm.headers.get("location"):
+                                s.direct_url = urljoin(s.direct_url, rm.headers["location"].strip())
+                        except Exception:
+                            pass
+
+            # برای پست‌های /p/ اگر گرید بود یا تک‌اسلاید برگشت، اسلایدهای ۱ تا ۲۰ را شماره‌به‌شماره بررسی می‌کنیم
+            probed_slides: List[MediaSlide] = []
+            if not is_reel and (is_grid or len(root_slides) <= 1):
+                seen_urls = set()
+                # جهت مقایسه تکراری نبودن، مسیر فایل (بدون پارامترهای موقت) را هم بررسی می‌کنیم
+                seen_paths = set()
+                for idx in range(1, MAX_SLIDES_PER_POST + 1):
+                    slide_item, cap_i = await _probe_mirror_slide(client, host, shortcode, idx)
+                    if cap_i and not root_caption:
+                        root_caption = cap_i
+                    if not slide_item or not slide_item.direct_url:
+                        break
+                    u_clean = slide_item.direct_url
+                    u_path = urlparse(u_clean).path
+                    if u_clean in seen_urls or (u_path and len(u_path) > 15 and u_path in seen_paths):
+                        # رسیدن به تکرار یعنی اسلایدهای پست تمام شده‌اند
+                        break
+                    seen_urls.add(u_clean)
+                    if u_path:
+                        seen_paths.add(u_path)
+                    probed_slides.append(slide_item)
+
+            final_slides = probed_slides if len(probed_slides) >= len(root_slides) else root_slides
+            if final_slides:
+                return ExtractionResult(
+                    ok=True,
+                    url=raw_url,
+                    canonical_url=canonical,
+                    url_hash=url_hash,
+                    platform="instagram",
+                    source_layer=f"ig_mirror:{host}({len(final_slides)})",
+                    slides=final_slides[:MAX_SLIDES_PER_POST],
+                    caption=root_caption,
+                    has_video=any(s.media_type == "video" for s in final_slides),
+                    is_slideshow=len(final_slides) > 1,
+                )
+        except Exception as exc:
+            log.debug("Mirror %s failed: %s", host, exc)
+            continue
+
+    return None
+
+
+# =========================================================
+# ۷. لایه سریع X / Twitter (FxTwitter / VxTwitter API)
+# =========================================================
+
+async def _extract_x_api(
+    raw_url: str, canonical: str, url_hash: str
+) -> Optional[ExtractionResult]:
+    m = X_STATUS_RE.search(canonical)
+    if not m:
+        return None
+    username, tweet_id = m.group(1), m.group(2)
+    client = _get_http_client()
+
+    try:
+        resp = await client.get(
+            f"https://api.fxtwitter.com/{username}/status/{tweet_id}",
+            headers={"User-Agent": DEFAULT_BROWSER_UA},
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        tweet = data.get("tweet") or {}
+        media = tweet.get("media") or {}
+        all_items = media.get("all") or []
+        if not all_items:
+            all_items = (media.get("videos") or []) + (media.get("photos") or [])
+
+        slides: List[MediaSlide] = []
+        for idx, item in enumerate(all_items[:MAX_SLIDES_PER_POST]):
+            kind = (item.get("type") or "").lower()
+            is_vid = kind in ("video", "gif")
+            url_val = item.get("url") or ""
+            if not url_val:
+                continue
+            slides.append(
+                MediaSlide(
+                    index=idx,
+                    media_type="video" if is_vid else "photo",
+                    direct_url=url_val,
+                    width=int(item.get("width") or 0),
+                    height=int(item.get("height") or 0),
+                    duration=int(float(item.get("duration") or 0)),
+                    thumb_url=item.get("thumbnail_url") or "",
+                )
+            )
+
+        if not slides:
+            return None
+
+        author_obj = tweet.get("author") or {}
+        return ExtractionResult(
+            ok=True,
+            url=raw_url,
+            canonical_url=canonical,
+            url_hash=url_hash,
+            platform="x",
+            source_layer="fxtwitter_api",
+            slides=slides,
+            caption=_clean_caption(tweet.get("text") or ""),
+            author=author_obj.get("screen_name") or username,
+            has_video=any(s.media_type == "video" for s in slides),
+            is_slideshow=len(slides) > 1,
+        )
+    except Exception as exc:
+        log.debug("FxTwitter API failed: %s", exc)
+        return None
+
+
+# =========================================================
+# ۸. لایه Cobalt API (اختیاری در صورت تنظیم COBALT_API_URLS)
+# =========================================================
+
+async def _extract_cobalt(
+    raw_url: str, canonical: str, url_hash: str, platform: str
+) -> Optional[ExtractionResult]:
+    if not COBALT_API_URLS:
+        return None
+    client = _get_http_client()
+
+    for api_base in COBALT_API_URLS:
+        endpoint = api_base.rstrip("/")
+        try:
+            resp = await client.post(
+                endpoint,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": DEFAULT_BROWSER_UA,
+                },
+                json={
+                    "url": canonical,
+                    "videoQuality": "720",
+                    "filenameStyle": "basic",
+                },
+                timeout=12.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            status = data.get("status")
+            slides: List[MediaSlide] = []
+
+            if status in ("redirect", "tunnel") and data.get("url"):
+                u = data["url"]
+                is_img = bool(re.search(r"\.(jpg|jpeg|png|webp)(\?|$)", u, re.IGNORECASE))
+                slides.append(
+                    MediaSlide(index=0, media_type="photo" if is_img else "video", direct_url=u)
+                )
+            elif status == "picker" and isinstance(data.get("picker"), list):
+                for idx, item in enumerate(data["picker"][:MAX_SLIDES_PER_POST]):
+                    u = item.get("url") or ""
+                    if not u:
+                        continue
+                    is_img = (item.get("type") or "").lower() == "photo"
+                    slides.append(
+                        MediaSlide(
+                            index=idx,
+                            media_type="photo" if is_img else "video",
+                            direct_url=u,
+                            thumb_url=item.get("thumb") or "",
+                        )
+                    )
+
+            if slides:
+                return ExtractionResult(
+                    ok=True,
+                    url=raw_url,
+                    canonical_url=canonical,
+                    url_hash=url_hash,
+                    platform=platform,
+                    source_layer=f"cobalt:{urlparse(endpoint).hostname}",
+                    slides=slides,
+                    has_video=any(s.media_type == "video" for s in slides),
+                    is_slideshow=len(slides) > 1,
+                )
+        except Exception as exc:
+            log.debug("Cobalt %s failed: %s", endpoint, exc)
+            continue
+    return None
+
+
+# =========================================================
+# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی با پشتیبانی از اسلایدشو)
+# =========================================================
+
+def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": False,
+        "playlistend": MAX_SLIDES_PER_POST,
+        "socket_timeout": 15,
+        "retries": 2,
+        "extractor_retries": 2,
+        "geo_bypass": True,
+        "http_headers": {"User-Agent": DEFAULT_BROWSER_UA},
+    }
+    if EXTRACTOR_PROXY:
+        opts["proxy"] = EXTRACTOR_PROXY
+    if platform == "instagram" and IG_COOKIES_B64:
+        cpath = _write_cookie_file("ig", IG_COOKIES_B64)
+        if cpath:
+            opts["cookiefile"] = cpath
+    elif platform == "youtube" and YT_COOKIES_B64:
+        cpath = _write_cookie_file("yt", YT_COOKIES_B64)
+        if cpath:
+            opts["cookiefile"] = cpath
+    return opts
+
+
+def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[str, str]]:
+    formats = info.get("formats") or []
+    best_headers: Dict[str, str] = dict(info.get("http_headers") or {})
+
+    muxed_mp4: List[Dict[str, Any]] = []
+    for f in formats:
+        u = f.get("url") or ""
+        if not u or f.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
+            continue
+        vcodec = f.get("vcodec") or "none"
+        acodec = f.get("acodec") or "none"
+        ext = (f.get("ext") or "").lower()
+        size = int(f.get("filesize") or f.get("filesize_approx") or 0)
+        if vcodec != "none" and acodec != "none" and ext == "mp4":
+            if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
+                muxed_mp4.append(f)
+
+    if muxed_mp4:
+        under_20 = [
+            f for f in muxed_mp4
+            if 0 < int(f.get("filesize") or f.get("filesize_approx") or 0) <= TELEGRAM_URL_VIDEO_MAX_BYTES
+        ]
+        pool = under_20 or muxed_mp4
+        chosen = max(pool, key=lambda x: (int(x.get("height") or 0), float(x.get("tbr") or 0)))
+        best_url = chosen.get("url") or ""
+        best_size = int(chosen.get("filesize") or chosen.get("filesize_approx") or 0)
+        if chosen.get("http_headers"):
+            best_headers.update(chosen["http_headers"])
+        return "video", best_url, best_size, best_headers
+
+    direct = info.get("url") or ""
+    ext = (info.get("ext") or "").lower()
+    if direct:
+        is_photo = ext in ("jpg", "jpeg", "png", "webp")
+        size = int(info.get("filesize") or info.get("filesize_approx") or 0)
+        return ("photo" if is_photo else "video"), direct, size, best_headers
+
+    thumb = info.get("thumbnail") or ""
+    if thumb and not formats:
+        return "photo", thumb, 0, best_headers
+
+    return "video", "", 0, best_headers
+
+
+def _extract_ytdlp_sync(
+    raw_url: str, canonical: str, url_hash: str, platform: str
+) -> Optional[ExtractionResult]:
+    opts = _build_ytdlp_base_opts(platform)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(canonical, download=False)
+    except Exception as exc:
+        log.debug("yt-dlp extract failed for %s: %s", canonical, exc)
+        return None
+
+    if not isinstance(info, dict):
+        return None
+
+    entries = info.get("entries")
+    items = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else [info]
+    slides: List[MediaSlide] = []
+
+    for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
+        mtype, durl, fsize, hdrs = _pick_best_direct_format(entry)
+        if not durl:
+            continue
+        slides.append(
+            MediaSlide(
+                index=idx,
+                media_type=mtype,
+                direct_url=durl,
+                size_bytes=fsize,
+                width=int(entry.get("width") or 0),
+                height=int(entry.get("height") or 0),
+                duration=int(float(entry.get("duration") or 0)),
+                thumb_url=entry.get("thumbnail") or "",
+                headers=hdrs,
+            )
+        )
+
+    if not slides:
+        return None
+
+    caption = _clean_caption(info.get("description") or info.get("title") or "")
+    author = info.get("uploader") or info.get("channel") or info.get("creator") or ""
+    music_artist = (info.get("artist") or info.get("creator") or "").strip()
+    music_title = (info.get("track") or "").strip()
+    if music_title.lower() in {"original sound", "original audio", "صدای اصلی"}:
+        music_artist, music_title = "", ""
+
+    return ExtractionResult(
+        ok=True,
+        url=raw_url,
+        canonical_url=canonical,
+        url_hash=url_hash,
+        platform=platform,
+        source_layer="yt_dlp",
+        slides=slides,
+        caption=caption,
+        author=author,
+        music_artist=music_artist,
+        music_title=music_title,
+        has_video=any(s.media_type == "video" for s in slides),
+        is_slideshow=len(slides) > 1,
+    )
+
+
+async def _extract_ytdlp(
+    raw_url: str, canonical: str, url_hash: str, platform: str
+) -> Optional[ExtractionResult]:
+    async with _heavy_semaphore:
+        return await asyncio.to_thread(_extract_ytdlp_sync, raw_url, canonical, url_hash, platform)
+
+
+# =========================================================
+# ۱۰. هماهنگ‌کننده اصلی استخراج لینک (با ادغام هوشمند اسلایدها و کپشن)
+# =========================================================
+
+def _merge_best_result(
+    primary: Optional[ExtractionResult], secondary: Optional[ExtractionResult], extra_caption: str = ""
+) -> Optional[ExtractionResult]:
+    """انتخاب نتیجه‌ای که تعداد اسلاید بیشتری دارد و ادغام کپشن و متادیتای موزیک."""
+    if not primary and not secondary:
+        return None
+    if not primary:
+        best = secondary
+    elif not secondary:
+        best = primary
+    else:
+        best = secondary if len(secondary.slides) > len(primary.slides) else primary
+        other = primary if best is secondary else secondary
+        best.caption = best.caption or other.caption
+        best.author = best.author or other.author
+        best.music_artist = best.music_artist or other.music_artist
+        best.music_title = best.music_title or other.music_title
+
+    assert best is not None
+    if extra_caption and not best.caption:
+        best.caption = extra_caption
+    best.has_video = any(s.media_type == "video" for s in best.slides)
+    best.is_slideshow = len(best.slides) > 1
+    return best
+
+
+async def extract_social_media(raw_url: str) -> ExtractionResult:
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+    platform = detect_platform(canonical)
+    tried: List[str] = []
+    result: Optional[ExtractionResult] = None
+
+    if platform == "instagram":
+        shortcode = _extract_ig_shortcode(canonical)
+        is_reel = "/reel/" in canonical.lower()
+
+        if shortcode:
+            if is_reel:
+                tried.append("ig_mirror")
+                result = await _extract_instagram_mirror(
+                    shortcode, True, raw_url, canonical, url_hash
+                )
+                if not result or not result.caption:
+                    tried.append("ig_embed")
+                    emb_res, emb_cap, _ = await _extract_instagram_embed(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, emb_res, emb_cap)
+                if not result:
+                    tried.append("ig_graphql")
+                    gql_res = await _extract_instagram_graphql(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, gql_res)
+            else:
+                # برای پست‌های /p/: اول Embed (سریع و دارای contextJSON کامل روی Railway)،
+                # سپس در صورت نیافتن اسلایدشو، GraphQL و اسکن چنداسلایدی میرورها
+                tried.append("ig_embed")
+                emb_res, emb_cap, looks_carousel = await _extract_instagram_embed(
+                    shortcode, raw_url, canonical, url_hash
+                )
+                # اگر embed فقط تک‌عکس HTML بود (نه contextJSON)، حتماً میرور چنداسلایدی را هم چک می‌کنیم
+                if emb_res and emb_res.is_slideshow:
+                    result = emb_res
+                else:
+                    result = emb_res
+                    tried.append("ig_graphql")
+                    gql_res = await _extract_instagram_graphql(
+                        shortcode, raw_url, canonical, url_hash
+                    )
+                    result = _merge_best_result(result, gql_res, emb_cap)
+
+                    if not result or not result.is_slideshow or looks_carousel:
+                        tried.append("ig_mirror")
+                        mir_res = await _extract_instagram_mirror(
+                            shortcode, False, raw_url, canonical, url_hash
+                        )
+                        result = _merge_best_result(result, mir_res, emb_cap)
+
+    elif platform == "x":
+        tried.append("fxtwitter_api")
+        result = await _extract_x_api(raw_url, canonical, url_hash)
+
+    if not result and COBALT_API_URLS:
+        tried.append("cobalt")
+        result = await _extract_cobalt(raw_url, canonical, url_hash, platform)
+
+    if not result:
+        tried.append("yt_dlp")
+        result = await _extract_ytdlp(raw_url, canonical, url_hash, platform)
+
+    if not result or not result.slides:
+        log.warning("Extraction failed for %s | tried=%s", canonical, tried)
+        return ExtractionResult(
+            ok=False,
+            url=raw_url,
+            canonical_url=canonical,
+            url_hash=url_hash,
+            platform=platform,
+            error="محتوای قابل دانلودی در این لینک پیدا نشد (ممکن است پیج خصوصی باشد یا لینک حذف شده باشد).",
+            tried_layers=tried,
+        )
+
+    result.slides = await _probe_all_slides(result.slides)
+    result.tried_layers = tried
+    result.has_video = any(s.media_type == "video" for s in result.slides)
+    result.is_slideshow = len(result.slides) > 1
+
+    log.info(
+        "Extracted [%s] via %s | slides=%d | slideshow=%s | caption_len=%d | tried=%s",
+        platform,
+        result.source_layer,
+        len(result.slides),
+        result.is_slideshow,
+        len(result.caption),
+        tried,
+    )
+
+    await redis_pool.save_social_meta(
+        url_hash,
+        {
+            "canonical_url": canonical,
+            "platform": platform,
+            "caption": result.caption,
+            "author": result.author,
+            "music_artist": result.music_artist,
+            "music_title": result.music_title,
+            "has_video": result.has_video,
+            "is_slideshow": result.is_slideshow,
+            "slides_count": len(result.slides),
+        },
+    )
+
+    return result
+
+
+# =========================================================
+# ۱۱. دانلود فایل روی سرور دوم (فقط هنگام نیاز: لینک موقت یا کانال پل)
+# =========================================================
+
+def _ytdlp_download_file_sync(
+    source_url: str, output_template: str, platform: str
+) -> Optional[Path]:
+    opts = _build_ytdlp_base_opts(platform)
+    opts.update(
+        {
+            "skip_download": False,
+            "noplaylist": True,
+            "format": (
+                f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
+                f"bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+                f"best[ext=mp4]/best"
+            ),
+            "merge_output_format": "mp4",
+            "outtmpl": output_template,
+            "max_filesize": MAX_UPLOAD_VIDEO_BYTES,
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+            if not info:
+                return None
+            filename = ydl.prepare_filename(info)
+            p = Path(filename)
+            if p.exists():
+                return p
+            mp4_p = p.with_suffix(".mp4")
+            if mp4_p.exists():
+                return mp4_p
+    except Exception as exc:
+        log.warning("yt-dlp file download failed for %s: %s", source_url, exc)
+    return None
+
+
+async def download_slide_to_temp(
+    slide: MediaSlide,
+    fallback_page_url: str = "",
+    platform: str = "social",
+) -> Optional[TempFileRecord]:
+    max_allowed = (
+        MAX_UPLOAD_PHOTO_BYTES if slide.media_type == "photo" else MAX_UPLOAD_VIDEO_BYTES
+    )
+    url_limit = (
+        TELEGRAM_URL_PHOTO_MAX_BYTES
+        if slide.media_type == "photo"
+        else TELEGRAM_URL_VIDEO_MAX_BYTES
+    )
+    default_ext = ".jpg" if slide.media_type == "photo" else ".mp4"
+
+    async with _heavy_semaphore:
+        fid, tmp_path = temp_store.allocate_path(default_ext)
+        downloaded_ok = False
+
+        if slide.direct_url:
+            client = _get_http_client()
+            headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
+            try:
+                async with client.stream(
+                    "GET",
+                    slide.direct_url,
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS, connect=10.0),
+                ) as resp:
+                    if resp.status_code in (200, 206):
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "text/html" not in ct:
+                            written = 0
+                            async with aiofiles.open(tmp_path, "wb") as f:
+                                async for chunk in resp.aiter_bytes(chunk_size=131072):
+                                    written += len(chunk)
+                                    if written > max_allowed:
+                                        raise ValueError("FILE_TOO_LARGE")
+                                    await f.write(chunk)
+                            if written > 1024:
+                                downloaded_ok = True
+            except ValueError as ve:
+                tmp_path.unlink(missing_ok=True)
+                if str(ve) == "FILE_TOO_LARGE":
+                    slide.too_large = True
+                    return None
+            except Exception as exc:
+                tmp_path.unlink(missing_ok=True)
+                log.debug("Direct stream download failed: %s", exc)
+
+        if not downloaded_ok and fallback_page_url and slide.media_type == "video":
+            tmpl = str(temp_store.base_dir / f"{fid}.%(ext)s")
+            yt_path = await asyncio.to_thread(
+                _ytdlp_download_file_sync, fallback_page_url, tmpl, platform
+            )
+            if yt_path and yt_path.exists():
+                if yt_path.stat().st_size > max_allowed:
+                    yt_path.unlink(missing_ok=True)
+                    slide.too_large = True
+                    return None
+                tmp_path = yt_path
+                downloaded_ok = True
+
+        if not downloaded_ok or not tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+            return None
+
+        actual_size = tmp_path.stat().st_size
+        slide.size_bytes = actual_size
+        slide.needs_bridge = actual_size > url_limit
+
+        rec = temp_store.register_file(
+            path=tmp_path,
+            media_type=slide.media_type,
+            file_id=fid,
+        )
+        slide.temp_file_id = rec.file_id
+        slide.temp_url = rec.signed_url
+        slide.local_path = str(rec.path)
+        return rec
+
+
+# =========================================================
+# ۱۲. موتور تشخیص موزیک درخواستی (On-Demand: ffmpeg + Shazam + ACRCloud + Groq)
+# =========================================================
+
+async def _extract_audio_sample_ffmpeg(
+    source_input: str,
+    out_mp3: Path,
+    start_sec: int = 0,
+    duration_sec: int = 15,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> bool:
+    cmd: List[str] = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+
+    if source_input.startswith(("http://", "https://")) and extra_headers:
+        header_lines = "".join(f"{k}: {v}\r\n" for k, v in extra_headers.items())
+        if header_lines:
+            cmd.extend(["-headers", header_lines])
+
+    if start_sec > 0 and not source_input.startswith(("http://", "https://")):
+        cmd.extend(["-ss", str(start_sec)])
+
+    cmd.extend(["-i", source_input])
+
+    if start_sec > 0 and source_input.startswith(("http://", "https://")):
+        cmd.extend(["-ss", str(start_sec)])
+
+    cmd.extend(
+        [
+            "-t", str(duration_sec),
+            "-vn",
+            "-ac", "1",
+            "-ar", "44100",
+            "-b:a", "128k",
+            "-f", "mp3",
+            str(out_mp3),
+        ]
+    )
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        if proc.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 4096:
+            return True
+        if stderr_bytes:
+            log.debug("ffmpeg sample error: %s", stderr_bytes.decode("utf-8", "ignore")[:200])
+    except Exception as exc:
+        log.debug("ffmpeg execution failed: %s", exc)
+    return False
+
+
+async def _recognize_with_shazam(audio_path: Path) -> Optional[RecognizedTrack]:
+    try:
+        from shazamio import Shazam
+
+        shazam = Shazam()
+        if hasattr(shazam, "recognize"):
+            out = await asyncio.wait_for(shazam.recognize(str(audio_path)), timeout=20.0)
+        else:
+            out = await asyncio.wait_for(shazam.recognize_song(str(audio_path)), timeout=20.0)
+
+        track = (out or {}).get("track") if isinstance(out, dict) else None
+        if not isinstance(track, dict):
+            return None
+
+        title = (track.get("title") or "").strip()
+        artist = (track.get("subtitle") or "").strip()
+        if not title:
+            return None
+
+        images = track.get("images") or {}
+        cover_url = images.get("coverarthq") or images.get("coverart") or ""
+        return RecognizedTrack(
+            ok=True,
+            artist=artist,
+            title=title,
+            source="shazam",
+            cover_url=cover_url,
+            shazam_url=track.get("url") or "",
+        )
+    except Exception as exc:
+        log.debug("Shazam failed: %s", exc)
+        return None
+
+
+async def _recognize_with_acrcloud(audio_path: Path) -> Optional[RecognizedTrack]:
+    if not (ACRCLOUD_HOST and ACRCLOUD_ACCESS_KEY and ACRCLOUD_ACCESS_SECRET):
+        return None
+    try:
+        audio_bytes = audio_path.read_bytes()
+        timestamp = str(int(time.time()))
+        string_to_sign = f"POST\n/v1/identify\n{ACRCLOUD_ACCESS_KEY}\naudio\n1\n{timestamp}"
+        sign = base64.b64encode(
+            hmac.new(
+                ACRCLOUD_ACCESS_SECRET.encode("utf-8"),
+                string_to_sign.encode("utf-8"),
+                hashlib.sha1,
+            ).digest()
+        ).decode("utf-8")
+
+        host = ACRCLOUD_HOST.replace("https://", "").replace("http://", "").strip("/")
+        client = _get_http_client()
+        resp = await client.post(
+            f"https://{host}/v1/identify",
+            data={
+                "access_key": ACRCLOUD_ACCESS_KEY,
+                "sample_bytes": str(len(audio_bytes)),
+                "timestamp": timestamp,
+                "signature": sign,
+                "data_type": "audio",
+                "signature_version": "1",
+            },
+            files={"sample": ("clip.mp3", audio_bytes, "audio/mpeg")},
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        music_list = ((data.get("metadata") or {}).get("music")) or []
+        if not music_list:
+            return None
+
+        best = music_list[0]
+        title = (best.get("title") or "").strip()
+        artists = best.get("artists") or []
+        artist = (artists[0].get("name") or "").strip() if artists else ""
+        if title:
+            return RecognizedTrack(ok=True, artist=artist, title=title, source="acrcloud")
+    except Exception as exc:
+        log.debug("ACRCloud failed: %s", exc)
+    return None
+
+
+async def _recognize_lyrics_with_groq(audio_path: Path) -> Optional[RecognizedTrack]:
+    global _groq_key_index
+    if not GROQ_API_KEYS:
+        return None
+
+    audio_bytes = audio_path.read_bytes()
+    client = _get_http_client()
+
+    for offset in range(len(GROQ_API_KEYS)):
+        key = GROQ_API_KEYS[(_groq_key_index + offset) % len(GROQ_API_KEYS)]
+        try:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {key}"},
+                data={"model": "whisper-large-v3-turbo", "response_format": "json"},
+                files={"file": ("clip.mp3", audio_bytes, "audio/mpeg")},
+                timeout=18.0,
+            )
+            if resp.status_code == 200:
+                _groq_key_index = (_groq_key_index + offset + 1) % len(GROQ_API_KEYS)
+                text = (resp.json().get("text") or "").strip()
+                words = [w for w in re.split(r"\s+", text) if len(w) > 1]
+                if len(words) >= 4:
+                    snippet = " ".join(words[:12])
+                    return RecognizedTrack(
+                        ok=True,
+                        source="groq_lyrics",
+                        lyrics_query=snippet,
+                    )
+                return None
+        except Exception as exc:
+            log.debug("Groq Whisper error: %s", exc)
+            continue
+    return None
+
+
+async def recognize_music_from_source(
+    source_input: str,
+    url_hash: str = "",
+    extra_headers: Optional[Dict[str, str]] = None,
+    try_lyrics_fallback: bool = True,
+) -> RecognizedTrack:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="octa_rec_", dir=str(temp_store.base_dir)))
+    try:
+        async with _heavy_semaphore:
+            for start_sec in (2, 15):
+                clip_path = tmp_dir / f"sample_{start_sec}.mp3"
+                ok = await _extract_audio_sample_ffmpeg(
+                    source_input=source_input,
+                    out_mp3=clip_path,
+                    start_sec=start_sec,
+                    duration_sec=14,
+                    extra_headers=extra_headers,
+                )
+                if not ok:
+                    if start_sec == 2:
+                        ok = await _extract_audio_sample_ffmpeg(
+                            source_input=source_input,
+                            out_mp3=clip_path,
+                            start_sec=0,
+                            duration_sec=14,
+                            extra_headers=extra_headers,
+                        )
+                    if not ok:
+                        continue
+
+                found = await _recognize_with_shazam(clip_path)
+                if not found:
+                    found = await _recognize_with_acrcloud(clip_path)
+
+                if found and found.ok:
+                    if url_hash:
+                        await redis_pool.save_social_meta(
+                            url_hash,
+                            {
+                                "music_artist": found.artist,
+                                "music_title": found.title,
+                                "music_cover": found.cover_url,
+                                "music_source": found.source,
+                            },
+                        )
+                    return found
+
+            first_clip = tmp_dir / "sample_2.mp3"
+            if try_lyrics_fallback and first_clip.exists():
+                lyrics_found = await _recognize_lyrics_with_groq(first_clip)
+                if lyrics_found and lyrics_found.ok:
+                    return lyrics_found
+
+        return RecognizedTrack(
+            ok=False,
+            error="موزیک مشخصی در این ویدیو شناسایی نشد (ممکن است فقط صدای مکالمه یا ریمیکس ناشناخته باشد).",
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def recognize_music_for_social_url(
+    raw_url: str,
+    slide_index: int = 0,
+    force_audio_scan: bool = False,
+) -> RecognizedTrack:
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+
+    if not force_audio_scan:
+        meta = await redis_pool.get_social_meta(url_hash)
+        if meta and meta.get("music_title"):
+            return RecognizedTrack(
+                ok=True,
+                artist=str(meta.get("music_artist") or ""),
+                title=str(meta.get("music_title") or ""),
+                source="meta_cache",
+                cover_url=str(meta.get("music_cover") or ""),
+            )
+
+    extracted = await extract_social_media(canonical)
+    if not extracted.ok:
+        return RecognizedTrack(ok=False, error=extracted.error or "خطا در دسترسی به لینک.")
+
+    if not force_audio_scan and extracted.music_title:
+        return RecognizedTrack(
+            ok=True,
+            artist=extracted.music_artist,
+            title=extracted.music_title,
+            source="platform_meta",
+        )
+
+    video_slides = [s for s in extracted.slides if s.media_type == "video"]
+    if not video_slides:
+        return RecognizedTrack(
+            ok=False,
+            error="این محتوا فقط شامل عکس است و فایل ویدیویی برای تشخیص موزیک ندارد.",
+        )
+
+    target_slide = next((s for s in video_slides if s.index == slide_index), video_slides[0])
+
+    res = await recognize_music_from_source(
+        source_input=target_slide.direct_url,
+        url_hash=url_hash,
+        extra_headers=target_slide.headers,
+    )
+    if res.ok:
+        return res
+
+    rec = await download_slide_to_temp(
+        target_slide, fallback_page_url=canonical, platform=extracted.platform
+    )
+    if rec and rec.path.exists():
+        try:
+            return await recognize_music_from_source(
+                source_input=str(rec.path),
+                url_hash=url_hash,
+            )
+        finally:
+            temp_store.delete_file(rec.file_id)
+
+    return res
