@@ -10,7 +10,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 
@@ -43,7 +43,7 @@ def _env_bool(key: str, default: bool = False) -> bool:
 
 
 def _env_list(key: str) -> List[str]:
-    """جدا کردن لیست مقادیر با کاما یا خط جدید (حذف مقادیر خالی و تکراری)."""
+    """جدا کردن لیست مقادیر با کاما، سمی‌کالن یا خط جدید (حذف مقادیر خالی و تکراری)."""
     raw = _env_str(key)
     if not raw:
         return []
