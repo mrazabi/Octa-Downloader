@@ -1,6 +1,6 @@
 """
 هسته اصلی سرویس دانلودر عمومی (Telegram Webhook) + موتور دانلودر (Worker API) روی Railway دوم.
-
+تست
 اصلاحات نسخه جدید:
 - تطبیق ساختار JSON متد sendRichMessage با استاندارد رسمی Telegram Bot API:
   * InputRichBlockPhoto ← photo به صورت آبجکت InputMediaPhoto
