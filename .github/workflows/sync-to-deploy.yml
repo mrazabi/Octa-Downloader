@@ -1,0 +1,25 @@
+name: Sync to Deploy Account
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  sync:
+    # این شرط باعث می‌شود کار فقط روی mrazavi8 اجرا شود و پس از کپی شدن به اکانت دوم، آنجا خطا یا حلقه نسازد
+    if: github.repository == 'mrazavi8/Octa-Downloader'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout full repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror main branch to second account
+        env:
+          TARGET_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+          TARGET_REPO: "SECOND_USERNAME/Octa-Downloader"
+        run: |
+          git push --force "https://x-access-token:${TARGET_TOKEN}@github.com/${TARGET_REPO}.git" HEAD:refs/heads/main
