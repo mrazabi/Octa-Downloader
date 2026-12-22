@@ -7,7 +7,6 @@ on:
 
 jobs:
   sync:
-    # این شرط باعث می‌شود کار فقط روی mrazavi8 اجرا شود و پس از کپی شدن به mrazabi، آنجا خطا یا حلقه نسازد
     if: github.repository == 'mrazavi8/Octa-Downloader'
     runs-on: ubuntu-latest
 
@@ -16,10 +15,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Mirror main branch to mrazabi
         env:
           TARGET_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
           TARGET_REPO: "mrazabi/Octa-Downloader"
         run: |
+          if [ -z "$TARGET_TOKEN" ]; then
+            echo "ERROR: Secret DEPLOY_REPO_TOKEN is empty!"
+            exit 1
+          fi
           git push --force "https://x-access-token:${TARGET_TOKEN}@github.com/${TARGET_REPO}.git" HEAD:refs/heads/main
