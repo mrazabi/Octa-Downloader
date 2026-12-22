@@ -1,13 +1,13 @@
 """
-موتور مرکزی استخراج، دانلود چندلایه، مدیریت لینک‌های موقت امضاشده و تشخیص موزیک (On-Demand).
+موتور مرکزی استخراج، دانلود چندلایه، مدیریت پیشرفت زنده (Live Progress + Cancel)،
+انتخاب هوشمند کیفیت (480p پیش‌فرض + 1080p/720p درخواستی) و تشخیص موزیک (On-Demand).
 
-نسخه کامل نهایی (معماری درخواستی هوشمند + پشتیبانی کامل Deno/EJS و DASH برای یوتیوب):
-1. اولویت پست‌های /p/: ig_embed (contextJSON) ← ig_page_sjs ← ig_mirror (eeinstagram اول) ← ig_graphql
-2. اولویت ریلزهای /reel/: ig_embed ← ig_mirror (kkinstagram اول) ← ig_page_sjs ← ig_graphql
-3. استخراج کامل متادیتای رسمی موزیک از هر سه ساختار JSON اینستاگرام + مدت‌زمان دقیق ویدیو
-4. تعیین هوشمند حالت دکمه موزیک (official / detect / none) بر اساس متادیتا و آستانه ۹۰ ثانیه
-5. پشتیبانی کامل yt-dlp از Deno/EJS، چرخش پروفایل‌های یوتیوب و ادغام خودکار استریم‌های DASH با ffmpeg
-6. سنجش حجم بدون دانلود (HEAD / Range) برای شرط 20MB ویدیو و 5MB عکس
+نسخه کامل ارتقایافته:
+1. استخراج مطمئن کپشن ریلزها و پست‌های اینستاگرام (Embed + Page SJS + og:description + Mirrors + GraphQL)
+2. کیفیت پیش‌فرض هوشمند 480p برای یوتیوب و ویدیوهای چندکیفیتی + دکمه «کیفیت بالاتر» (1080p → 720p زیر 50MB)
+3. موتور Live Progress و Cancel آنی برای دانلود (yt-dlp / httpx)، ادغام (ffmpeg) و آپلود به تلگرام
+4. معماری درخواستی هوشمند ۳حالته موزیک (official / detect / none) با سقف ۹۰ ثانیه
+5. پشتیبانی کامل Deno/EJS، چرخش پروفایل‌های یوتیوب و لینک‌های موقت امضاشده
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiofiles
@@ -62,11 +62,285 @@ log = logging.getLogger("octa.downloader")
 
 
 # =========================================================
-# ۱. الگوهای تشخیص لینک، تنظیمات شبکه و آستانه هوشمند موزیک
+# ۱. استثنای لغو عملیات، مدیریت Jobهای زنده و کارت پیشرفت مدرن
+# =========================================================
+
+class DownloadCancelledError(Exception):
+    """پرتاب می‌شود زمانی که کاربر دکمه «لغو عملیات» را بزند."""
+
+
+@dataclass
+class DownloadJob:
+    job_id: str
+    stage: str = "analyzing"  # analyzing | downloading | merging | uploading | done | cancelled | error
+    percent: float = 0.0
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    quality_label: str = ""
+    detail: str = ""
+    cancelled: bool = False
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "stage": self.stage,
+            "percent": round(max(0.0, min(100.0, float(self.percent))), 1),
+            "downloaded_bytes": int(self.downloaded_bytes or 0),
+            "total_bytes": int(self.total_bytes or 0),
+            "speed_bps": float(self.speed_bps or 0.0),
+            "quality_label": self.quality_label,
+            "detail": self.detail,
+            "cancelled": self.cancelled,
+            "updated_at": self.updated_at,
+        }
+
+
+class JobRegistry:
+    """رجیستری سبک در حافظه برای ردگیری پیشرفت زنده و لغو آنی عملیات دانلود/آپلود."""
+
+    def __init__(self) -> None:
+        self._jobs: Dict[str, DownloadJob] = {}
+        self._pre_cancelled: Dict[str, float] = {}
+
+    def create(self, job_id: Optional[str] = None, quality_label: str = "") -> DownloadJob:
+        self.cleanup()
+        jid = (job_id or "").strip() or uuid.uuid4().hex[:12]
+        is_pre = jid in self._pre_cancelled
+        job = DownloadJob(
+            job_id=jid,
+            stage="cancelled" if is_pre else "analyzing",
+            percent=0.0 if is_pre else 8.0,
+            quality_label=quality_label,
+            cancelled=is_pre,
+        )
+        self._jobs[jid] = job
+        return job
+
+    def get(self, job_id: str) -> Optional[DownloadJob]:
+        if not job_id:
+            return None
+        return self._jobs.get(job_id.strip())
+
+    def update(self, job_id: str, **kwargs: Any) -> Optional[DownloadJob]:
+        if not job_id:
+            return None
+        jid = job_id.strip()
+        job = self._jobs.get(jid)
+        if not job:
+            return None
+        if job.cancelled and kwargs.get("stage") != "cancelled":
+            return job
+        for k, v in kwargs.items():
+            if hasattr(job, k) and v is not None:
+                setattr(job, k, v)
+        job.updated_at = time.time()
+        return job
+
+    def cancel(self, job_id: str) -> bool:
+        if not job_id:
+            return False
+        jid = job_id.strip()
+        now = time.time()
+        self._pre_cancelled[jid] = now
+        job = self._jobs.get(jid)
+        if job:
+            job.cancelled = True
+            job.stage = "cancelled"
+            job.updated_at = now
+            return True
+        return True
+
+    def is_cancelled(self, job_id: Optional[str]) -> bool:
+        if not job_id:
+            return False
+        jid = job_id.strip()
+        if jid in self._pre_cancelled:
+            return True
+        job = self._jobs.get(jid)
+        return bool(job and job.cancelled)
+
+    def finish(self, job_id: str, stage: str = "done") -> None:
+        if not job_id:
+            return
+        job = self._jobs.get(job_id.strip())
+        if job and not job.cancelled:
+            job.stage = stage
+            if stage == "done":
+                job.percent = 100.0
+            job.updated_at = time.time()
+
+    def cleanup(self, max_age_sec: int = 600) -> None:
+        now = time.time()
+        for jid in list(self._jobs.keys()):
+            if now - self._jobs[jid].updated_at > max_age_sec:
+                self._jobs.pop(jid, None)
+        for jid in list(self._pre_cancelled.keys()):
+            if now - self._pre_cancelled[jid] > max_age_sec:
+                self._pre_cancelled.pop(jid, None)
+
+
+job_registry = JobRegistry()
+
+
+def _fmt_mb(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "0 MB"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _fmt_speed(bps: float) -> str:
+    if bps <= 0:
+        return ""
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    return f"{bps / 1024:.0f} KB/s"
+
+
+def render_progress_bar(percent: float, blocks: int = 10) -> str:
+    p = max(0.0, min(100.0, float(percent)))
+    filled = int(round((p / 100.0) * blocks))
+    filled = max(0, min(blocks, filled))
+    return ("▰" * filled) + ("▱" * (blocks - filled))
+
+
+def format_progress_card(job_data: Dict[str, Any]) -> str:
+    """تولید متن کارت مدرن و زنده پیشرفت دانلود / پردازش / آپلود."""
+    stage = str(job_data.get("stage") or "analyzing")
+    pct = float(job_data.get("percent") or 0.0)
+    dl = int(job_data.get("downloaded_bytes") or 0)
+    total = int(job_data.get("total_bytes") or 0)
+    speed = float(job_data.get("speed_bps") or 0.0)
+    q_label = str(job_data.get("quality_label") or "").strip()
+    q_tag = f" ({q_label})" if q_label else ""
+
+    if stage == "cancelled":
+        return "🚫 عملیات دانلود لغو شد."
+
+    bar = render_progress_bar(pct, blocks=10)
+    pct_int = int(round(max(0.0, min(100.0, pct))))
+
+    if stage == "analyzing":
+        return (
+            f"🔍 در حال تحلیل لینک و آماده‌سازی{q_tag}...\n"
+            f"{bar} {pct_int}%"
+        )
+
+    if stage == "merging":
+        return (
+            f"⚙️ در حال پردازش و ادغام کیفیت{q_tag}...\n"
+            f"{bar} {pct_int}%"
+        )
+
+    if stage == "uploading":
+        header = f"☁️ در حال آپلود به تلگرام{q_tag}..."
+    else:
+        header = f"📥 در حال دانلود ویدیو{q_tag}..."
+
+    lines = [header, f"{bar} {pct_int}%"]
+
+    stats_parts: List[str] = []
+    if dl > 0 and total > 0:
+        stats_parts.append(f"📦 {_fmt_mb(dl)} / {_fmt_mb(total)}")
+    elif dl > 0:
+        stats_parts.append(f"📦 {_fmt_mb(dl)}")
+    elif total > 0:
+        stats_parts.append(f"📦 {_fmt_mb(total)}")
+
+    sp_str = _fmt_speed(speed)
+    if sp_str:
+        stats_parts.append(f"⚡ {sp_str}")
+
+    if stats_parts:
+        lines.append("  •  ".join(stats_parts))
+
+    return "\n".join(lines)
+
+
+class ProgressFileReader:
+    """
+    پوسته فایل برای ارسال multipart در httpx که پیشرفت واقعی آپلود به تلگرام را
+    زنده در job_registry ثبت می‌کند و با کلیک روی لغو، آپلود را متوقف می‌سازد.
+    """
+
+    def __init__(self, path: Path, job_id: str = "", quality_label: str = "") -> None:
+        self._path = path
+        self._fp = path.open("rb")
+        self._size = path.stat().st_size if path.exists() else 0
+        self._job_id = job_id
+        self._quality_label = quality_label
+        self._sent = 0
+        self._start_t = time.monotonic()
+        self._last_upd = 0.0
+        self.name = path.name
+
+        if self._job_id:
+            job_registry.update(
+                self._job_id,
+                stage="uploading",
+                percent=2.0,
+                downloaded_bytes=0,
+                total_bytes=self._size,
+                speed_bps=0.0,
+                quality_label=self._quality_label or None,
+            )
+
+    def __len__(self) -> int:
+        return self._size
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._fp.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._fp.tell()
+
+    def read(self, size: int = -1) -> bytes:
+        if self._job_id and job_registry.is_cancelled(self._job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
+        chunk = self._fp.read(size)
+        if chunk and self._job_id:
+            self._sent += len(chunk)
+            now = time.monotonic()
+            if now - self._last_upd >= 0.25 or self._sent >= self._size:
+                elapsed = max(0.05, now - self._start_t)
+                pct = (self._sent / self._size * 100.0) if self._size > 0 else 50.0
+                job_registry.update(
+                    self._job_id,
+                    stage="uploading",
+                    percent=min(99.0, pct),
+                    downloaded_bytes=self._sent,
+                    total_bytes=self._size,
+                    speed_bps=self._sent / elapsed,
+                )
+                self._last_upd = now
+        return chunk
+
+    def close(self) -> None:
+        try:
+            self._fp.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "ProgressFileReader":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+
+# =========================================================
+# ۲. الگوهای تشخیص لینک، تنظیمات شبکه و آستانه هوشمند موزیک
 # =========================================================
 
 # سقف مدت‌زمان (ثانیه) برای نمایش دکمه «تشخیص موزیک» روی ویدیوهای Original Audio
 SMART_MUSIC_MAX_DURATION_SEC = 90
+# حاشیه امن ۱ مگابایت کمتر از سقف ۵۰ مگابایت تلگرام برای سربار کانتینر mp4
+SAFE_VIDEO_BUDGET_BYTES = max(10 * 1024 * 1024, MAX_UPLOAD_VIDEO_BYTES - (1 * 1024 * 1024))
 
 SOCIAL_URL_RE = re.compile(
     r"(https?://(?:www\.|m\.|mobile\.|vt\.|vm\.|d\.)?"
@@ -176,7 +450,7 @@ def _compute_max_video_duration(slides: List["MediaSlide"]) -> int:
 
 
 # =========================================================
-# ۲. مدل‌های داده (ساختار اسلاید، خروجی استخراج و موزیک)
+# ۳. مدل‌های داده (ساختار اسلاید، کیفیت، خروجی استخراج و موزیک)
 # =========================================================
 
 @dataclass
@@ -196,6 +470,8 @@ class MediaSlide:
     temp_file_id: str = ""
     temp_url: str = ""
     local_path: str = ""
+    format_selector: str = ""
+    quality_height: int = 0
 
     def to_public_dict(self) -> Dict[str, Any]:
         return {
@@ -212,6 +488,7 @@ class MediaSlide:
             "too_large": self.too_large,
             "temp_file_id": self.temp_file_id,
             "temp_url": self.temp_url,
+            "quality_height": self.quality_height,
         }
 
 
@@ -232,6 +509,11 @@ class ExtractionResult:
     has_music: bool = False
     max_video_duration: int = 0
     music_button_mode: str = "none"  # "official" | "detect" | "none"
+    quality_mode: str = "standard"  # "standard" | "hd"
+    current_height: int = 0
+    max_available_height: int = 0
+    has_higher_quality: bool = False
+    hd_target_height: int = 0
     is_slideshow: bool = False
     error: str = ""
     tried_layers: List[str] = field(default_factory=list)
@@ -253,6 +535,11 @@ class ExtractionResult:
             "has_music": self.has_music,
             "max_video_duration": self.max_video_duration,
             "music_button_mode": self.music_button_mode,
+            "quality_mode": self.quality_mode,
+            "current_height": self.current_height,
+            "max_available_height": self.max_available_height,
+            "has_higher_quality": self.has_higher_quality,
+            "hd_target_height": self.hd_target_height,
             "is_slideshow": self.is_slideshow,
             "error": self.error,
             "tried_layers": self.tried_layers,
@@ -280,7 +567,7 @@ class RecognizedTrack:
 
 
 # =========================================================
-# ۳. مدیریت فایل‌های موقت و لینک‌های امضاشده (HMAC Temp URL)
+# ۴. مدیریت فایل‌های موقت و لینک‌های امضاشده (HMAC Temp URL)
 # =========================================================
 
 @dataclass
@@ -436,7 +723,7 @@ temp_store = TempMediaStore(
 
 
 # =========================================================
-# ۴. توابع کمکی تشخیص لینک، پلتفرم، کوکی و مدیریت هم‌زمانی
+# ۵. توابع کمکی شبکه، تشخیص لینک، پلتفرم، کوکی و پاکسازی کپشن
 # =========================================================
 
 _heavy_semaphore = asyncio.Semaphore(MAX_CONCURRENT_HEAVY_JOBS)
@@ -523,18 +810,46 @@ def _write_cookie_file(name: str, b64_content: str) -> Optional[str]:
         return None
 
 
+_IG_OG_PREFIX_RE = re.compile(
+    r'^(?:[\d.,KMBkmb]+\s+likes?,\s*[\d.,KMBkmb]+\s+comments?\s*-\s*.+?:\s*)(?:["“«](.*)["”»]\.?|(.*))$',
+    re.DOTALL | re.IGNORECASE,
+)
+_IG_ON_INSTAGRAM_RE = re.compile(
+    r'^.+?\s+on\s+Instagram:\s*(?:["“«](.*)["”»]\.?|(.*))$',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_ig_og_wrapper(text: str) -> str:
+    """استخراج متن خالص کپشن از قالب پیش‌فرض og:description اینستاگرام."""
+    s = html.unescape(text or "").strip()
+    if not s:
+        return ""
+    for pat in (_IG_OG_PREFIX_RE, _IG_ON_INSTAGRAM_RE):
+        m = pat.match(s)
+        if m:
+            inner = (m.group(1) if m.group(1) is not None else m.group(2)) or ""
+            return inner.strip()
+    return s
+
+
 def _clean_caption(text: str) -> str:
     if not text:
         return ""
-    cleaned = html.unescape(text).replace("\r\n", "\n").strip()
+    cleaned = _strip_ig_og_wrapper(text).replace("\r\n", "\n").strip()
     low = cleaned.lower()
     if low in {
         "instagram",
+        "login • instagram",
         "view on instagram",
         "watch on instagram",
         "vxinstagram",
         "kkinstagram",
+        "eeinstagram",
+        "ddinstagram",
     }:
+        return ""
+    if "create an account or log in to instagram" in low:
         return ""
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned[:3800]
@@ -556,7 +871,7 @@ def _is_telegram_friendly_url(url: str, headers: Dict[str, str]) -> bool:
 
 
 # =========================================================
-# ۵. سنجش حجم فایل بدون دانلود (Probe) و اعمال شرط حجم
+# ۶. سنجش حجم فایل بدون دانلود (Probe) و اعمال شرط حجم
 # =========================================================
 
 async def _probe_slide_size(slide: MediaSlide) -> MediaSlide:
@@ -641,7 +956,7 @@ async def _probe_all_slides(slides: List[MediaSlide]) -> List[MediaSlide]:
 
 
 # =========================================================
-# ۶. لایه‌های استخراج اینستاگرام (Embed / Page data-sjs / Mirrors / GraphQL)
+# ۷. لایه‌های استخراج اینستاگرام (با تقویت ویژه استخراج کپشن ریلزها)
 # =========================================================
 
 def _extract_ig_shortcode(url: str) -> Optional[str]:
@@ -667,13 +982,11 @@ def _extract_ig_official_music(node: Dict[str, Any]) -> Tuple[str, str]:
     artist = ""
     title = ""
 
-    # ۱) ساختار کلاسیک Embed و GraphQL
     attr_info = node.get("clips_music_attribution_info")
     if isinstance(attr_info, dict) and not attr_info.get("uses_original_audio"):
         artist = (attr_info.get("artist_name") or "").strip()
         title = (attr_info.get("song_name") or "").strip()
 
-    # ۲) ساختار جدید ریلزها در ig_page_sjs (clips_metadata)
     if _is_original_audio_label(title):
         clips_meta = node.get("clips_metadata")
         if isinstance(clips_meta, dict):
@@ -686,7 +999,6 @@ def _extract_ig_official_music(node: Dict[str, Any]) -> Tuple[str, str]:
                     if not _is_original_audio_label(cand_title):
                         title, artist = cand_title, cand_artist
 
-    # ۳) ساختار موزیک روی پست‌های عکس یا اسلایدی (music_metadata)
     if _is_original_audio_label(title):
         music_meta = node.get("music_metadata")
         if isinstance(music_meta, dict):
@@ -705,7 +1017,6 @@ def _extract_ig_official_music(node: Dict[str, Any]) -> Tuple[str, str]:
 
 
 def _extract_ig_fallback_duration(node: Dict[str, Any]) -> int:
-    """استخراج مدت‌زمان دقیق ویدیو از node یا original_sound_info."""
     dur = int(float(node.get("video_duration") or 0))
     if dur > 0:
         return dur
@@ -718,6 +1029,27 @@ def _extract_ig_fallback_duration(node: Dict[str, Any]) -> int:
             except (TypeError, ValueError):
                 pass
     return 0
+
+
+def _extract_caption_from_meta_tags(page: str) -> str:
+    """استخراج کپشن از تگ‌های meta (og:description / twitter:description / description / og:title)."""
+    if not page:
+        return ""
+    for prop in ("og:description", "twitter:description", "description", "og:title"):
+        m = re.search(
+            rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
+            page,
+            re.IGNORECASE,
+        ) or re.search(
+            rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
+            page,
+            re.IGNORECASE,
+        )
+        if m:
+            cand = _clean_caption(m.group(1))
+            if cand:
+                return cand
+    return ""
 
 
 def _parse_ig_node_to_result(
@@ -827,6 +1159,8 @@ def _parse_ig_node_to_result(
         caption = _clean_caption(node["caption"].get("text") or "")
     elif isinstance(node.get("caption"), str):
         caption = _clean_caption(node["caption"])
+    elif isinstance(node.get("caption_text"), str):
+        caption = _clean_caption(node["caption_text"])
 
     owner = node.get("owner") or node.get("user") or {}
     author = (owner.get("username") or owner.get("full_name") or "") if isinstance(owner, dict) else ""
@@ -922,10 +1256,12 @@ def _find_ig_media_node_recursive(obj: Any, shortcode: str) -> Optional[Dict[str
 
 
 async def _extract_instagram_page_sjs(
-    shortcode: str, raw_url: str, canonical: str, url_hash: str
-) -> Optional[ExtractionResult]:
+    shortcode: str, raw_url: str, canonical: str, url_hash: str, is_reel: bool = False
+) -> Tuple[Optional[ExtractionResult], str]:
+    """بررسی صفحه اینستاگرام: هم JSON اسلاید/ویدیو و هم کپشن meta را برمی‌گرداند."""
     client = _get_http_client()
-    page_url = f"https://www.instagram.com/p/{shortcode}/"
+    kind = "reel" if is_reel else "p"
+    page_url = f"https://www.instagram.com/{kind}/{shortcode}/"
     try:
         resp = await client.get(
             page_url,
@@ -937,11 +1273,12 @@ async def _extract_instagram_page_sjs(
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Site": "none",
             },
-            timeout=10.0,
+            timeout=9.0,
         )
         if resp.status_code != 200 or not resp.text:
-            return None
+            return None, ""
         body = resp.text
+        meta_caption = _extract_caption_from_meta_tags(body)
 
         scripts = re.findall(
             r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>',
@@ -963,14 +1300,17 @@ async def _extract_instagram_page_sjs(
             node = _find_ig_media_node_recursive(parsed_json, shortcode)
             if isinstance(node, dict):
                 cand = _parse_ig_node_to_result(node, raw_url, canonical, url_hash, "ig_page_sjs")
-                if cand and (best is None or len(cand.slides) > len(best.slides)):
-                    best = cand
-                    if best.is_slideshow:
-                        return best
-        return best
+                if cand:
+                    if not cand.caption and meta_caption:
+                        cand.caption = meta_caption
+                    if best is None or len(cand.slides) > len(best.slides):
+                        best = cand
+                        if best.is_slideshow:
+                            return best, best.caption or meta_caption
+        return best, (best.caption if best and best.caption else meta_caption)
     except Exception as exc:
         log.debug("IG page data-sjs failed for %s: %s", shortcode, exc)
-    return None
+    return None, ""
 
 
 async def _extract_instagram_graphql(
@@ -1026,6 +1366,35 @@ async def _extract_instagram_graphql(
     return None
 
 
+def _extract_embed_html_caption(body: str) -> str:
+    """استخراج کپشن از ساختار HTML صفحه embed/captioned اینستاگرام (پشتیبانی از ریلزها)."""
+    caption = ""
+    for pat in (
+        r'<div[^>]+class="[^"]*Caption[^"]*"[^>]*>(.*?)<div[^>]+class="[^"]*CaptionComments',
+        r'<div[^>]+class="[^"]*Caption[^"]*"[^>]*>(.*?)<div[^>]+class="[^"]*SocialProof',
+        r'<div[^>]+class="[^"]*Caption[^"]*"[^>]*>(.*?)</div>',
+    ):
+        m_cap = re.search(pat, body, re.DOTALL | re.IGNORECASE)
+        if m_cap:
+            cap_html = m_cap.group(1)
+            cap_html = re.sub(
+                r'<a[^>]+class="[^"]*CaptionUsername[^"]*"[^>]*>.*?</a>',
+                "",
+                cap_html,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            cap_html = re.sub(r"<br\s*/?>", "\n", cap_html, flags=re.IGNORECASE)
+            cap_html = re.sub(r"<[^>]+>", " ", cap_html)
+            cand = _clean_caption(cap_html)
+            if cand:
+                caption = cand
+                break
+
+    if not caption:
+        caption = _extract_caption_from_meta_tags(body)
+    return caption
+
+
 async def _extract_instagram_embed(
     shortcode: str, raw_url: str, canonical: str, url_hash: str
 ) -> Tuple[Optional[ExtractionResult], str, bool]:
@@ -1045,22 +1414,29 @@ async def _extract_instagram_embed(
         if resp.status_code != 200 or not resp.text:
             return None, "", False
         body = resp.text
+        html_caption = _extract_embed_html_caption(body)
 
         ctx = _extract_embedded_json_object(body, "contextJSON")
         if isinstance(ctx, dict):
+            ctx_inner = ctx.get("context") if isinstance(ctx.get("context"), dict) else {}
+            ctx_cap = _clean_caption(str(ctx_inner.get("caption") or ""))
             gql = ctx.get("gql_data") if isinstance(ctx.get("gql_data"), dict) else {}
             node = (
                 gql.get("shortcode_media")
                 or ctx.get("shortcode_media")
                 or ctx.get("media")
-                or (ctx.get("context") or {}).get("media")
+                or ctx_inner.get("media")
             )
             if isinstance(node, dict):
                 parsed = _parse_ig_node_to_result(
                     node, raw_url, canonical, url_hash, "ig_embed_context_json"
                 )
                 if parsed:
+                    if not parsed.caption:
+                        parsed.caption = ctx_cap or html_caption
                     return parsed, parsed.caption, parsed.is_slideshow
+            if ctx_cap and not html_caption:
+                html_caption = ctx_cap
 
         for key in ("gql_data", "shortcode_media"):
             obj = _extract_embedded_json_object(body, key)
@@ -1071,31 +1447,9 @@ async def _extract_instagram_embed(
                         node, raw_url, canonical, url_hash, f"ig_embed_{key}"
                     )
                     if parsed:
+                        if not parsed.caption:
+                            parsed.caption = html_caption
                         return parsed, parsed.caption, parsed.is_slideshow
-
-        caption = ""
-        m_cap = re.search(
-            r'<div class="Caption"[^>]*>(.*?)<div class="CaptionComments"',
-            body,
-            re.DOTALL | re.IGNORECASE,
-        )
-        if not m_cap:
-            m_cap = re.search(
-                r'<div class="Caption"[^>]*>(.*?)</div>',
-                body,
-                re.DOTALL | re.IGNORECASE,
-            )
-        if m_cap:
-            cap_html = m_cap.group(1)
-            cap_html = re.sub(
-                r'<a[^>]+class="CaptionUsername"[^>]*>.*?</a>',
-                "",
-                cap_html,
-                flags=re.DOTALL | re.IGNORECASE,
-            )
-            cap_html = re.sub(r"<br\s*/?>", "\n", cap_html, flags=re.IGNORECASE)
-            cap_html = re.sub(r"<[^>]+>", " ", cap_html)
-            caption = _clean_caption(cap_html)
 
         looks_carousel = bool(
             re.search(
@@ -1131,40 +1485,23 @@ async def _extract_instagram_embed(
                 platform="instagram",
                 source_layer="ig_embed_html",
                 slides=slides,
-                caption=caption,
+                caption=html_caption,
                 has_video=has_vid,
                 has_music=False,
                 max_video_duration=max_dur,
                 music_button_mode=determine_music_button_mode(has_vid, "", max_dur),
                 is_slideshow=False,
             )
-            return res, caption, looks_carousel
+            return res, html_caption, looks_carousel
 
-        return None, caption, looks_carousel
+        return None, html_caption, looks_carousel
     except Exception as exc:
         log.debug("IG Embed failed for %s: %s", shortcode, exc)
     return None, "", False
 
 
 def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, bool, str]:
-    caption = ""
-    for prop in ("og:description", "twitter:description", "description"):
-        m_desc = re.search(
-            rf'<meta[^>]+(?:property|name)=["\']{re.escape(prop)}["\'][^>]+content=["\']([^"\']+)["\']',
-            page,
-            re.IGNORECASE,
-        )
-        if not m_desc:
-            m_desc = re.search(
-                rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(prop)}["\']',
-                page,
-                re.IGNORECASE,
-            )
-        if m_desc:
-            cand_cap = _clean_caption(m_desc.group(1))
-            if cand_cap:
-                caption = cand_cap
-                break
+    caption = _extract_caption_from_meta_tags(page)
 
     og_duration = 0
     m_dur = re.search(
@@ -1464,8 +1801,89 @@ async def _extract_instagram_mirror(
     return best
 
 
+async def _enrich_instagram_caption_and_meta(
+    shortcode: str,
+    is_reel: bool,
+    raw_url: str,
+    canonical: str,
+    url_hash: str,
+    result: ExtractionResult,
+) -> ExtractionResult:
+    """
+    اگر رسانه (مثلاً ریلز از kkinstagram) گرفته شده ولی کپشن یا متادیتای موزیک خالی است،
+    به‌صورت موازی و سریع (حداکثر ۵ ثانیه) از ig_page_sjs، GraphQL و میرورهای HTML کپشن را تکمیل می‌کند.
+    """
+    if result.caption and (result.has_music or result.max_video_duration > 0):
+        return result
+
+    async def _try_page_sjs() -> Tuple[Optional[ExtractionResult], str]:
+        return await _extract_instagram_page_sjs(
+            shortcode, raw_url, canonical, url_hash, is_reel=is_reel
+        )
+
+    async def _try_graphql() -> Optional[ExtractionResult]:
+        return await _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)
+
+    async def _try_mirror_caption(host: str) -> str:
+        client = _get_http_client()
+        kind = "reel" if is_reel else "p"
+        try:
+            r = await client.get(
+                f"https://{host}/{kind}/{shortcode}/",
+                headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "text/html,*/*"},
+                follow_redirects=True,
+                timeout=5.0,
+            )
+            if r.status_code == 200 and r.text:
+                _, cap, _, oe = _extract_og_meta(r.text, str(r.url))
+                if cap:
+                    return cap
+                if oe:
+                    ro = await client.get(oe, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=4.0)
+                    if ro.status_code == 200:
+                        od = ro.json()
+                        return _clean_caption(str(od.get("title") or ""))
+        except Exception:
+            pass
+        return ""
+
+    tasks: List[Any] = [_try_page_sjs(), _try_graphql()]
+    if not result.caption:
+        tasks.append(_try_mirror_caption("eeinstagram.com"))
+        tasks.append(_try_mirror_caption("vxinstagram.com"))
+
+    try:
+        done = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=6.5)
+    except asyncio.TimeoutError:
+        return result
+
+    extra_caption = ""
+    # ۱) بررسی نتیجه ig_page_sjs
+    if len(done) >= 1 and isinstance(done[0], tuple):
+        sjs_res, sjs_cap = done[0]
+        if sjs_cap and not extra_caption:
+            extra_caption = sjs_cap
+        if isinstance(sjs_res, ExtractionResult):
+            result = _merge_best_result(result, sjs_res, extra_caption) or result
+
+    # ۲) بررسی نتیجه GraphQL
+    if len(done) >= 2 and isinstance(done[1], ExtractionResult):
+        result = _merge_best_result(result, done[1], extra_caption) or result
+
+    # ۳) بررسی کپشن میرورهای HTML
+    for item in done[2:]:
+        if isinstance(item, str) and item.strip() and not result.caption:
+            result.caption = item.strip()
+            break
+
+    if extra_caption and not result.caption:
+        result.caption = extra_caption
+
+    return result
+
+
 # =========================================================
-# ۷. لایه سریع X / Twitter (FxTwitter / VxTwitter API)
+# ۸. لایه سریع X / Twitter (FxTwitter API) و Cobalt API
 # =========================================================
 
 async def _extract_x_api(
@@ -1537,10 +1955,6 @@ async def _extract_x_api(
         log.debug("FxTwitter API failed: %s", exc)
         return None
 
-
-# =========================================================
-# ۸. لایه Cobalt API (اختیاری در صورت تنظیم COBALT_API_URLS)
-# =========================================================
 
 async def _extract_cobalt(
     raw_url: str, canonical: str, url_hash: str, platform: str
@@ -1616,7 +2030,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی + پشتیبانی کامل Deno/EJS و DASH یوتیوب)
+# ۹. لایه جامع yt-dlp (Deno/EJS + کیفیت پیش‌فرض 480p + کیفیت بالاتر 1080p/720p)
 # =========================================================
 
 class _YtDlpLogger:
@@ -1671,10 +2085,6 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
 
 
 def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
-    """
-    پروفایل‌های کلاینت یوتیوب: (نام، تنظیمات اضافه، ارسال کوکی؟)
-    در صورت شکست کلاینت‌های کوکی‌دار، در انتها android_vr بدون کوکی تست می‌شود.
-    """
     if has_cookies:
         return [
             ("yt_cookie_default", {}, True),
@@ -1719,71 +2129,253 @@ def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[st
     ]
 
 
-def _has_playable_dash_streams(info: Dict[str, Any]) -> bool:
-    """بررسی وجود استریم‌های جداگانه ویدیو و صدا برای دانلود و ادغام با ffmpeg."""
-    formats = info.get("formats") or []
-    has_video = any(
-        (f.get("vcodec") or "none") != "none" and f.get("url") for f in formats
-    )
-    has_audio = any(
-        (f.get("acodec") or "none") != "none" and f.get("url") for f in formats
-    )
-    return has_video and has_audio
+def _estimate_format_bytes(fmt: Dict[str, Any], duration_sec: float) -> int:
+    size = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+    if size > 0:
+        return size
+    tbr = float(fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr") or 0.0)
+    if tbr > 0 and duration_sec > 0:
+        return int((tbr * 1000.0 / 8.0) * duration_sec)
+    return 0
 
 
-def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[str, str]]:
-    formats = info.get("formats") or []
-    best_headers: Dict[str, str] = dict(info.get("http_headers") or {})
+def _is_h264_mp4(fmt: Dict[str, Any]) -> bool:
+    ext = (fmt.get("ext") or "").lower()
+    vcodec = (fmt.get("vcodec") or "").lower()
+    return ext == "mp4" and ("avc" in vcodec or "h264" in vcodec)
 
-    muxed_mp4: List[Dict[str, Any]] = []
-    muxed_other: List[Dict[str, Any]] = []
+
+def _pick_best_audio_stream(audio_only: List[Dict[str, Any]], duration_sec: float) -> Optional[Dict[str, Any]]:
+    if not audio_only:
+        return None
+    m4a_pool = [
+        f
+        for f in audio_only
+        if (f.get("ext") or "").lower() == "m4a" or "mp4a" in (f.get("acodec") or "").lower()
+    ]
+    pool = m4a_pool or audio_only
+
+    def _score(f: Dict[str, Any]) -> Tuple[int, float]:
+        abr = float(f.get("abr") or f.get("tbr") or 128.0)
+        # اولویت با صدای متعادل 96-160kbps برای حفظ بودجه ۵۰ مگابایت
+        in_sweet_spot = 1 if 64.0 <= abr <= 165.0 else 0
+        return (in_sweet_spot, -abs(abr - 128.0))
+
+    return max(pool, key=_score)
+
+
+def _select_ytdlp_quality(
+    entry: Dict[str, Any], quality: str = "standard"
+) -> Dict[str, Any]:
+    """
+    انتخاب دقیق فرمت بر اساس کیفیت درخواستی و بودجه ۵۰ مگابایت تلگرام:
+    - quality="standard": اولویت با 480p (به‌جای 360p)، سپس بهترین رزولوشن متعادل زیر 50MB
+    - quality="hd": اولویت با 1080p زیر 50MB، و در صورت نبود یا بزرگ‌تر بودن ← 720p زیر 50MB
+    خروجی شامل اطلاعات hd_target_height و has_higher_quality برای نمایش دکمه «کیفیت بالاتر» است.
+    """
+    formats = entry.get("formats") or []
+    duration_sec = float(entry.get("duration") or 0.0)
+    best_headers: Dict[str, str] = dict(entry.get("http_headers") or {})
+
+    muxed: List[Dict[str, Any]] = []
+    video_only: List[Dict[str, Any]] = []
+    audio_only: List[Dict[str, Any]] = []
+
     for f in formats:
         u = f.get("url") or ""
-        if not u or f.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
+        if not u:
             continue
+        proto = (f.get("protocol") or "").lower()
         vcodec = f.get("vcodec") or "none"
         acodec = f.get("acodec") or "none"
-        ext = (f.get("ext") or "").lower()
-        size = int(f.get("filesize") or f.get("filesize_approx") or 0)
         if vcodec != "none" and acodec != "none":
+            if proto not in ("m3u8", "m3u8_native", "http_dash_segments"):
+                muxed.append(f)
+        elif vcodec != "none" and acodec == "none":
+            video_only.append(f)
+        elif acodec != "none" and vcodec == "none":
+            audio_only.append(f)
+
+    best_audio = _pick_best_audio_stream(audio_only, duration_sec)
+    audio_size = _estimate_format_bytes(best_audio, duration_sec) if best_audio else 0
+
+    def _candidates_in_range(min_h: int, max_h: int) -> List[Dict[str, Any]]:
+        """لیست کاندیدهای قابل پخش (muxed یا DASH) در بازه ارتفاع مشخص که زیر سقف 49MB جا می‌شوند."""
+        cands: List[Dict[str, Any]] = []
+        for f in muxed:
+            h = int(f.get("height") or 0)
+            if min_h <= h <= max_h:
+                sz = _estimate_format_bytes(f, duration_sec)
+                if sz == 0 or sz <= SAFE_VIDEO_BUDGET_BYTES:
+                    cands.append(
+                        {
+                            "kind": "muxed",
+                            "v": f,
+                            "a": None,
+                            "height": h,
+                            "width": int(f.get("width") or 0),
+                            "size": sz,
+                            "h264": _is_h264_mp4(f),
+                            "tbr": float(f.get("tbr") or 0.0),
+                        }
+                    )
+        if best_audio:
+            for f in video_only:
+                h = int(f.get("height") or 0)
+                if min_h <= h <= max_h:
+                    v_sz = _estimate_format_bytes(f, duration_sec)
+                    total_sz = (v_sz + audio_size) if (v_sz > 0 and audio_size > 0) else v_sz
+                    if total_sz == 0 or total_sz <= SAFE_VIDEO_BUDGET_BYTES:
+                        cands.append(
+                            {
+                                "kind": "dash",
+                                "v": f,
+                                "a": best_audio,
+                                "height": h,
+                                "width": int(f.get("width") or 0),
+                                "size": total_sz,
+                                "h264": _is_h264_mp4(f),
+                                "tbr": float(f.get("tbr") or f.get("vbr") or 0.0),
+                            }
+                        )
+        return cands
+
+    def _pick_best_cand(cands: List[Dict[str, Any]], prefer_muxed: bool = True) -> Optional[Dict[str, Any]]:
+        if not cands:
+            return None
+        return max(
+            cands,
+            key=lambda c: (
+                1 if c["h264"] else 0,
+                1 if (prefer_muxed and c["kind"] == "muxed") else 0,
+                c["height"],
+                c["tbr"],
+            ),
+        )
+
+    cands_1080 = _candidates_in_range(900, 1080)
+    cands_720 = _candidates_in_range(600, 899)
+    cands_480 = _candidates_in_range(420, 540)
+    cands_360 = _candidates_in_range(240, 419)
+
+    hd_target_height = 1080 if cands_1080 else (720 if cands_720 else 0)
+    max_avail_h = max(
+        [int(f.get("height") or 0) for f in (muxed + video_only) if int(f.get("height") or 0) <= 1080]
+        or [0]
+    )
+
+    chosen: Optional[Dict[str, Any]] = None
+    hd_too_large = False
+
+    if quality == "hd":
+        # اولویت اول 1080p، در صورت نبود یا حجیم بودن ← 720p
+        chosen = _pick_best_cand(cands_1080, prefer_muxed=False) or _pick_best_cand(
+            cands_720, prefer_muxed=False
+        )
+        if not chosen:
+            # بررسی کنیم آیا استریم 720p/1080p اصلاً وجود داشته ولی بالای 50MB بوده؟
+            any_hd_exists = any(
+                600 <= int(f.get("height") or 0) <= 1080 for f in (muxed + video_only)
+            )
+            if any_hd_exists:
+                hd_too_large = True
+    else:
+        # حالت پیش‌فرض (standard): اولویت با 480p (به‌جای 360p)
+        chosen = _pick_best_cand(cands_480, prefer_muxed=True)
+        if not chosen:
+            # اگر 480p موجود نبود، برای ویدیوهای غیر-360 یا کوتاه سراغ 720p زیر 20MB یا 360p می‌رویم
+            chosen = _pick_best_cand(cands_360, prefer_muxed=True) or _pick_best_cand(
+                cands_720, prefer_muxed=True
+            ) or _pick_best_cand(cands_1080, prefer_muxed=True)
+
+    if chosen:
+        v_fmt = chosen["v"]
+        a_fmt = chosen["a"]
+        cur_h = int(chosen["height"] or 0)
+        cur_w = int(chosen["width"] or 0)
+        est_size = int(chosen["size"] or 0)
+        if v_fmt.get("http_headers"):
+            best_headers.update(v_fmt["http_headers"])
+
+        if chosen["kind"] == "muxed":
+            direct_u = str(v_fmt.get("url") or "")
+            fmt_sel = str(v_fmt.get("format_id") or "")
+        else:
+            direct_u = ""
+            fmt_sel = f"{v_fmt.get('format_id')}+{a_fmt.get('format_id')}"
+
+        has_higher = bool(
+            quality == "standard" and hd_target_height >= 720 and cur_h < hd_target_height
+        )
+        return {
+            "ok": True,
+            "media_type": "video",
+            "direct_url": direct_u,
+            "format_selector": fmt_sel,
+            "size_bytes": est_size,
+            "width": cur_w,
+            "height": cur_h,
+            "headers": best_headers,
+            "max_available_height": max_avail_h,
+            "hd_target_height": hd_target_height,
+            "has_higher_quality": has_higher,
+            "hd_too_large": False,
+        }
+
+    # پشتیبانی از لینک مستقیم تک‌فرمتی یا عکس
+    if not hd_too_large:
+        direct = entry.get("url") or ""
+        ext = (entry.get("ext") or "").lower()
+        if direct:
+            is_photo = ext in ("jpg", "jpeg", "png", "webp")
+            size = int(entry.get("filesize") or entry.get("filesize_approx") or 0)
             if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
-                if ext == "mp4":
-                    muxed_mp4.append(f)
-                else:
-                    muxed_other.append(f)
+                return {
+                    "ok": True,
+                    "media_type": "photo" if is_photo else "video",
+                    "direct_url": direct,
+                    "format_selector": "",
+                    "size_bytes": size,
+                    "width": int(entry.get("width") or 0),
+                    "height": int(entry.get("height") or 0),
+                    "headers": best_headers,
+                    "max_available_height": int(entry.get("height") or 0),
+                    "hd_target_height": 0,
+                    "has_higher_quality": False,
+                    "hd_too_large": False,
+                }
+        thumb = entry.get("thumbnail") or ""
+        if thumb and not formats:
+            return {
+                "ok": True,
+                "media_type": "photo",
+                "direct_url": thumb,
+                "format_selector": "",
+                "size_bytes": 0,
+                "width": 0,
+                "height": 0,
+                "headers": best_headers,
+                "max_available_height": 0,
+                "hd_target_height": 0,
+                "has_higher_quality": False,
+                "hd_too_large": False,
+            }
 
-    muxed_pool = muxed_mp4 or muxed_other
-    if muxed_pool:
-        under_20 = [
-            f
-            for f in muxed_pool
-            if 0 < int(f.get("filesize") or f.get("filesize_approx") or 0) <= TELEGRAM_URL_VIDEO_MAX_BYTES
-        ]
-        pool = under_20 or muxed_pool
-        chosen = max(pool, key=lambda x: (int(x.get("height") or 0), float(x.get("tbr") or 0)))
-        best_url = chosen.get("url") or ""
-        best_size = int(chosen.get("filesize") or chosen.get("filesize_approx") or 0)
-        if chosen.get("http_headers"):
-            best_headers.update(chosen["http_headers"])
-        return "video", best_url, best_size, best_headers
-
-    direct = info.get("url") or ""
-    ext = (info.get("ext") or "").lower()
-    if direct:
-        is_photo = ext in ("jpg", "jpeg", "png", "webp")
-        size = int(info.get("filesize") or info.get("filesize_approx") or 0)
-        if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
-            return ("photo" if is_photo else "video"), direct, size, best_headers
-
-    thumb = info.get("thumbnail") or ""
-    if thumb and not formats:
-        return "photo", thumb, 0, best_headers
-
-    return "video", "", 0, best_headers
+    return {
+        "ok": False,
+        "hd_too_large": hd_too_large,
+        "max_available_height": max_avail_h,
+        "hd_target_height": hd_target_height,
+    }
 
 
 def _extract_ytdlp_sync(
-    raw_url: str, canonical: str, url_hash: str, platform: str
+    raw_url: str,
+    canonical: str,
+    url_hash: str,
+    platform: str,
+    quality: str = "standard",
+    job_id: str = "",
 ) -> Optional[ExtractionResult]:
     base_opts = _build_ytdlp_base_opts(platform)
     has_cookies = bool(base_opts.get("cookiefile"))
@@ -1794,17 +2386,21 @@ def _extract_ytdlp_sync(
     )
 
     for profile_name, extra_opts, use_cookies in profiles:
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
         opts = dict(base_opts)
         opts.update(extra_opts)
         if not use_cookies:
             opts.pop("cookiefile", None)
         if platform == "youtube":
-            # جلوگیری از شکست بی‌مورد در مرحله صرفاً استخراج متادیتا
             opts["format"] = "b/bv*+ba/best"
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(canonical, download=False)
+        except DownloadCancelledError:
+            raise
         except Exception as exc:
             err_msg = str(exc).replace("\n", " ")[:280]
             log.warning(
@@ -1826,52 +2422,59 @@ def _extract_ytdlp_sync(
             else [info]
         )
         slides: List[MediaSlide] = []
+        best_max_h = 0
+        best_hd_target = 0
+        any_higher = False
+        hd_too_large_hit = False
 
         for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
-            mtype, durl, fsize, hdrs = _pick_best_direct_format(entry)
-            if not durl:
-                # اگر استریم یکپارچه نبود ولی استریم‌های DASH (تصویر+صدا) موجود بودند، برای ادغام با ffmpeg عبور می‌دهیم
-                if platform == "youtube" and _has_playable_dash_streams(entry):
-                    slides.append(
-                        MediaSlide(
-                            index=idx,
-                            media_type="video",
-                            direct_url="",
-                            size_bytes=0,
-                            width=int(entry.get("width") or 0),
-                            height=int(entry.get("height") or 0),
-                            duration=int(float(entry.get("duration") or 0)),
-                            thumb_url=entry.get("thumbnail") or "",
-                            telegram_direct_safe=False,
-                            needs_bridge=False,
-                        )
-                    )
-                    continue
-
+            sel = _select_ytdlp_quality(entry, quality=quality)
+            if not sel.get("ok"):
+                if sel.get("hd_too_large"):
+                    hd_too_large_hit = True
                 log.warning(
-                    "yt-dlp [%s] found metadata for %s but no playable stream (formats=%d, dur=%s)",
+                    "yt-dlp [%s] no playable stream for %s (quality=%s, hd_too_large=%s, formats=%d)",
                     profile_name,
                     canonical,
+                    quality,
+                    sel.get("hd_too_large"),
                     len(entry.get("formats") or []),
-                    entry.get("duration"),
                 )
                 continue
+
+            cur_h = int(sel.get("height") or 0)
+            best_max_h = max(best_max_h, int(sel.get("max_available_height") or 0))
+            best_hd_target = max(best_hd_target, int(sel.get("hd_target_height") or 0))
+            if sel.get("has_higher_quality"):
+                any_higher = True
 
             slides.append(
                 MediaSlide(
                     index=idx,
-                    media_type=mtype,
-                    direct_url=durl,
-                    size_bytes=fsize,
-                    width=int(entry.get("width") or 0),
-                    height=int(entry.get("height") or 0),
+                    media_type=str(sel["media_type"]),
+                    direct_url=str(sel["direct_url"]),
+                    size_bytes=int(sel["size_bytes"] or 0),
+                    width=int(sel["width"] or 0),
+                    height=cur_h,
                     duration=int(float(entry.get("duration") or 0)),
                     thumb_url=entry.get("thumbnail") or "",
-                    headers=hdrs,
+                    headers=dict(sel.get("headers") or {}),
+                    format_selector=str(sel.get("format_selector") or ""),
+                    quality_height=cur_h,
                 )
             )
 
         if not slides:
+            if hd_too_large_hit:
+                return ExtractionResult(
+                    ok=False,
+                    url=raw_url,
+                    canonical_url=canonical,
+                    url_hash=url_hash,
+                    platform=platform,
+                    quality_mode=quality,
+                    error="حجم نسخه باکیفیت (720p/1080p) این ویدیو بیشتر از سقف مجاز ۵۰ مگابایت تلگرام است.",
+                )
             continue
 
         caption = _clean_caption(info.get("description") or info.get("title") or "")
@@ -1884,6 +2487,7 @@ def _extract_ytdlp_sync(
         has_vid = any(s.media_type == "video" for s in slides)
         max_dur = _compute_max_video_duration(slides)
         has_music = bool(music_title)
+        cur_height = max((int(s.quality_height or s.height or 0) for s in slides), default=0)
 
         return ExtractionResult(
             ok=True,
@@ -1901,6 +2505,11 @@ def _extract_ytdlp_sync(
             has_music=has_music,
             max_video_duration=max_dur,
             music_button_mode=determine_music_button_mode(has_vid, music_title, max_dur),
+            quality_mode=quality,
+            current_height=cur_height,
+            max_available_height=best_max_h,
+            has_higher_quality=any_higher,
+            hd_target_height=best_hd_target,
             is_slideshow=len(slides) > 1,
         )
 
@@ -1908,10 +2517,17 @@ def _extract_ytdlp_sync(
 
 
 async def _extract_ytdlp(
-    raw_url: str, canonical: str, url_hash: str, platform: str
+    raw_url: str,
+    canonical: str,
+    url_hash: str,
+    platform: str,
+    quality: str = "standard",
+    job_id: str = "",
 ) -> Optional[ExtractionResult]:
     async with _heavy_semaphore:
-        return await asyncio.to_thread(_extract_ytdlp_sync, raw_url, canonical, url_hash, platform)
+        return await asyncio.to_thread(
+            _extract_ytdlp_sync, raw_url, canonical, url_hash, platform, quality, job_id
+        )
 
 
 # =========================================================
@@ -1921,7 +2537,6 @@ async def _extract_ytdlp(
 def _merge_best_result(
     primary: Optional[ExtractionResult], secondary: Optional[ExtractionResult], extra_caption: str = ""
 ) -> Optional[ExtractionResult]:
-    """ادغام هوشمند دو نتیجه: اولویت با تعداد اسلاید بیشتر، سپس ویدیو در برابر عکس، به همراه حفظ کپشن، مدت ویدیو و موزیک."""
     if not primary and not secondary:
         return None
     if not primary:
@@ -1945,7 +2560,6 @@ def _merge_best_result(
         best.music_artist = best.music_artist or other.music_artist
         best.music_title = best.music_title or other.music_title
 
-        # انتقال مدت‌زمان ویدیو در صورتی که لایه برنده (مثلاً میرور) فاقد duration باشد
         other_max_dur = other.max_video_duration or _compute_max_video_duration(other.slides)
         if other_max_dur > 0 and _compute_max_video_duration(best.slides) == 0:
             for s in best.slides:
@@ -1969,12 +2583,22 @@ def _merge_best_result(
     return best
 
 
-async def extract_social_media(raw_url: str) -> ExtractionResult:
+async def extract_social_media(
+    raw_url: str,
+    quality: str = "standard",
+    job_id: str = "",
+) -> ExtractionResult:
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
     platform = detect_platform(canonical)
     tried: List[str] = []
     result: Optional[ExtractionResult] = None
+
+    if job_id and job_registry.is_cancelled(job_id):
+        raise DownloadCancelledError("CANCELLED_BY_USER")
+
+    if job_id:
+        job_registry.update(job_id, stage="analyzing", percent=12.0)
 
     if platform == "instagram":
         shortcode = _extract_ig_shortcode(canonical)
@@ -1982,14 +2606,12 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
 
         if shortcode:
             if is_reel:
-                # ۱) سریع‌ترین راه کامل برای ریلز: ig_embed (ویدیو + کپشن + متادیتای موزیک + مدت ویدیو یکجا)
                 tried.append("ig_embed")
                 emb_res, emb_cap, _ = await _extract_instagram_embed(
                     shortcode, raw_url, canonical, url_hash
                 )
                 result = emb_res
 
-                # ۲) اگر Embed ویدیو نداد، بلافاصله kkinstagram و سایر میرورها
                 if not (result and result.has_video):
                     tried.append("ig_mirror")
                     mir_res = await _extract_instagram_mirror(
@@ -1997,13 +2619,12 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, mir_res, emb_cap)
 
-                # ۳) پشتیبان‌های بعدی در صورت نیافتن ویدیو
                 if not (result and result.has_video):
                     tried.append("ig_page_sjs")
-                    sjs_res = await _extract_instagram_page_sjs(
-                        shortcode, raw_url, canonical, url_hash
+                    sjs_res, sjs_cap = await _extract_instagram_page_sjs(
+                        shortcode, raw_url, canonical, url_hash, is_reel=True
                     )
-                    result = _merge_best_result(result, sjs_res, emb_cap)
+                    result = _merge_best_result(result, sjs_res, emb_cap or sjs_cap)
 
                 if not (result and result.has_video):
                     tried.append("ig_graphql")
@@ -2012,7 +2633,6 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, gql_res, emb_cap)
             else:
-                # ۱) اولویت اول پست‌های /p/: ig_embed (در صورت JSON قطعی فوراً تمام می‌شود)
                 tried.append("ig_embed")
                 emb_res, emb_cap, looks_carousel = await _extract_instagram_embed(
                     shortcode, raw_url, canonical, url_hash
@@ -2022,15 +2642,13 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     emb_res and emb_res.source_layer in _AUTHORITATIVE_IG_EMBED_LAYERS
                 )
 
-                # ۲) اگر Embed قطعی نبود، سراغ ig_page_sjs
                 if not authoritative_embed:
                     tried.append("ig_page_sjs")
-                    sjs_res = await _extract_instagram_page_sjs(
-                        shortcode, raw_url, canonical, url_hash
+                    sjs_res, sjs_cap = await _extract_instagram_page_sjs(
+                        shortcode, raw_url, canonical, url_hash, is_reel=False
                     )
-                    result = _merge_best_result(result, sjs_res, emb_cap)
+                    result = _merge_best_result(result, sjs_res, emb_cap or sjs_cap)
 
-                # ۳) در صورت نیاز سراغ میرورها (اولویت اول eeinstagram)
                 if not authoritative_embed and (
                     not result
                     or (
@@ -2044,7 +2662,6 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, mir_res, emb_cap)
 
-                # ۴) پشتیبان آخر
                 if not result or not result.slides:
                     tried.append("ig_graphql")
                     gql_res = await _extract_instagram_graphql(
@@ -2052,32 +2669,50 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, gql_res, emb_cap)
 
+            # تکمیل مطمئن کپشن ریلزها/پست‌ها در صورتی که رسانه گرفته شده ولی کپشن خالی است
+            if result and result.slides and not result.caption:
+                tried.append("ig_caption_enrich")
+                result = await _enrich_instagram_caption_and_meta(
+                    shortcode, is_reel, raw_url, canonical, url_hash, result
+                )
+
     elif platform == "x":
         tried.append("fxtwitter_api")
         result = await _extract_x_api(raw_url, canonical, url_hash)
 
-    if not result and COBALT_API_URLS:
+    if not result and COBALT_API_URLS and quality == "standard":
         tried.append("cobalt")
         result = await _extract_cobalt(raw_url, canonical, url_hash, platform)
 
     if not result:
         tried.append("yt_dlp")
-        result = await _extract_ytdlp(raw_url, canonical, url_hash, platform)
+        result = await _extract_ytdlp(
+            raw_url, canonical, url_hash, platform, quality=quality, job_id=job_id
+        )
 
-    if not result or not result.slides:
-        log.warning("Extraction failed for %s | tried=%s", canonical, tried)
+    if job_id and job_registry.is_cancelled(job_id):
+        raise DownloadCancelledError("CANCELLED_BY_USER")
+
+    if not result or not result.ok or not result.slides:
+        err_text = (
+            (result.error if result and result.error else "")
+            or "محتوای قابل دانلودی در این لینک پیدا نشد (ممکن است پیج خصوصی باشد یا لینک حذف شده باشد)."
+        )
+        log.warning("Extraction failed for %s (quality=%s) | tried=%s | err=%s", canonical, quality, tried, err_text)
         return ExtractionResult(
             ok=False,
             url=raw_url,
             canonical_url=canonical,
             url_hash=url_hash,
             platform=platform,
-            error="محتوای قابل دانلودی در این لینک پیدا نشد (ممکن است پیج خصوصی باشد یا لینک حذف شده باشد).",
+            quality_mode=quality,
+            error=err_text,
             tried_layers=tried,
         )
 
     result.slides = await _probe_all_slides(result.slides)
     result.tried_layers = tried
+    result.quality_mode = quality
     result.has_video = any(s.media_type == "video" for s in result.slides)
     result.has_music = bool(result.music_title) and not _is_original_audio_label(result.music_title)
     result.max_video_duration = max(
@@ -2087,11 +2722,22 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
         result.has_video, result.music_title, result.max_video_duration
     )
     result.is_slideshow = len(result.slides) > 1
+    if result.current_height <= 0:
+        result.current_height = max(
+            (int(s.quality_height or s.height or 0) for s in result.slides), default=0
+        )
+
+    if job_id and result.current_height > 0:
+        job_registry.update(job_id, quality_label=f"{result.current_height}p", percent=18.0)
 
     log.info(
-        "Extracted [%s] via %s | slides=%d | dur=%ds | music_mode=%s | cap_len=%d | tried=%s",
+        "Extracted [%s] via %s | q=%s (%dp/max=%dp/hd_btn=%s) | slides=%d | dur=%ds | music_mode=%s | cap_len=%d | tried=%s",
         platform,
         result.source_layer,
+        quality,
+        result.current_height,
+        result.max_available_height,
+        result.has_higher_quality,
         len(result.slides),
         result.max_video_duration,
         result.music_button_mode,
@@ -2099,24 +2745,31 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
         tried,
     )
 
-    await redis_pool.save_social_meta(
-        url_hash,
-        {
-            "canonical_url": canonical,
-            "platform": platform,
-            "caption": result.caption,
-            "author": result.author,
-            "music_artist": result.music_artist,
-            "music_title": result.music_title,
-            "has_video": result.has_video,
-            "has_music": result.has_music,
-            "max_video_duration": result.max_video_duration,
-            "music_button_mode": result.music_button_mode,
-            "is_slideshow": result.is_slideshow,
-            "slides_count": len(result.slides),
-        },
-    )
+    meta_updates: Dict[str, Any] = {
+        "canonical_url": canonical,
+        "platform": platform,
+        "caption": result.caption,
+        "author": result.author,
+        "music_artist": result.music_artist,
+        "music_title": result.music_title,
+        "has_video": result.has_video,
+        "has_music": result.has_music,
+        "max_video_duration": result.max_video_duration,
+        "music_button_mode": result.music_button_mode,
+        "is_slideshow": result.is_slideshow,
+        "slides_count": len(result.slides),
+    }
+    if quality == "standard":
+        meta_updates.update(
+            {
+                "current_height": result.current_height,
+                "max_available_height": result.max_available_height,
+                "has_higher_quality": result.has_higher_quality,
+                "hd_target_height": result.hd_target_height,
+            }
+        )
 
+    await redis_pool.save_social_meta(url_hash, meta_updates)
     return result
 
 
@@ -2143,15 +2796,17 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
             res = await coro
             ms = int((time.monotonic() - t0) * 1000)
             if isinstance(res, tuple):
-                ext_res, cap_extra, carousel_hint = res
-                if ext_res:
+                ext_res = res[0]
+                cap_extra = res[1] if len(res) > 1 else ""
+                carousel_hint = res[2] if len(res) > 2 else False
+                if isinstance(ext_res, ExtractionResult) and ext_res.slides:
                     report["layers"][label] = (
                         f"OK ({ms}ms) | slides={len(ext_res.slides)} | dur={ext_res.max_video_duration}s | "
                         f"music={ext_res.music_button_mode} | cap={len(ext_res.caption)}"
                     )
                 else:
                     report["layers"][label] = (
-                        f"EMPTY ({ms}ms) | cap={len(cap_extra)} | carousel_hint={carousel_hint}"
+                        f"EMPTY ({ms}ms) | cap={len(str(cap_extra or ''))} | carousel_hint={carousel_hint}"
                     )
             elif isinstance(res, ExtractionResult) and res.slides:
                 first_host = urlparse(res.slides[0].direct_url).hostname or ""
@@ -2166,7 +2821,10 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 
     await asyncio.gather(
         _fmt("ig_embed", _extract_instagram_embed(shortcode, raw_url, canonical, url_hash)),
-        _fmt("ig_page_sjs", _extract_instagram_page_sjs(shortcode, raw_url, canonical, url_hash)),
+        _fmt(
+            "ig_page_sjs",
+            _extract_instagram_page_sjs(shortcode, raw_url, canonical, url_hash, is_reel=is_reel),
+        ),
         _fmt(
             "eeinstagram",
             _extract_single_mirror_host(
@@ -2197,11 +2855,17 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۱۱. دانلود فایل روی سرور دوم (فقط هنگام نیاز: لینک موقت، DASH یا کانال پل)
+# ۱۱. دانلود فایل روی سرور دوم (با پیشرفت زنده و قابلیت لغو آنی)
 # =========================================================
 
 def _ytdlp_download_file_sync(
-    source_url: str, output_template: str, platform: str
+    source_url: str,
+    output_template: str,
+    platform: str,
+    format_selector: str = "",
+    quality: str = "standard",
+    job_id: str = "",
+    quality_label: str = "",
 ) -> Optional[Path]:
     base_opts = _build_ytdlp_base_opts(platform)
     has_cookies = bool(base_opts.get("cookiefile"))
@@ -2211,16 +2875,70 @@ def _ytdlp_download_file_sync(
         else [("default", {}, has_cookies)]
     )
 
-    fmt_selector = (
-        f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
-        f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
-        f"bestvideo[height<=480]+bestaudio/"
-        f"best[height<=720]/best"
-    )
+    if format_selector:
+        fmt_selector = format_selector
+    elif quality == "hd":
+        fmt_selector = (
+            f"bestvideo[height<=1080][height>=720][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+        )
+    else:
+        fmt_selector = (
+            f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
+            f"best[height<=480][ext=mp4]/"
+            f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
+            f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            f"best"
+        )
+
     expected_mp4 = Path(output_template.replace("%(ext)s", "mp4"))
+    last_hook_t = 0.0
+
+    def _progress_hook(d: Dict[str, Any]) -> None:
+        nonlocal last_hook_t
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+        if not job_id:
+            return
+        status = d.get("status")
+        now = time.monotonic()
+        if status == "downloading":
+            if now - last_hook_t < 0.25:
+                return
+            last_hook_t = now
+            dl = int(d.get("downloaded_bytes") or 0)
+            tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            spd = float(d.get("speed") or 0.0)
+            pct = (dl / tot * 90.0) if tot > 0 else 35.0
+            job_registry.update(
+                job_id,
+                stage="downloading",
+                percent=max(5.0, min(90.0, pct)),
+                downloaded_bytes=dl,
+                total_bytes=tot,
+                speed_bps=spd,
+                quality_label=quality_label or None,
+            )
+        elif status == "finished":
+            job_registry.update(
+                job_id,
+                stage="merging",
+                percent=92.0,
+                speed_bps=0.0,
+                quality_label=quality_label or None,
+            )
+
+    def _pp_hook(d: Dict[str, Any]) -> None:
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+        if job_id and d.get("status") == "started":
+            job_registry.update(job_id, stage="merging", percent=95.0, speed_bps=0.0)
 
     for profile_name, extra_opts, use_cookies in profiles:
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
         opts = dict(base_opts)
         opts.update(extra_opts)
         if not use_cookies:
@@ -2233,6 +2951,8 @@ def _ytdlp_download_file_sync(
                 "merge_output_format": "mp4",
                 "outtmpl": output_template,
                 "max_filesize": MAX_UPLOAD_VIDEO_BYTES,
+                "progress_hooks": [_progress_hook],
+                "postprocessor_hooks": [_pp_hook],
             }
         )
         try:
@@ -2249,6 +2969,15 @@ def _ytdlp_download_file_sync(
                 mp4_p = p.with_suffix(".mp4")
                 if mp4_p.exists() and mp4_p.stat().st_size > 1024:
                     return mp4_p
+        except DownloadCancelledError:
+            # پاکسازی فایل‌های نیمه‌کاره پس از لغو توسط کاربر
+            base_stem = Path(output_template).name.split(".", 1)[0]
+            for leftover in temp_store.base_dir.glob(f"{base_stem}*"):
+                try:
+                    leftover.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise
         except Exception as exc:
             log.warning(
                 "yt-dlp file download failed [%s] for %s: %s",
@@ -2264,7 +2993,12 @@ async def download_slide_to_temp(
     slide: MediaSlide,
     fallback_page_url: str = "",
     platform: str = "social",
+    quality: str = "standard",
+    job_id: str = "",
 ) -> Optional[TempFileRecord]:
+    if job_id and job_registry.is_cancelled(job_id):
+        raise DownloadCancelledError("CANCELLED_BY_USER")
+
     max_allowed = (
         MAX_UPLOAD_PHOTO_BYTES if slide.media_type == "photo" else MAX_UPLOAD_VIDEO_BYTES
     )
@@ -2274,8 +3008,14 @@ async def download_slide_to_temp(
         else TELEGRAM_URL_VIDEO_MAX_BYTES
     )
     default_ext = ".jpg" if slide.media_type == "photo" else ".mp4"
+    q_label = f"{slide.quality_height}p" if slide.quality_height > 0 else (
+        f"{slide.height}p" if slide.height > 0 else ""
+    )
 
     async with _heavy_semaphore:
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
         fid, tmp_path = temp_store.allocate_path(default_ext)
         downloaded_ok = False
 
@@ -2283,6 +3023,8 @@ async def download_slide_to_temp(
             client = _get_http_client()
             headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
             try:
+                t0 = time.monotonic()
+                last_upd = 0.0
                 async with client.stream(
                     "GET",
                     slide.direct_url,
@@ -2293,15 +3035,41 @@ async def download_slide_to_temp(
                     if resp.status_code in (200, 206):
                         ct = (resp.headers.get("content-type") or "").lower()
                         if "text/html" not in ct:
+                            cl = resp.headers.get("content-length")
+                            total_expected = int(cl) if (cl and cl.isdigit()) else int(slide.size_bytes or 0)
                             written = 0
                             async with aiofiles.open(tmp_path, "wb") as f:
                                 async for chunk in resp.aiter_bytes(chunk_size=131072):
+                                    if job_id and job_registry.is_cancelled(job_id):
+                                        raise DownloadCancelledError("CANCELLED_BY_USER")
                                     written += len(chunk)
                                     if written > max_allowed:
                                         raise ValueError("FILE_TOO_LARGE")
                                     await f.write(chunk)
+                                    if job_id:
+                                        now = time.monotonic()
+                                        if now - last_upd >= 0.25 or (total_expected and written >= total_expected):
+                                            elapsed = max(0.05, now - t0)
+                                            pct = (
+                                                (written / total_expected * 95.0)
+                                                if total_expected > 0
+                                                else 50.0
+                                            )
+                                            job_registry.update(
+                                                job_id,
+                                                stage="downloading",
+                                                percent=min(95.0, pct),
+                                                downloaded_bytes=written,
+                                                total_bytes=total_expected,
+                                                speed_bps=written / elapsed,
+                                                quality_label=q_label or None,
+                                            )
+                                            last_upd = now
                             if written > 1024:
                                 downloaded_ok = True
+            except DownloadCancelledError:
+                tmp_path.unlink(missing_ok=True)
+                raise
             except ValueError as ve:
                 tmp_path.unlink(missing_ok=True)
                 if str(ve) == "FILE_TOO_LARGE":
@@ -2314,7 +3082,14 @@ async def download_slide_to_temp(
         if not downloaded_ok and fallback_page_url and slide.media_type == "video":
             tmpl = str(temp_store.base_dir / f"{fid}.%(ext)s")
             yt_path = await asyncio.to_thread(
-                _ytdlp_download_file_sync, fallback_page_url, tmpl, platform
+                _ytdlp_download_file_sync,
+                fallback_page_url,
+                tmpl,
+                platform,
+                slide.format_selector,
+                quality,
+                job_id,
+                q_label,
             )
             if yt_path and yt_path.exists():
                 if yt_path.stat().st_size > max_allowed:
