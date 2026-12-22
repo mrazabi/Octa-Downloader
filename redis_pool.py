@@ -2,7 +2,7 @@
 لایه مدیریت استخر چنداکانتی Upstash Redis (از طریق REST API) همراه با کش لایه اول در RAM.
 
 مسئولیت‌ها:
-1. یکسان‌سازی لینک‌های سوشال و نام آهنگ‌ها برای جلوگیری از تکرار در کش.
+1. یکسان‌سازی کامل لینک‌های سوشال (حذف قطعی تمام پارامترهای ردیابی اینستاگرام و ایکس برای جلوگیری از تکرار در کش).
 2. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core).
 3. پخش هوشمند کش‌های پرمصرف روی استخر اکانت‌های اضافه با SHA-256 Hash Sharding.
 4. جابه‌جایی خودکار (Auto-Failover) در صورت پر شدن سقف ۵۰۰ هزار دستور ماهانه یا خطای شبکه.
@@ -57,12 +57,13 @@ QUOTA_HINTS: Tuple[str, ...] = (
     "readonly",
 )
 
-# پارامترهای ردیابی و تبلیغاتی که قبل از هش کردن لینک پاک می‌شوند
+# پارامترهای ردیابی و تبلیغاتی برای سایر پلتفرم‌ها
 NOISE_QUERY_KEYS: Set[str] = {
     "fbclid", "gclid", "dclid", "msclkid", "igsh", "igshid", "fqnt",
-    "si", "feature", "ref", "ref_src", "ref_url", "s", "is_from_webapp",
-    "sender_device", "sender_web_id", "_t", "_r", "img_index",
-    "share_id", "share_app_id", "u_code", "timestamp", "checksum",
+    "avpt", "cnvx", "gwpx", "si", "feature", "ref", "ref_src", "ref_url",
+    "s", "t", "is_from_webapp", "sender_device", "sender_web_id",
+    "_t", "_r", "img_index", "share_id", "share_app_id", "u_code",
+    "timestamp", "checksum",
 }
 
 # نقشه دامنه‌های معادل و میرورها برای تبدیل به دامنه مرجع واحد
@@ -70,9 +71,19 @@ INSTAGRAM_ALIASES: Set[str] = {
     "instagram.com", "instagr.am",
     "ddinstagram.com", "d.ddinstagram.com",
     "kkinstagram.com", "d.kkinstagram.com",
-    "vxinstagram.com", "eeinstagram.com",
+    "vxinstagram.com", "eeinstagram.com", "zzinstagram.com",
 }
 X_ALIASES: Set[str] = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"}
+
+# الگوهای یکسان‌سازی قطعی مسیر پست‌های اینستاگرام و ایکس
+_IG_MEDIA_PATH_RE = re.compile(
+    r"^/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)/?$",
+    re.IGNORECASE,
+)
+_X_STATUS_PATH_RE = re.compile(
+    r"^/([^/]+)/status/(\d+)/?$",
+    re.IGNORECASE,
+)
 
 # زمان‌های استراحت اکانت معیوب (ثانیه)
 COOLDOWN_QUOTA_SEC = 3600.0
@@ -104,7 +115,12 @@ def normalize_persian_text(raw: str) -> str:
 
 
 def normalize_social_url(raw_url: str) -> str:
-    """پاک‌سازی لینک شبکه اجتماعی تا نسخه‌های مختلف یک پست واحد، هش کاملاً یکسانی بسازند."""
+    """
+    پاک‌سازی کامل لینک شبکه اجتماعی تا تمام نسخه‌های یک پست واحد، هش کاملاً یکسانی بسازند:
+    - در اینستاگرام (/p/, /reel/, /tv/) تمام پارامترهای بعد از ? (مثل gwpx, avpt, cnvx, igsh و...) حذف می‌شوند
+      و نام کاربری احتمالی پیش از /p/ یا /reel/ نیز نرمال‌سازی می‌شود.
+    - در ایکس (/status/...) تمام پارامترهای ردیابی حذف می‌شوند.
+    """
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return ""
@@ -121,12 +137,23 @@ def normalize_social_url(raw_url: str) -> str:
 
     if host in INSTAGRAM_ALIASES:
         host = "instagram.com"
+        m_ig = _IG_MEDIA_PATH_RE.match(path)
+        if m_ig:
+            kind = m_ig.group(1).lower()
+            if kind == "reels":
+                kind = "reel"
+            shortcode = m_ig.group(2)
+            # حذف قطعی تمام query parameters برای پست‌ها و ریلزهای اینستاگرام
+            return f"https://instagram.com/{kind}/{shortcode}/"
         path = re.sub(r"^/reels/", "/reel/", path)
         if len(path) > 1 and not path.endswith("/"):
             path = f"{path}/"
     elif host in X_ALIASES:
         host = "x.com"
         path = path.rstrip("/")
+        m_x = _X_STATUS_PATH_RE.match(path)
+        if m_x:
+            return f"https://x.com/{m_x.group(1)}/status/{m_x.group(2)}"
     elif host == "youtu.be":
         video_id = path.strip("/").split("/")[0]
         if video_id:
@@ -366,7 +393,6 @@ class MultiAccountRedisPool:
         if active:
             return active
 
-        # اگر تمام نودها موقتاً مسدود بودند، نزدیک‌ترین نود به زمان آزاد شدن تست می‌شود
         return [min(ordered, key=lambda n: n.blocked_until)]
 
     async def _send_command(self, node: RedisNode, cmd: List[Any]) -> Tuple[bool, Any, str]:
@@ -555,12 +581,10 @@ class MultiAccountRedisPool:
         )
 
     async def get_social_meta(self, url_hash: str) -> Optional[Dict[str, Any]]:
-        """متادیتای مشترک (لینک تمیز، کپشن، نام آهنگ و وجود ویدیو)."""
         data = await self.get_json(f"octa:socmeta:{url_hash}", use_core=False, ram_ttl=900.0)
         return data if isinstance(data, dict) else None
 
     async def save_social_meta(self, url_hash: str, updates: Dict[str, Any]) -> bool:
-        """ادغام هوشمند متادیتای جدید با مقادیر قبلی بدون پاک شدن کپشن یا نام آهنگ."""
         current = await self.get_social_meta(url_hash) or {}
         merged = dict(current)
         for k, v in updates.items():
@@ -578,7 +602,6 @@ class MultiAccountRedisPool:
         )
 
     async def get_bridge_cache(self, url_hash: str) -> Optional[Dict[str, Any]]:
-        """مشخصات پیام فایل سنگین (>20MB ویدیو یا >5MB عکس) در کانال خصوصی پل."""
         data = await self.get_json(f"octa:bridge:{url_hash}", use_core=False, ram_ttl=900.0)
         return data if isinstance(data, dict) else None
 
@@ -629,7 +652,6 @@ class MultiAccountRedisPool:
     async def save_callback_ref(
         self, token: str, payload: Dict[str, Any], ttl_seconds: int = 7 * 86400
     ) -> bool:
-        """ذخیره مرجع کوتاه دکمه‌های شیشه‌ای (برای رعایت محدودیت ۶۴ بایتی تلگرام)."""
         return await self.set_json(
             f"octa:cb:{token}",
             payload,
@@ -642,7 +664,6 @@ class MultiAccountRedisPool:
         data = await self.get_json(f"octa:cb:{token}", use_core=False, ram_ttl=3600.0)
         if isinstance(data, dict):
             return data
-        # اگر کلید callback منقضی شده بود، مستقیم از متادیتای مشترک بازیابی می‌شود
         meta = await self.get_social_meta(token)
         if meta and meta.get("canonical_url"):
             return {
@@ -701,7 +722,6 @@ class MultiAccountRedisPool:
     async def check_and_consume_quota(
         self, user_id: int, action: str = "dl"
     ) -> Tuple[bool, int, int]:
-        """بررسی و کسر ۱ سهمیه روزانه (خروجی: مجاز بودن، مقدار مصرف‌شده، سقف کل)."""
         limit = self._limit_of(action)
         if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
             return True, 0, limit
@@ -730,7 +750,6 @@ class MultiAccountRedisPool:
                 return False, limit, limit
             return True, used, limit
 
-        # پشتیبان حافظه محلی در صورت قطع هم‌زمان تمام نودهای Redis
         used = self._fallback_quotas.get(key, 0) + 1
         if used > limit:
             return False, limit, limit
@@ -738,7 +757,6 @@ class MultiAccountRedisPool:
         return True, used, limit
 
     async def refund_quota(self, user_id: int, action: str = "dl") -> None:
-        """برگرداندن سهمیه کاربر در صورت خطای کامل دانلود."""
         limit = self._limit_of(action)
         if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
             return
