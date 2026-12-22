@@ -1,12 +1,12 @@
 """
 موتور مرکزی استخراج، دانلود چندلایه، مدیریت لینک‌های موقت امضاشده و تشخیص موزیک (On-Demand).
 
-نسخه کامل ادغام‌شده (معماری درخواستی هوشمند + پشتیبانی چندپروفایلی یوتیوب):
+نسخه کامل نهایی (معماری درخواستی هوشمند + پشتیبانی کامل Deno/EJS و DASH برای یوتیوب):
 1. اولویت پست‌های /p/: ig_embed (contextJSON) ← ig_page_sjs ← ig_mirror (eeinstagram اول) ← ig_graphql
 2. اولویت ریلزهای /reel/: ig_embed ← ig_mirror (kkinstagram اول) ← ig_page_sjs ← ig_graphql
 3. استخراج کامل متادیتای رسمی موزیک از هر سه ساختار JSON اینستاگرام + مدت‌زمان دقیق ویدیو
 4. تعیین هوشمند حالت دکمه موزیک (official / detect / none) بر اساس متادیتا و آستانه ۹۰ ثانیه
-5. چندپروفایلی شدن yt-dlp برای یوتیوب با ثبت خطاها در سطح WARNING جهت عیب‌یابی در Railway Logs
+5. پشتیبانی کامل yt-dlp از Deno/EJS، چرخش پروفایل‌های یوتیوب و ادغام خودکار استریم‌های DASH با ffmpeg
 6. سنجش حجم بدون دانلود (HEAD / Range) برای شرط 20MB ویدیو و 5MB عکس
 """
 
@@ -1616,13 +1616,32 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی با پشتیبانی از چند پروفایل یوتیوب)
+# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی + پشتیبانی کامل Deno/EJS و DASH یوتیوب)
 # =========================================================
+
+class _YtDlpLogger:
+    """نمایش هشدارهای کلیدی yt-dlp در Deploy Logs بدون شلوغ کردن لاگ‌ها."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        clean = str(msg).replace("\n", " ").strip()[:260]
+        if clean:
+            log.warning("yt-dlp warn: %s", clean)
+
+    def error(self, msg: str) -> None:
+        pass
+
 
 def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
     opts: Dict[str, Any] = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
+        "logger": _YtDlpLogger(),
         "skip_download": True,
         "cachedir": False,
         "noplaylist": (platform == "youtube"),
@@ -1632,9 +1651,12 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
         "extractor_retries": 2,
         "geo_bypass": True,
     }
-    # روی یوتیوب اجازه می‌دهیم yt-dlp از User-Agent هماهنگ با هر کلاینت استفاده کند
-    if platform != "youtube":
+    if platform == "youtube":
+        opts["js_runtimes"] = {"deno": {}, "node": {}}
+        opts["remote_components"] = ["ejs:github"]
+    else:
         opts["http_headers"] = {"User-Agent": DEFAULT_BROWSER_UA}
+
     if EXTRACTOR_PROXY:
         opts["proxy"] = EXTRACTOR_PROXY
     if platform == "instagram" and IG_COOKIES_B64:
@@ -1648,23 +1670,65 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
     return opts
 
 
-def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any]]]:
-    """ترتیب امن پروفایل‌های کلاینت یوتیوب برای افزایش شانس دریافت استریم ترکیبی."""
+def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
+    """
+    پروفایل‌های کلاینت یوتیوب: (نام، تنظیمات اضافه، ارسال کوکی؟)
+    در صورت شکست کلاینت‌های کوکی‌دار، در انتها android_vr بدون کوکی تست می‌شود.
+    """
     if has_cookies:
         return [
-            ("yt_cookie_default", {}),
+            ("yt_cookie_default", {}, True),
+            (
+                "yt_cookie_web_safari",
+                {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+                True,
+            ),
             (
                 "yt_cookie_tv",
-                {"extractor_args": {"youtube": {"player_client": ["tv_embedded", "web"]}}},
+                {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}},
+                True,
             ),
-            ("yt_cookie_mweb", {"extractor_args": {"youtube": {"player_client": ["mweb"]}}}),
+            (
+                "yt_cookie_mweb",
+                {"extractor_args": {"youtube": {"player_client": ["mweb"]}}},
+                True,
+            ),
+            (
+                "yt_nocookie_android_vr",
+                {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+                False,
+            ),
         ]
     return [
-        ("yt_default", {}),
-        ("yt_android", {"extractor_args": {"youtube": {"player_client": ["android"]}}}),
-        ("yt_ios_tv", {"extractor_args": {"youtube": {"player_client": ["ios", "tv"]}}}),
-        ("yt_mweb", {"extractor_args": {"youtube": {"player_client": ["mweb"]}}}),
+        ("yt_default", {}, False),
+        (
+            "yt_android_vr",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+            False,
+        ),
+        (
+            "yt_ios_tv",
+            {"extractor_args": {"youtube": {"player_client": ["ios", "tv"]}}},
+            False,
+        ),
+        (
+            "yt_mweb",
+            {"extractor_args": {"youtube": {"player_client": ["mweb"]}}},
+            False,
+        ),
     ]
+
+
+def _has_playable_dash_streams(info: Dict[str, Any]) -> bool:
+    """بررسی وجود استریم‌های جداگانه ویدیو و صدا برای دانلود و ادغام با ffmpeg."""
+    formats = info.get("formats") or []
+    has_video = any(
+        (f.get("vcodec") or "none") != "none" and f.get("url") for f in formats
+    )
+    has_audio = any(
+        (f.get("acodec") or "none") != "none" and f.get("url") for f in formats
+    )
+    return has_video and has_audio
 
 
 def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[str, str]]:
@@ -1726,12 +1790,18 @@ def _extract_ytdlp_sync(
     profiles = (
         _build_youtube_client_profiles(has_cookies)
         if platform == "youtube"
-        else [("default", {})]
+        else [("default", {}, has_cookies)]
     )
 
-    for profile_name, extra_opts in profiles:
+    for profile_name, extra_opts, use_cookies in profiles:
         opts = dict(base_opts)
         opts.update(extra_opts)
+        if not use_cookies:
+            opts.pop("cookiefile", None)
+        if platform == "youtube":
+            # جلوگیری از شکست بی‌مورد در مرحله صرفاً استخراج متادیتا
+            opts["format"] = "b/bv*+ba/best"
+
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(canonical, download=False)
@@ -1741,7 +1811,7 @@ def _extract_ytdlp_sync(
                 "yt-dlp extract failed [%s] for %s (cookies=%s): %s",
                 profile_name,
                 canonical,
-                has_cookies,
+                bool(opts.get("cookiefile")),
                 err_msg,
             )
             continue
@@ -1760,14 +1830,33 @@ def _extract_ytdlp_sync(
         for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
             mtype, durl, fsize, hdrs = _pick_best_direct_format(entry)
             if not durl:
+                # اگر استریم یکپارچه نبود ولی استریم‌های DASH (تصویر+صدا) موجود بودند، برای ادغام با ffmpeg عبور می‌دهیم
+                if platform == "youtube" and _has_playable_dash_streams(entry):
+                    slides.append(
+                        MediaSlide(
+                            index=idx,
+                            media_type="video",
+                            direct_url="",
+                            size_bytes=0,
+                            width=int(entry.get("width") or 0),
+                            height=int(entry.get("height") or 0),
+                            duration=int(float(entry.get("duration") or 0)),
+                            thumb_url=entry.get("thumbnail") or "",
+                            telegram_direct_safe=False,
+                            needs_bridge=False,
+                        )
+                    )
+                    continue
+
                 log.warning(
-                    "yt-dlp [%s] found metadata for %s but no compatible muxed stream <=50MB (formats=%d, dur=%s)",
+                    "yt-dlp [%s] found metadata for %s but no playable stream (formats=%d, dur=%s)",
                     profile_name,
                     canonical,
                     len(entry.get("formats") or []),
                     entry.get("duration"),
                 )
                 continue
+
             slides.append(
                 MediaSlide(
                     index=idx,
@@ -2108,41 +2197,66 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۱۱. دانلود فایل روی سرور دوم (فقط هنگام نیاز: لینک موقت یا کانال پل)
+# ۱۱. دانلود فایل روی سرور دوم (فقط هنگام نیاز: لینک موقت، DASH یا کانال پل)
 # =========================================================
 
 def _ytdlp_download_file_sync(
     source_url: str, output_template: str, platform: str
 ) -> Optional[Path]:
-    opts = _build_ytdlp_base_opts(platform)
-    opts.update(
-        {
-            "skip_download": False,
-            "noplaylist": True,
-            "format": (
-                f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
-                f"bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
-                f"best[ext=mp4]/best"
-            ),
-            "merge_output_format": "mp4",
-            "outtmpl": output_template,
-            "max_filesize": MAX_UPLOAD_VIDEO_BYTES,
-        }
+    base_opts = _build_ytdlp_base_opts(platform)
+    has_cookies = bool(base_opts.get("cookiefile"))
+    profiles = (
+        _build_youtube_client_profiles(has_cookies)
+        if platform == "youtube"
+        else [("default", {}, has_cookies)]
     )
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(source_url, download=True)
-            if not info:
-                return None
-            filename = ydl.prepare_filename(info)
-            p = Path(filename)
-            if p.exists():
-                return p
-            mp4_p = p.with_suffix(".mp4")
-            if mp4_p.exists():
-                return mp4_p
-    except Exception as exc:
-        log.warning("yt-dlp file download failed for %s: %s", source_url, exc)
+
+    fmt_selector = (
+        f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
+        f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=480]+bestaudio/"
+        f"best[height<=720]/best"
+    )
+    expected_mp4 = Path(output_template.replace("%(ext)s", "mp4"))
+
+    for profile_name, extra_opts, use_cookies in profiles:
+        opts = dict(base_opts)
+        opts.update(extra_opts)
+        if not use_cookies:
+            opts.pop("cookiefile", None)
+        opts.update(
+            {
+                "skip_download": False,
+                "noplaylist": True,
+                "format": fmt_selector,
+                "merge_output_format": "mp4",
+                "outtmpl": output_template,
+                "max_filesize": MAX_UPLOAD_VIDEO_BYTES,
+            }
+        )
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(source_url, download=True)
+                if not info:
+                    continue
+                if expected_mp4.exists() and expected_mp4.stat().st_size > 1024:
+                    return expected_mp4
+                filename = ydl.prepare_filename(info)
+                p = Path(filename)
+                if p.exists() and p.stat().st_size > 1024:
+                    return p
+                mp4_p = p.with_suffix(".mp4")
+                if mp4_p.exists() and mp4_p.stat().st_size > 1024:
+                    return mp4_p
+        except Exception as exc:
+            log.warning(
+                "yt-dlp file download failed [%s] for %s: %s",
+                profile_name,
+                source_url,
+                str(exc).replace("\n", " ")[:240],
+            )
+            continue
     return None
 
 
@@ -2504,13 +2618,15 @@ async def recognize_music_for_social_url(
 
     target_slide = next((s for s in video_slides if s.index == slide_index), video_slides[0])
 
-    res = await recognize_music_from_source(
-        source_input=target_slide.direct_url,
-        url_hash=url_hash,
-        extra_headers=target_slide.headers,
-    )
-    if res.ok:
-        return res
+    res = RecognizedTrack(ok=False, error="خطا در خواندن فایل صوتی ویدیو.")
+    if target_slide.direct_url:
+        res = await recognize_music_from_source(
+            source_input=target_slide.direct_url,
+            url_hash=url_hash,
+            extra_headers=target_slide.headers,
+        )
+        if res.ok:
+            return res
 
     rec = await download_slide_to_temp(
         target_slide, fallback_page_url=canonical, platform=extracted.platform
