@@ -1,12 +1,13 @@
 """
 موتور مرکزی استخراج، دانلود چندلایه، مدیریت لینک‌های موقت امضاشده و تشخیص موزیک (On-Demand).
 
-نسخه بهینه‌شده برای حداکثر سرعت (~250ms) بر اساس بنچمارک واقعی سرور EU West:
-1. اولویت اول پست‌های /p/ (تکی و اسلایدی): ig_embed (contextJSON کامل) ← ig_page_sjs ← ig_mirror (eeinstagram اول) ← ig_graphql
-2. اولویت اول ریلزهای /reel/: ig_embed (ویدیو + کپشن + متادیتای موزیک یکجا) ← ig_mirror (kkinstagram ~156ms اول) ← ig_page_sjs ← ig_graphql
-3. پشتیبانی کامل از لینک‌های دارای نام کاربری در مسیر (instagram.com/user/p/SHORTCODE/)
-4. برتری قطعی ویدیو نسبت به کاور عکس در ادغام نتایج ریلزها
-5. سنجش حجم بدون دانلود (HEAD / Range) برای شرط 20MB ویدیو و 5MB عکس
+نسخه کامل ادغام‌شده (معماری درخواستی هوشمند + پشتیبانی چندپروفایلی یوتیوب):
+1. اولویت پست‌های /p/: ig_embed (contextJSON) ← ig_page_sjs ← ig_mirror (eeinstagram اول) ← ig_graphql
+2. اولویت ریلزهای /reel/: ig_embed ← ig_mirror (kkinstagram اول) ← ig_page_sjs ← ig_graphql
+3. استخراج کامل متادیتای رسمی موزیک از هر سه ساختار JSON اینستاگرام + مدت‌زمان دقیق ویدیو
+4. تعیین هوشمند حالت دکمه موزیک (official / detect / none) بر اساس متادیتا و آستانه ۹۰ ثانیه
+5. چندپروفایلی شدن yt-dlp برای یوتیوب با ثبت خطاها در سطح WARNING جهت عیب‌یابی در Railway Logs
+6. سنجش حجم بدون دانلود (HEAD / Range) برای شرط 20MB ویدیو و 5MB عکس
 """
 
 from __future__ import annotations
@@ -61,8 +62,11 @@ log = logging.getLogger("octa.downloader")
 
 
 # =========================================================
-# ۱. الگوهای تشخیص لینک شبکه‌های اجتماعی و تنظیمات شبکه
+# ۱. الگوهای تشخیص لینک، تنظیمات شبکه و آستانه هوشمند موزیک
 # =========================================================
+
+# سقف مدت‌زمان (ثانیه) برای نمایش دکمه «تشخیص موزیک» روی ویدیوهای Original Audio
+SMART_MUSIC_MAX_DURATION_SEC = 90
 
 SOCIAL_URL_RE = re.compile(
     r"(https?://(?:www\.|m\.|mobile\.|vt\.|vm\.|d\.)?"
@@ -123,10 +127,52 @@ IG_GRAPHQL_DOC_IDS = (
     "24368985919464652",
 )
 
-# لایه‌هایی که مستقیماً از JSON ساختاریافته رسمی اینستاگرام خوانده می‌شوند (قابل اعتماد برای تشخیص قطعی تک‌اسلاید بودن)
 _AUTHORITATIVE_IG_EMBED_LAYERS = frozenset(
     {"ig_embed_context_json", "ig_embed_gql_data", "ig_embed_shortcode_media"}
 )
+
+
+def _is_original_audio_label(title: str) -> bool:
+    """تشخیص برچسب‌های صدای اصلی/اورجینال که به معنی نبود موزیک رسمی در متادیتا هستند."""
+    low = (title or "").strip().lower()
+    if not low:
+        return True
+    return any(
+        marker in low
+        for marker in (
+            "original audio",
+            "original sound",
+            "صدای اصلی",
+            "صوت اصلی",
+        )
+    )
+
+
+def determine_music_button_mode(
+    has_video: bool, music_title: str, max_video_duration: int
+) -> str:
+    """
+    تصمیم‌گیری هوشمند ۳حالته با مصرف صفر:
+    - "official": موزیک رسمی در متادیتای پلتفرم ثبت شده (نمایش «🎵 دانلود موزیک»)
+    - "detect": ویدیوی Original Audio کوتاه (≤۹۰ ثانیه یا مدت نامشخص) (نمایش «🎵 تشخیص موزیک»)
+    - "none": ویدیوی طولانی بالای ۹۰ ثانیه (مصاحبه/پادکست) یا پست بدون ویدیو و موزیک (مخفی)
+    """
+    if (music_title or "").strip() and not _is_original_audio_label(music_title):
+        return "official"
+    if not has_video:
+        return "none"
+    if max_video_duration > SMART_MUSIC_MAX_DURATION_SEC:
+        return "none"
+    return "detect"
+
+
+def _compute_max_video_duration(slides: List["MediaSlide"]) -> int:
+    durations = [
+        int(s.duration or 0)
+        for s in slides
+        if s.media_type == "video" and int(s.duration or 0) > 0
+    ]
+    return max(durations) if durations else 0
 
 
 # =========================================================
@@ -183,6 +229,9 @@ class ExtractionResult:
     music_artist: str = ""
     music_title: str = ""
     has_video: bool = False
+    has_music: bool = False
+    max_video_duration: int = 0
+    music_button_mode: str = "none"  # "official" | "detect" | "none"
     is_slideshow: bool = False
     error: str = ""
     tried_layers: List[str] = field(default_factory=list)
@@ -201,6 +250,9 @@ class ExtractionResult:
             "music_artist": self.music_artist,
             "music_title": self.music_title,
             "has_video": self.has_video,
+            "has_music": self.has_music,
+            "max_video_duration": self.max_video_duration,
+            "music_button_mode": self.music_button_mode,
             "is_slideshow": self.is_slideshow,
             "error": self.error,
             "tried_layers": self.tried_layers,
@@ -292,7 +344,9 @@ class TempMediaStore:
             shutil.move(str(path), str(target_path))
 
         size_bytes = target_path.stat().st_size if target_path.exists() else 0
-        guessed_mime = mime_type or mimetypes.guess_type(target_path.name)[0] or "application/octet-stream"
+        guessed_mime = (
+            mime_type or mimetypes.guess_type(target_path.name)[0] or "application/octet-stream"
+        )
         safe_name = filename or f"octa_{fid}{ext}"
 
         ttl = max(60, ttl_seconds or self._default_ttl)
@@ -608,10 +662,69 @@ def _pick_best_ig_candidate(candidates: Any) -> Tuple[str, int, int]:
     return str(best["url"]), int(best.get("width") or 0), int(best.get("height") or 0)
 
 
+def _extract_ig_official_music(node: Dict[str, Any]) -> Tuple[str, str]:
+    """استخراج دقیق نام خواننده و آهنگ رسمی از هر سه ساختار JSON اینستاگرام."""
+    artist = ""
+    title = ""
+
+    # ۱) ساختار کلاسیک Embed و GraphQL
+    attr_info = node.get("clips_music_attribution_info")
+    if isinstance(attr_info, dict) and not attr_info.get("uses_original_audio"):
+        artist = (attr_info.get("artist_name") or "").strip()
+        title = (attr_info.get("song_name") or "").strip()
+
+    # ۲) ساختار جدید ریلزها در ig_page_sjs (clips_metadata)
+    if _is_original_audio_label(title):
+        clips_meta = node.get("clips_metadata")
+        if isinstance(clips_meta, dict):
+            music_info = clips_meta.get("music_info")
+            if isinstance(music_info, dict):
+                asset = music_info.get("music_asset_info") or {}
+                if isinstance(asset, dict):
+                    cand_title = (asset.get("title") or "").strip()
+                    cand_artist = (asset.get("display_artist") or "").strip()
+                    if not _is_original_audio_label(cand_title):
+                        title, artist = cand_title, cand_artist
+
+    # ۳) ساختار موزیک روی پست‌های عکس یا اسلایدی (music_metadata)
+    if _is_original_audio_label(title):
+        music_meta = node.get("music_metadata")
+        if isinstance(music_meta, dict):
+            music_info = music_meta.get("music_info")
+            if isinstance(music_info, dict):
+                asset = music_info.get("music_asset_info") or {}
+                if isinstance(asset, dict):
+                    cand_title = (asset.get("title") or "").strip()
+                    cand_artist = (asset.get("display_artist") or "").strip()
+                    if not _is_original_audio_label(cand_title):
+                        title, artist = cand_title, cand_artist
+
+    if _is_original_audio_label(title):
+        return "", ""
+    return artist, title
+
+
+def _extract_ig_fallback_duration(node: Dict[str, Any]) -> int:
+    """استخراج مدت‌زمان دقیق ویدیو از node یا original_sound_info."""
+    dur = int(float(node.get("video_duration") or 0))
+    if dur > 0:
+        return dur
+    clips_meta = node.get("clips_metadata")
+    if isinstance(clips_meta, dict):
+        orig = clips_meta.get("original_sound_info")
+        if isinstance(orig, dict) and orig.get("duration_in_ms"):
+            try:
+                return int(float(orig["duration_in_ms"]) / 1000.0)
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
 def _parse_ig_node_to_result(
     node: Dict[str, Any], raw_url: str, canonical: str, url_hash: str, layer_name: str
 ) -> Optional[ExtractionResult]:
     slides: List[MediaSlide] = []
+    node_fallback_dur = _extract_ig_fallback_duration(node)
 
     sidecar = (node.get("edge_sidecar_to_children") or {}).get("edges") or []
     carousel_media = node.get("carousel_media") or []
@@ -686,7 +799,6 @@ def _parse_ig_node_to_result(
             elif (node.get("image_versions2") or {}).get("candidates"):
                 media_url, w, h = _pick_best_ig_candidate(node["image_versions2"]["candidates"])
         if media_url:
-            # اگر ویدیو بود ولی فقط display_url پیدا شد، اشتباهاً media_type=video نگذار
             actual_is_vid = is_vid and (
                 media_url == node.get("video_url")
                 or bool(node.get("video_versions"))
@@ -699,7 +811,7 @@ def _parse_ig_node_to_result(
                     direct_url=str(media_url),
                     width=w,
                     height=h,
-                    duration=int(float(node.get("video_duration") or 0)),
+                    duration=node_fallback_dur if actual_is_vid else 0,
                     thumb_url=str(node.get("display_url") or ""),
                 )
             )
@@ -719,11 +831,11 @@ def _parse_ig_node_to_result(
     owner = node.get("owner") or node.get("user") or {}
     author = (owner.get("username") or owner.get("full_name") or "") if isinstance(owner, dict) else ""
 
-    music_info = node.get("clips_music_attribution_info") or {}
-    music_artist = (music_info.get("artist_name") or "").strip()
-    music_title = (music_info.get("song_name") or "").strip()
-    if music_title.lower() in {"original audio", "صدای اصلی", "original sound"}:
-        music_artist, music_title = "", ""
+    music_artist, music_title = _extract_ig_official_music(node)
+    has_video = any(s.media_type == "video" for s in slides)
+    max_vid_dur = _compute_max_video_duration(slides) or (node_fallback_dur if has_video else 0)
+    has_music = bool(music_title)
+    btn_mode = determine_music_button_mode(has_video, music_title, max_vid_dur)
 
     return ExtractionResult(
         ok=True,
@@ -737,7 +849,10 @@ def _parse_ig_node_to_result(
         author=author,
         music_artist=music_artist,
         music_title=music_title,
-        has_video=any(s.media_type == "video" for s in slides),
+        has_video=has_video,
+        has_music=has_music,
+        max_video_duration=max_vid_dur,
+        music_button_mode=btn_mode,
         is_slideshow=len(slides) > 1,
     )
 
@@ -835,7 +950,11 @@ async def _extract_instagram_page_sjs(
         )
         best: Optional[ExtractionResult] = None
         for raw_json in scripts:
-            if shortcode not in raw_json and "carousel_media" not in raw_json and "edge_sidecar_to_children" not in raw_json:
+            if (
+                shortcode not in raw_json
+                and "carousel_media" not in raw_json
+                and "edge_sidecar_to_children" not in raw_json
+            ):
                 continue
             try:
                 parsed_json = json.loads(raw_json)
@@ -990,7 +1109,9 @@ async def _extract_instagram_embed(
         m_vid = re.search(r'"video_url"\s*:\s*"([^"]+)"', body)
         if m_vid:
             vurl = m_vid.group(1).replace("\\u0026", "&").replace("\\/", "/")
-            slides.append(MediaSlide(index=0, media_type="video", direct_url=vurl))
+            m_dur = re.search(r'"video_duration"\s*:\s*([0-9.]+)', body)
+            vdur = int(float(m_dur.group(1))) if m_dur else 0
+            slides.append(MediaSlide(index=0, media_type="video", direct_url=vurl, duration=vdur))
         else:
             m_img = re.search(
                 r'<img[^>]+class="EmbeddedMediaImage"[^>]+src="([^"]+)"', body, re.IGNORECASE
@@ -1000,6 +1121,8 @@ async def _extract_instagram_embed(
                 slides.append(MediaSlide(index=0, media_type="photo", direct_url=iurl))
 
         if slides:
+            has_vid = any(s.media_type == "video" for s in slides)
+            max_dur = _compute_max_video_duration(slides)
             res = ExtractionResult(
                 ok=True,
                 url=raw_url,
@@ -1009,7 +1132,10 @@ async def _extract_instagram_embed(
                 source_layer="ig_embed_html",
                 slides=slides,
                 caption=caption,
-                has_video=any(s.media_type == "video" for s in slides),
+                has_video=has_vid,
+                has_music=False,
+                max_video_duration=max_dur,
+                music_button_mode=determine_music_button_mode(has_vid, "", max_dur),
                 is_slideshow=False,
             )
             return res, caption, looks_carousel
@@ -1039,6 +1165,18 @@ def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, b
             if cand_cap:
                 caption = cand_cap
                 break
+
+    og_duration = 0
+    m_dur = re.search(
+        r'<meta[^>]+(?:property|name)=["\'](?:og:video:duration|video:duration)["\'][^>]+content=["\'](\d+)["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if m_dur:
+        try:
+            og_duration = int(m_dur.group(1))
+        except ValueError:
+            og_duration = 0
 
     oembed_url = ""
     m_oe = re.search(
@@ -1080,7 +1218,14 @@ def _extract_og_meta(page: str, base_url: str) -> Tuple[List[MediaSlide], str, b
         clean_u = urljoin(base_url, html.unescape(vu).strip())
         if clean_u.startswith("http") and clean_u not in seen:
             seen.add(clean_u)
-            slides.append(MediaSlide(index=len(slides), media_type="video", direct_url=clean_u))
+            slides.append(
+                MediaSlide(
+                    index=len(slides),
+                    media_type="video",
+                    direct_url=clean_u,
+                    duration=og_duration,
+                )
+            )
 
     if not slides:
         for iu in image_urls:
@@ -1152,8 +1297,12 @@ async def _probe_mirror_slide(
                 resolved_u, ct_kind = await _resolve_mirror_media_url(client, full_loc, mirror_host)
                 if "instagram.com/p/" in resolved_u.lower():
                     return None, ""
-                is_vid = ct_kind == "video" or bool(re.search(r"(\.mp4|/videos/)", resolved_u, re.IGNORECASE))
-                is_img = ct_kind == "photo" or bool(re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", resolved_u, re.IGNORECASE))
+                is_vid = ct_kind == "video" or bool(
+                    re.search(r"(\.mp4|/videos/)", resolved_u, re.IGNORECASE)
+                )
+                is_img = ct_kind == "photo" or bool(
+                    re.search(r"(\.(?:jpg|jpeg|png|webp)|/images/)", resolved_u, re.IGNORECASE)
+                )
                 mtype = "video" if (is_vid and not is_img) else "photo"
                 return MediaSlide(index=idx - 1, media_type=mtype, direct_url=resolved_u), ""
 
@@ -1235,7 +1384,9 @@ async def _extract_single_mirror_host(
 
             if not root_caption and oembed_url:
                 try:
-                    ro = await client.get(oembed_url, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=6.0)
+                    ro = await client.get(
+                        oembed_url, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=6.0
+                    )
                     if ro.status_code == 200:
                         od = ro.json()
                         root_caption = _clean_caption(
@@ -1265,17 +1416,23 @@ async def _extract_single_mirror_host(
 
         final_slides = probed_slides if len(probed_slides) >= len(root_slides) else root_slides
         if final_slides:
+            capped = final_slides[:MAX_SLIDES_PER_POST]
+            has_vid = any(s.media_type == "video" for s in capped)
+            max_dur = _compute_max_video_duration(capped)
             return ExtractionResult(
                 ok=True,
                 url=raw_url,
                 canonical_url=canonical,
                 url_hash=url_hash,
                 platform="instagram",
-                source_layer=f"ig_mirror:{host}({len(final_slides)})",
-                slides=final_slides[:MAX_SLIDES_PER_POST],
+                source_layer=f"ig_mirror:{host}({len(capped)})",
+                slides=capped,
                 caption=root_caption,
-                has_video=any(s.media_type == "video" for s in final_slides),
-                is_slideshow=len(final_slides) > 1,
+                has_video=has_vid,
+                has_music=False,
+                max_video_duration=max_dur,
+                music_button_mode=determine_music_button_mode(has_vid, "", max_dur),
+                is_slideshow=len(capped) > 1,
             )
     except Exception as exc:
         log.debug("Mirror %s failed for %s: %s", host, shortcode, exc)
@@ -1285,11 +1442,6 @@ async def _extract_single_mirror_host(
 async def _extract_instagram_mirror(
     shortcode: str, is_reel: bool, raw_url: str, canonical: str, url_hash: str
 ) -> Optional[ExtractionResult]:
-    """
-    ترتیب بهینه‌شده میرورها بر اساس تست زنده روی EU West:
-    - برای ریلز: kkinstagram (~156ms) اولویت اول، سپس eeinstagram، vxinstagram و zzinstagram
-    - برای پست‌های /p/: eeinstagram (پشتیبانی کامل از آلبوم + کپشن) اولویت اول، سپس vxinstagram، zzinstagram و kkinstagram
-    """
     mirror_hosts = (
         ("kkinstagram.com", "eeinstagram.com", "vxinstagram.com", "zzinstagram.com")
         if is_reel
@@ -1363,6 +1515,8 @@ async def _extract_x_api(
             return None
 
         author_obj = tweet.get("author") or {}
+        has_vid = any(s.media_type == "video" for s in slides)
+        max_dur = _compute_max_video_duration(slides)
         return ExtractionResult(
             ok=True,
             url=raw_url,
@@ -1373,7 +1527,10 @@ async def _extract_x_api(
             slides=slides,
             caption=_clean_caption(tweet.get("text") or ""),
             author=author_obj.get("screen_name") or username,
-            has_video=any(s.media_type == "video" for s in slides),
+            has_video=has_vid,
+            has_music=False,
+            max_video_duration=max_dur,
+            music_button_mode=determine_music_button_mode(has_vid, "", max_dur),
             is_slideshow=len(slides) > 1,
         )
     except Exception as exc:
@@ -1437,6 +1594,7 @@ async def _extract_cobalt(
                     )
 
             if slides:
+                has_vid = any(s.media_type == "video" for s in slides)
                 return ExtractionResult(
                     ok=True,
                     url=raw_url,
@@ -1445,7 +1603,10 @@ async def _extract_cobalt(
                     platform=platform,
                     source_layer=f"cobalt:{urlparse(endpoint).hostname}",
                     slides=slides,
-                    has_video=any(s.media_type == "video" for s in slides),
+                    has_video=has_vid,
+                    has_music=False,
+                    max_video_duration=0,
+                    music_button_mode=determine_music_button_mode(has_vid, "", 0),
                     is_slideshow=len(slides) > 1,
                 )
         except Exception as exc:
@@ -1455,7 +1616,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی با پشتیبانی از اسلایدشو)
+# ۹. لایه جامع yt-dlp (پشتیبان همه‌پلتفرمی با پشتیبانی از چند پروفایل یوتیوب)
 # =========================================================
 
 def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
@@ -1463,14 +1624,17 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "noplaylist": False,
+        "cachedir": False,
+        "noplaylist": (platform == "youtube"),
         "playlistend": MAX_SLIDES_PER_POST,
         "socket_timeout": 15,
         "retries": 2,
         "extractor_retries": 2,
         "geo_bypass": True,
-        "http_headers": {"User-Agent": DEFAULT_BROWSER_UA},
     }
+    # روی یوتیوب اجازه می‌دهیم yt-dlp از User-Agent هماهنگ با هر کلاینت استفاده کند
+    if platform != "youtube":
+        opts["http_headers"] = {"User-Agent": DEFAULT_BROWSER_UA}
     if EXTRACTOR_PROXY:
         opts["proxy"] = EXTRACTOR_PROXY
     if platform == "instagram" and IG_COOKIES_B64:
@@ -1484,11 +1648,31 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
     return opts
 
 
+def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any]]]:
+    """ترتیب امن پروفایل‌های کلاینت یوتیوب برای افزایش شانس دریافت استریم ترکیبی."""
+    if has_cookies:
+        return [
+            ("yt_cookie_default", {}),
+            (
+                "yt_cookie_tv",
+                {"extractor_args": {"youtube": {"player_client": ["tv_embedded", "web"]}}},
+            ),
+            ("yt_cookie_mweb", {"extractor_args": {"youtube": {"player_client": ["mweb"]}}}),
+        ]
+    return [
+        ("yt_default", {}),
+        ("yt_android", {"extractor_args": {"youtube": {"player_client": ["android"]}}}),
+        ("yt_ios_tv", {"extractor_args": {"youtube": {"player_client": ["ios", "tv"]}}}),
+        ("yt_mweb", {"extractor_args": {"youtube": {"player_client": ["mweb"]}}}),
+    ]
+
+
 def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[str, str]]:
     formats = info.get("formats") or []
     best_headers: Dict[str, str] = dict(info.get("http_headers") or {})
 
     muxed_mp4: List[Dict[str, Any]] = []
+    muxed_other: List[Dict[str, Any]] = []
     for f in formats:
         u = f.get("url") or ""
         if not u or f.get("protocol") in ("m3u8", "m3u8_native", "http_dash_segments"):
@@ -1497,16 +1681,21 @@ def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[
         acodec = f.get("acodec") or "none"
         ext = (f.get("ext") or "").lower()
         size = int(f.get("filesize") or f.get("filesize_approx") or 0)
-        if vcodec != "none" and acodec != "none" and ext == "mp4":
+        if vcodec != "none" and acodec != "none":
             if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
-                muxed_mp4.append(f)
+                if ext == "mp4":
+                    muxed_mp4.append(f)
+                else:
+                    muxed_other.append(f)
 
-    if muxed_mp4:
+    muxed_pool = muxed_mp4 or muxed_other
+    if muxed_pool:
         under_20 = [
-            f for f in muxed_mp4
+            f
+            for f in muxed_pool
             if 0 < int(f.get("filesize") or f.get("filesize_approx") or 0) <= TELEGRAM_URL_VIDEO_MAX_BYTES
         ]
-        pool = under_20 or muxed_mp4
+        pool = under_20 or muxed_pool
         chosen = max(pool, key=lambda x: (int(x.get("height") or 0), float(x.get("tbr") or 0)))
         best_url = chosen.get("url") or ""
         best_size = int(chosen.get("filesize") or chosen.get("filesize_approx") or 0)
@@ -1519,7 +1708,8 @@ def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[
     if direct:
         is_photo = ext in ("jpg", "jpeg", "png", "webp")
         size = int(info.get("filesize") or info.get("filesize_approx") or 0)
-        return ("photo" if is_photo else "video"), direct, size, best_headers
+        if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
+            return ("photo" if is_photo else "video"), direct, size, best_headers
 
     thumb = info.get("thumbnail") or ""
     if thumb and not formats:
@@ -1531,64 +1721,101 @@ def _pick_best_direct_format(info: Dict[str, Any]) -> Tuple[str, str, int, Dict[
 def _extract_ytdlp_sync(
     raw_url: str, canonical: str, url_hash: str, platform: str
 ) -> Optional[ExtractionResult]:
-    opts = _build_ytdlp_base_opts(platform)
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(canonical, download=False)
-    except Exception as exc:
-        log.debug("yt-dlp extract failed for %s: %s", canonical, exc)
-        return None
+    base_opts = _build_ytdlp_base_opts(platform)
+    has_cookies = bool(base_opts.get("cookiefile"))
+    profiles = (
+        _build_youtube_client_profiles(has_cookies)
+        if platform == "youtube"
+        else [("default", {})]
+    )
 
-    if not isinstance(info, dict):
-        return None
-
-    entries = info.get("entries")
-    items = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else [info]
-    slides: List[MediaSlide] = []
-
-    for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
-        mtype, durl, fsize, hdrs = _pick_best_direct_format(entry)
-        if not durl:
-            continue
-        slides.append(
-            MediaSlide(
-                index=idx,
-                media_type=mtype,
-                direct_url=durl,
-                size_bytes=fsize,
-                width=int(entry.get("width") or 0),
-                height=int(entry.get("height") or 0),
-                duration=int(float(entry.get("duration") or 0)),
-                thumb_url=entry.get("thumbnail") or "",
-                headers=hdrs,
+    for profile_name, extra_opts in profiles:
+        opts = dict(base_opts)
+        opts.update(extra_opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(canonical, download=False)
+        except Exception as exc:
+            err_msg = str(exc).replace("\n", " ")[:280]
+            log.warning(
+                "yt-dlp extract failed [%s] for %s (cookies=%s): %s",
+                profile_name,
+                canonical,
+                has_cookies,
+                err_msg,
             )
+            continue
+
+        if not isinstance(info, dict):
+            continue
+
+        entries = info.get("entries")
+        items = (
+            [e for e in entries if isinstance(e, dict)]
+            if isinstance(entries, (list, tuple))
+            else [info]
+        )
+        slides: List[MediaSlide] = []
+
+        for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
+            mtype, durl, fsize, hdrs = _pick_best_direct_format(entry)
+            if not durl:
+                log.warning(
+                    "yt-dlp [%s] found metadata for %s but no compatible muxed stream <=50MB (formats=%d, dur=%s)",
+                    profile_name,
+                    canonical,
+                    len(entry.get("formats") or []),
+                    entry.get("duration"),
+                )
+                continue
+            slides.append(
+                MediaSlide(
+                    index=idx,
+                    media_type=mtype,
+                    direct_url=durl,
+                    size_bytes=fsize,
+                    width=int(entry.get("width") or 0),
+                    height=int(entry.get("height") or 0),
+                    duration=int(float(entry.get("duration") or 0)),
+                    thumb_url=entry.get("thumbnail") or "",
+                    headers=hdrs,
+                )
+            )
+
+        if not slides:
+            continue
+
+        caption = _clean_caption(info.get("description") or info.get("title") or "")
+        author = info.get("uploader") or info.get("channel") or info.get("creator") or ""
+        music_artist = (info.get("artist") or info.get("creator") or "").strip()
+        music_title = (info.get("track") or "").strip()
+        if _is_original_audio_label(music_title):
+            music_artist, music_title = "", ""
+
+        has_vid = any(s.media_type == "video" for s in slides)
+        max_dur = _compute_max_video_duration(slides)
+        has_music = bool(music_title)
+
+        return ExtractionResult(
+            ok=True,
+            url=raw_url,
+            canonical_url=canonical,
+            url_hash=url_hash,
+            platform=platform,
+            source_layer=f"yt_dlp:{profile_name}",
+            slides=slides,
+            caption=caption,
+            author=author,
+            music_artist=music_artist,
+            music_title=music_title,
+            has_video=has_vid,
+            has_music=has_music,
+            max_video_duration=max_dur,
+            music_button_mode=determine_music_button_mode(has_vid, music_title, max_dur),
+            is_slideshow=len(slides) > 1,
         )
 
-    if not slides:
-        return None
-
-    caption = _clean_caption(info.get("description") or info.get("title") or "")
-    author = info.get("uploader") or info.get("channel") or info.get("creator") or ""
-    music_artist = (info.get("artist") or info.get("creator") or "").strip()
-    music_title = (info.get("track") or "").strip()
-    if music_title.lower() in {"original sound", "original audio", "صدای اصلی"}:
-        music_artist, music_title = "", ""
-
-    return ExtractionResult(
-        ok=True,
-        url=raw_url,
-        canonical_url=canonical,
-        url_hash=url_hash,
-        platform=platform,
-        source_layer="yt_dlp",
-        slides=slides,
-        caption=caption,
-        author=author,
-        music_artist=music_artist,
-        music_title=music_title,
-        has_video=any(s.media_type == "video" for s in slides),
-        is_slideshow=len(slides) > 1,
-    )
+    return None
 
 
 async def _extract_ytdlp(
@@ -1605,7 +1832,7 @@ async def _extract_ytdlp(
 def _merge_best_result(
     primary: Optional[ExtractionResult], secondary: Optional[ExtractionResult], extra_caption: str = ""
 ) -> Optional[ExtractionResult]:
-    """ادغام هوشمند دو نتیجه: اولویت با تعداد اسلاید بیشتر، سپس ویدیو در برابر عکس، به همراه حفظ کپشن و موزیک."""
+    """ادغام هوشمند دو نتیجه: اولویت با تعداد اسلاید بیشتر، سپس ویدیو در برابر عکس، به همراه حفظ کپشن، مدت ویدیو و موزیک."""
     if not primary and not secondary:
         return None
     if not primary:
@@ -1629,10 +1856,26 @@ def _merge_best_result(
         best.music_artist = best.music_artist or other.music_artist
         best.music_title = best.music_title or other.music_title
 
+        # انتقال مدت‌زمان ویدیو در صورتی که لایه برنده (مثلاً میرور) فاقد duration باشد
+        other_max_dur = other.max_video_duration or _compute_max_video_duration(other.slides)
+        if other_max_dur > 0 and _compute_max_video_duration(best.slides) == 0:
+            for s in best.slides:
+                if s.media_type == "video" and s.duration == 0:
+                    s.duration = other_max_dur
+                    break
+
     assert best is not None
     if extra_caption and not best.caption:
         best.caption = extra_caption
+
     best.has_video = any(s.media_type == "video" for s in best.slides)
+    best.has_music = bool(best.music_title) and not _is_original_audio_label(best.music_title)
+    best.max_video_duration = max(
+        int(best.max_video_duration or 0), _compute_max_video_duration(best.slides)
+    )
+    best.music_button_mode = determine_music_button_mode(
+        best.has_video, best.music_title, best.max_video_duration
+    )
     best.is_slideshow = len(best.slides) > 1
     return best
 
@@ -1650,14 +1893,14 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
 
         if shortcode:
             if is_reel:
-                # ۱) سریع‌ترین راه کامل برای ریلز: ig_embed (~250ms؛ ویدیو + کپشن + متادیتای موزیک یکجا)
+                # ۱) سریع‌ترین راه کامل برای ریلز: ig_embed (ویدیو + کپشن + متادیتای موزیک + مدت ویدیو یکجا)
                 tried.append("ig_embed")
                 emb_res, emb_cap, _ = await _extract_instagram_embed(
                     shortcode, raw_url, canonical, url_hash
                 )
                 result = emb_res
 
-                # ۲) اگر Embed ویدیو نداد (یا فقط کاور عکس داد)، بلافاصله kkinstagram (~156ms) و سایر میرورها
+                # ۲) اگر Embed ویدیو نداد، بلافاصله kkinstagram و سایر میرورها
                 if not (result and result.has_video):
                     tried.append("ig_mirror")
                     mir_res = await _extract_instagram_mirror(
@@ -1680,8 +1923,7 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, gql_res, emb_cap)
             else:
-                # ۱) اولویت اول برای پست‌های /p/ (تکی و اسلایدی): ig_embed (~250ms)
-                # اگر JSON رسمی (contextJSON / gql_data) پاسخ داد، چه اسلایدی باشد چه تکی، نتیجه قطعی است و کار فوراً تمام می‌شود.
+                # ۱) اولویت اول پست‌های /p/: ig_embed (در صورت JSON قطعی فوراً تمام می‌شود)
                 tried.append("ig_embed")
                 emb_res, emb_cap, looks_carousel = await _extract_instagram_embed(
                     shortcode, raw_url, canonical, url_hash
@@ -1691,7 +1933,7 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     emb_res and emb_res.source_layer in _AUTHORITATIVE_IG_EMBED_LAYERS
                 )
 
-                # ۲) فقط زمانی سراغ ig_page_sjs (~610ms) می‌رویم که Embed نتیجه قطعی نداده باشد
+                # ۲) اگر Embed قطعی نبود، سراغ ig_page_sjs
                 if not authoritative_embed:
                     tried.append("ig_page_sjs")
                     sjs_res = await _extract_instagram_page_sjs(
@@ -1699,10 +1941,13 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, sjs_res, emb_cap)
 
-                # ۳) اگر هنوز نه Embed قطعی بوده و نه sjs کاروسل/نتیجه قطعی داده، میرورها (اولویت اول eeinstagram)
+                # ۳) در صورت نیاز سراغ میرورها (اولویت اول eeinstagram)
                 if not authoritative_embed and (
                     not result
-                    or (result.source_layer != "ig_page_sjs" and (not result.is_slideshow or looks_carousel))
+                    or (
+                        result.source_layer != "ig_page_sjs"
+                        and (not result.is_slideshow or looks_carousel)
+                    )
                 ):
                     tried.append("ig_mirror")
                     mir_res = await _extract_instagram_mirror(
@@ -1710,7 +1955,7 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
                     )
                     result = _merge_best_result(result, mir_res, emb_cap)
 
-                # ۴) پشتیبان آخر در صورت شکست لایه‌های سریع‌تر
+                # ۴) پشتیبان آخر
                 if not result or not result.slides:
                     tried.append("ig_graphql")
                     gql_res = await _extract_instagram_graphql(
@@ -1745,14 +1990,22 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
     result.slides = await _probe_all_slides(result.slides)
     result.tried_layers = tried
     result.has_video = any(s.media_type == "video" for s in result.slides)
+    result.has_music = bool(result.music_title) and not _is_original_audio_label(result.music_title)
+    result.max_video_duration = max(
+        int(result.max_video_duration or 0), _compute_max_video_duration(result.slides)
+    )
+    result.music_button_mode = determine_music_button_mode(
+        result.has_video, result.music_title, result.max_video_duration
+    )
     result.is_slideshow = len(result.slides) > 1
 
     log.info(
-        "Extracted [%s] via %s | slides=%d | slideshow=%s | caption_len=%d | tried=%s",
+        "Extracted [%s] via %s | slides=%d | dur=%ds | music_mode=%s | cap_len=%d | tried=%s",
         platform,
         result.source_layer,
         len(result.slides),
-        result.is_slideshow,
+        result.max_video_duration,
+        result.music_button_mode,
         len(result.caption),
         tried,
     )
@@ -1767,6 +2020,9 @@ async def extract_social_media(raw_url: str) -> ExtractionResult:
             "music_artist": result.music_artist,
             "music_title": result.music_title,
             "has_video": result.has_video,
+            "has_music": result.has_music,
+            "max_video_duration": result.max_video_duration,
+            "music_button_mode": result.music_button_mode,
             "is_slideshow": result.is_slideshow,
             "slides_count": len(result.slides),
         },
@@ -1801,7 +2057,8 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
                 ext_res, cap_extra, carousel_hint = res
                 if ext_res:
                     report["layers"][label] = (
-                        f"OK ({ms}ms) | layer={ext_res.source_layer} | slides={len(ext_res.slides)} | cap={len(ext_res.caption)}"
+                        f"OK ({ms}ms) | slides={len(ext_res.slides)} | dur={ext_res.max_video_duration}s | "
+                        f"music={ext_res.music_button_mode} | cap={len(ext_res.caption)}"
                     )
                 else:
                     report["layers"][label] = (
@@ -1810,7 +2067,8 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
             elif isinstance(res, ExtractionResult) and res.slides:
                 first_host = urlparse(res.slides[0].direct_url).hostname or ""
                 report["layers"][label] = (
-                    f"OK ({ms}ms) | slides={len(res.slides)} | cap={len(res.caption)} | host={first_host}"
+                    f"OK ({ms}ms) | slides={len(res.slides)} | dur={res.max_video_duration}s | "
+                    f"music={res.music_button_mode} | cap={len(res.caption)} | host={first_host}"
                 )
             else:
                 report["layers"][label] = f"EMPTY ({ms}ms)"
@@ -1820,10 +2078,30 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
     await asyncio.gather(
         _fmt("ig_embed", _extract_instagram_embed(shortcode, raw_url, canonical, url_hash)),
         _fmt("ig_page_sjs", _extract_instagram_page_sjs(shortcode, raw_url, canonical, url_hash)),
-        _fmt("eeinstagram", _extract_single_mirror_host("eeinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
-        _fmt("kkinstagram", _extract_single_mirror_host("kkinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
-        _fmt("vxinstagram", _extract_single_mirror_host("vxinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
-        _fmt("zzinstagram", _extract_single_mirror_host("zzinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash)),
+        _fmt(
+            "eeinstagram",
+            _extract_single_mirror_host(
+                "eeinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
+            ),
+        ),
+        _fmt(
+            "kkinstagram",
+            _extract_single_mirror_host(
+                "kkinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
+            ),
+        ),
+        _fmt(
+            "vxinstagram",
+            _extract_single_mirror_host(
+                "vxinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
+            ),
+        ),
+        _fmt(
+            "zzinstagram",
+            _extract_single_mirror_host(
+                "zzinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
+            ),
+        ),
         _fmt("ig_graphql", _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)),
     )
     return report
@@ -2166,6 +2444,8 @@ async def recognize_music_from_source(
                                 "music_title": found.title,
                                 "music_cover": found.cover_url,
                                 "music_source": found.source,
+                                "has_music": True,
+                                "music_button_mode": "official",
                             },
                         )
                     return found
@@ -2194,7 +2474,7 @@ async def recognize_music_for_social_url(
 
     if not force_audio_scan:
         meta = await redis_pool.get_social_meta(url_hash)
-        if meta and meta.get("music_title"):
+        if meta and meta.get("music_title") and not _is_original_audio_label(str(meta.get("music_title"))):
             return RecognizedTrack(
                 ok=True,
                 artist=str(meta.get("music_artist") or ""),
@@ -2207,7 +2487,7 @@ async def recognize_music_for_social_url(
     if not extracted.ok:
         return RecognizedTrack(ok=False, error=extracted.error or "خطا در دسترسی به لینک.")
 
-    if not force_audio_scan and extracted.music_title:
+    if not force_audio_scan and extracted.has_music and extracted.music_title:
         return RecognizedTrack(
             ok=True,
             artist=extracted.music_artist,
