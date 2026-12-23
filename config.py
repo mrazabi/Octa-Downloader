@@ -108,7 +108,7 @@ PUBLIC_BASE_URL: str = _normalize_base_url(
 # رمز مشترک بین @AIOctabot و این سرور (ارسال‌شده در هدر X-Worker-Secret)
 WORKER_API_SECRET: str = _env_str("WORKER_API_SECRET")
 
-# توکن مخفی Webhook تلگرام (فقط مجاز به حروف، عدد، _ و - با سقف ۲۵۶ کاراکتر)
+# توکن مخفی Webhook تلگرام (فقط مجاز به حروف، عدد، _ و - با سقف ۶۴ کاراکتر)
 _raw_webhook_secret = _env_str("WEBHOOK_SECRET_TOKEN")
 if _raw_webhook_secret:
     WEBHOOK_SECRET_TOKEN: str = re.sub(r"[^A-Za-z0-9_-]", "", _raw_webhook_secret)[:64]
@@ -117,10 +117,15 @@ else:
     WEBHOOK_SECRET_TOKEN = hashlib.sha256(f"wh:{_seed}".encode("utf-8")).hexdigest()[:48]
 
 # کلید امضای HMAC برای لینک‌های موقت فایل‌ها (/temp/{file_id}?exp=...&sig=...)
-_sign_seed = WORKER_API_SECRET or DOWNLOADER_BOT_TOKEN or "octa-temp-sign-seed"
-TEMP_URL_SIGNING_KEY: str = hashlib.sha256(
-    f"tmp-sign:{_sign_seed}".encode("utf-8")
-).hexdigest()
+# ابتدا از متغیر محیطی TEMP_URL_SIGNING_KEY خوانده می‌شود و در نبود آن به‌صورت خودکار مشتق می‌گردد
+_raw_temp_signing_key = _env_str("TEMP_URL_SIGNING_KEY")
+if _raw_temp_signing_key:
+    TEMP_URL_SIGNING_KEY: str = _raw_temp_signing_key
+else:
+    _sign_seed = WORKER_API_SECRET or DOWNLOADER_BOT_TOKEN or "octa-temp-sign-seed"
+    TEMP_URL_SIGNING_KEY = hashlib.sha256(
+        f"tmp-sign:{_sign_seed}".encode("utf-8")
+    ).hexdigest()
 
 
 # =========================
@@ -293,6 +298,7 @@ def get_config_summary() -> Dict[str, object]:
         "main_bot_username": MAIN_BOT_USERNAME,
         "public_base_url": PUBLIC_BASE_URL or "NOT_SET",
         "worker_secret_configured": bool(WORKER_API_SECRET),
+        "temp_url_signing_key_custom": bool(_raw_temp_signing_key),
         "bridge_channel_enabled": bool(BRIDGE_CHANNEL_ID),
         "redis_core_configured": bool(CORE_REDIS_ACCOUNT),
         "redis_extra_pool_count": len(EXTRA_REDIS_ACCOUNTS),
