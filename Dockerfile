@@ -28,9 +28,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
-# کپی کل سورس پروژه و ساخت پوشه فایل‌های موقت
+# کپی کل سورس پروژه و ساخت پوشه فایل‌های موقت منطبق با TEMP_MEDIA_DIR
 COPY . .
-RUN mkdir -p /tmp/octa_media
+RUN mkdir -p /tmp/octa_dl
 
 EXPOSE 8080
 
