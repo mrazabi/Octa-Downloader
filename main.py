@@ -1,11 +1,10 @@
 """
 سرویس مرکزی Octa-Downloader (FastAPI):
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot)
-- Worker API امن برای اتصال ربات اصلی (@AIOctabot) با پشتیبانی از Live Progress و Cancel
-- سرو کردن فایل‌های موقت با لینک امضاشده (/temp/{file_name})
-- معماری درخواستی هوشمند موزیک (۳حالته) + کیفیت پیش‌فرض 480p و دکمه «کیفیت بالاتر» (1080p/720p)
-- کارت پیشرفت زنده (دانلود، ادغام، آپلود) همراه با دکمه «❌ لغو عملیات»
-- رفع قطعی خطاهای ارسال فایل‌های سنگین (HTTP/1.1 + حفظ فایل موقت و Fallback مستقیم پس از خطای کانال پل)
+- Worker API امن و متمرکز برای @AIOctabot (با مدیریت یکپارچه کردیت، قفل، Cooldown، MP3 و MTProto)
+- پنل شیشه‌ای تنظیمات زنده ادمین (/panel) + گزارش سهمیه کاربران (/credits)
+- مدل کردیت ثابت (480p رایگان | MP3 ≤ 20m رایگان | MP3 طولانی و 720p = 1 کردیت | 1080p = 2 کردیت)
+- کش کانال پل (با کسر کردیت ثابت و مصرف ۰ بایت ترافیک Railway) + کارت پیشرفت زنده و قانون ۲مرحله‌ای لغو
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 import config as cfg
 import music_engine
+from credits_manager import CreditReservation, CreditSettings, credits_manager
 from downloader import (
     DownloadCancelledError,
     ExtractionResult,
@@ -38,12 +39,15 @@ from downloader import (
     ProgressFileReader,
     RecognizedTrack,
     close_downloader,
+    delegate_to_mtproto_uploader,
     determine_music_button_mode,
     download_slide_to_temp,
+    download_youtube_mp3_to_temp,
     extract_social_media,
     extract_social_url,
     format_progress_card,
     inspect_instagram_layers,
+    is_mtproto_ready,
     job_registry,
     recognize_music_for_social_url,
     temp_store,
@@ -65,7 +69,7 @@ log = logging.getLogger("octa.main")
 
 
 # =========================================================
-# ۲. خواندن امن متغیرها از config.py
+# ۲. خواندن امن متغیرها از config.py و محیط اجرا
 # =========================================================
 
 def _to_int(val: Any, default: int = 0) -> int:
@@ -113,6 +117,8 @@ PUBLIC_BASE_URL: str = str(getattr(cfg, "PUBLIC_BASE_URL", "") or "").strip().rs
 WORKER_API_SECRET: str = str(getattr(cfg, "WORKER_API_SECRET", "") or "").strip()
 WEBHOOK_SECRET_TOKEN: str = str(getattr(cfg, "WEBHOOK_SECRET_TOKEN", "") or "").strip()
 BRIDGE_CHANNEL_ID: int = _to_int(getattr(cfg, "BRIDGE_CHANNEL_ID", 0), 0)
+FORCE_SUB_CHANNEL_ID: str = os.getenv("FORCE_SUB_CHANNEL_ID", "").strip()
+FORCE_SUB_CHANNEL_URL: str = os.getenv("FORCE_SUB_CHANNEL_URL", "").strip()
 ADMIN_IDS: Set[int] = _parse_admin_ids()
 MAX_SLIDES_PER_POST: int = _to_int(getattr(cfg, "MAX_SLIDES_PER_POST", 20), 20)
 CALLBACK_REF_TTL: int = 7 * 86400
@@ -131,14 +137,65 @@ _cleanup_task: Optional[asyncio.Task] = None
 _active_tasks: Set[asyncio.Task] = set()
 
 
+def _normalize_quality(quality: str) -> str:
+    q = (quality or "standard").strip().lower()
+    if q in ("480", "std", "default", ""):
+        return "standard"
+    if q in ("720", "720p"):
+        return "720"
+    if q in ("1080", "1080p"):
+        return "1080"
+    if q in ("mp3", "audio"):
+        return "mp3"
+    if q == "hd":
+        return "hd"
+    return "standard"
+
+
+def _cache_key_for_quality(url_hash: str, quality: str = "standard") -> str:
+    q = _normalize_quality(quality)
+    if q == "standard":
+        return url_hash
+    return f"{url_hash}:{q}"
+
+
+def _format_duration_clock(sec: int) -> str:
+    s = max(0, int(sec or 0))
+    h = s // 3600
+    m = (s % 3600) // 60
+    r = s % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{r:02d}"
+    return f"{m:02d}:{r:02d}"
+
+
 def _brand_footer(
-    brand_tag: Optional[str] = None, quality_height: int = 0, is_hd: bool = False
+    brand_tag: Optional[str] = None,
+    quality: str = "standard",
+    quality_height: int = 0,
+    reservation: Optional[CreditReservation] = None,
 ) -> str:
     tag = (brand_tag or BOT_USERNAME or "@octadownloaderbot").strip()
-    if is_hd:
+    q = _normalize_quality(quality)
+    lines: List[str] = []
+
+    if q == "1080":
+        lines.append("💎 نسخه باکیفیت (1080p)")
+    elif q == "720":
+        lines.append("🎬 نسخه باکیفیت (720p)")
+    elif q == "hd":
         q_txt = f" ({quality_height}p)" if quality_height > 0 else ""
-        return f"✨ نسخه باکیفیت{q_txt}\n📥 دانلود شده توسط {tag}"
-    return f"📥 دانلود شده توسط {tag}"
+        lines.append(f"✨ نسخه باکیفیت{q_txt}")
+    elif q == "mp3":
+        lines.append("🎧 فایل صوتی MP3")
+
+    lines.append(f"📥 دانلود شده توسط {tag}")
+
+    if reservation and reservation.ok and reservation.cost > 0 and not reservation.is_admin:
+        rem_total = reservation.remaining_daily + reservation.remaining_bonus
+        lines.append(f"🔋 کردیت باقی‌مانده امروز: {rem_total} از {reservation.daily_limit}")
+
+    return "\n".join(lines)
 
 
 def _is_admin(user_id: Optional[int]) -> bool:
@@ -155,12 +212,8 @@ async def _maybe_await(val: Any) -> Any:
     return val
 
 
-def _cache_key_for_quality(url_hash: str, quality: str = "standard") -> str:
-    return f"{url_hash}:hd" if quality == "hd" else url_hash
-
-
 # =========================================================
-# ۳. منطق هوشمند موزیک، کیفیت بالاتر و کیبورد متوازن ۵۰/۵۰
+# ۳. بررسی کش نسخه‌های موجود، کیبورد مدرن و کارت صوتی یوتیوب
 # =========================================================
 
 def resolve_music_button_mode(source: Any) -> str:
@@ -168,6 +221,8 @@ def resolve_music_button_mode(source: Any) -> str:
         return "none"
 
     if isinstance(source, dict):
+        if str(source.get("platform") or "").lower() == "youtube":
+            return "none"
         saved_mode = str(source.get("music_button_mode") or "").strip().lower()
         if saved_mode in ("official", "detect", "none"):
             return saved_mode
@@ -177,6 +232,8 @@ def resolve_music_button_mode(source: Any) -> str:
             max_video_duration=int(source.get("max_video_duration") or 0),
         )
 
+    if str(getattr(source, "platform", "") or "").lower() == "youtube":
+        return "none"
     saved_mode = str(getattr(source, "music_button_mode", "") or "").strip().lower()
     if saved_mode in ("official", "detect", "none"):
         return saved_mode
@@ -213,49 +270,168 @@ def extract_music_meta_fields(source: Any) -> Dict[str, Any]:
 
 
 def extract_quality_meta_fields(source: Any, quality: str = "standard") -> Dict[str, Any]:
-    is_hd = quality == "hd"
+    q = _normalize_quality(quality)
+    is_hd = q in ("720", "1080", "hd")
     if isinstance(source, dict):
         cur_h = int(source.get("current_height") or 0)
         max_h = int(source.get("max_available_height") or 0)
         hd_target = int(source.get("hd_target_height") or 0)
-        has_higher = bool(source.get("has_higher_quality")) and not is_hd
+        can_720 = bool(source.get("can_720"))
+        can_1080 = bool(source.get("can_1080"))
+        can_mp3 = bool(source.get("can_mp3"))
+        est_720_mb = int(source.get("est_720_mb") or 0)
+        est_1080_mb = int(source.get("est_1080_mb") or 0)
+        est_mp3_mb = int(source.get("est_mp3_mb") or 0)
+        audio_only_card = bool(source.get("audio_only_card"))
+        has_higher = bool(source.get("has_higher_quality") or can_720 or can_1080) and not is_hd
+        title = str(source.get("title") or "")
+        platform = str(source.get("platform") or "")
     else:
         cur_h = int(getattr(source, "current_height", 0) or 0)
         max_h = int(getattr(source, "max_available_height", 0) or 0)
         hd_target = int(getattr(source, "hd_target_height", 0) or 0)
-        has_higher = bool(getattr(source, "has_higher_quality", False)) and not is_hd
+        can_720 = bool(getattr(source, "can_720", False))
+        can_1080 = bool(getattr(source, "can_1080", False))
+        can_mp3 = bool(getattr(source, "can_mp3", False))
+        est_720_mb = int(getattr(source, "est_720_mb", 0) or 0)
+        est_1080_mb = int(getattr(source, "est_1080_mb", 0) or 0)
+        est_mp3_mb = int(getattr(source, "est_mp3_mb", 0) or 0)
+        audio_only_card = bool(getattr(source, "audio_only_card", False))
+        has_higher = bool(getattr(source, "has_higher_quality", False) or can_720 or can_1080) and not is_hd
+        title = str(getattr(source, "title", "") or "")
+        platform = str(getattr(source, "platform", "") or "")
 
     return {
-        "quality_mode": "hd" if is_hd else "standard",
+        "platform": platform,
+        "title": title,
+        "quality_mode": q,
         "current_height": cur_h,
         "max_available_height": max_h,
         "has_higher_quality": has_higher,
         "hd_target_height": hd_target,
+        "audio_only_card": audio_only_card,
+        "can_720": can_720,
+        "can_1080": can_1080,
+        "can_mp3": can_mp3,
+        "est_720_mb": est_720_mb,
+        "est_1080_mb": est_1080_mb,
+        "est_mp3_mb": est_mp3_mb,
     }
+
+
+async def _get_cached_variant_flags(url_hash: str, bot_tag: str = BOT_TAG) -> Dict[str, bool]:
+    """بررسی سریع وجود نسخه‌های کش‌شده (720p / 1080p / MP3) برای نمایش نشان سرعت ⚡ روی دکمه."""
+    if not url_hash:
+        return {"has_720_cache": False, "has_1080_cache": False, "has_mp3_cache": False}
+
+    async def _exists_variant(suffix: str) -> bool:
+        k = f"{url_hash}:{suffix}"
+        try:
+            c1 = await redis_pool.get_social_media_cache(k, bot_tag=bot_tag)
+            if c1:
+                return True
+            if suffix in ("720", "1080"):
+                c2 = await redis_pool.get_bridge_cache(k)
+                if c2 and c2.get("items"):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    c720, c1080, cmp3 = await asyncio.gather(
+        _exists_variant("720"),
+        _exists_variant("1080"),
+        _exists_variant("mp3"),
+    )
+    return {
+        "has_720_cache": bool(c720),
+        "has_1080_cache": bool(c1080),
+        "has_mp3_cache": bool(cmp3),
+    }
+
+
+def _cost_tag_fa(cost: int) -> str:
+    return "رایگان" if cost <= 0 else f"{cost} کردیت"
 
 
 def build_post_keyboard(
     url_hash: str,
+    settings: CreditSettings,
     has_caption: bool = False,
     music_button_mode: Optional[str] = None,
     has_video: bool = False,
-    has_higher_quality: bool = False,
-    hd_target_height: int = 0,
-    is_hd: bool = False,
+    current_quality: str = "standard",
+    duration_sec: int = 0,
+    can_720: bool = False,
+    can_1080: bool = False,
+    can_mp3: bool = False,
+    audio_only_card: bool = False,
+    cached_flags: Optional[Dict[str, bool]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    کیبورد شیشه‌ای متوازن و مدرن:
-    - ردیف ۱ (۵۰/۵۰): سمت چپ دکمه موزیک (rec:) | سمت راست «📝 دریافت کپشن» (cap:)
-    - ردیف ۲ (در صورت وجود نسخه 1080p یا 720p): «✨ دریافت با کیفیت بالاتر (1080p/720p)» (hd:)
+    ساخت کیبورد شیشه‌ای منظم بر اساس مدل کردیت ثابت:
+    - در کارت ویدیوهای طولانی (audio_only_card): دکمه تمام‌عرض MP3 در ردیف ۱ + دکمه‌های 720p/1080p (در صورت مجاز بودن) + کپشن
+    - در ویدیوهای یوتیوب عادی: ردیف ۱ (۵۰/۵۰): MP3 | کپشن  —  ردیف ۲ (۵۰/۵۰): 720p | 1080p
+    - در سایر شبکه‌ها (اینستاگرام و...): ردیف ۱ (۵۰/۵۰): موزیک | کپشن
+    - نشان ⚡ برای فایل کش‌شده (آنی)، با نمایش نرخ کردیت ثابت (رایگان نیست مگر MP3 زیر ۲۰ دقیقه).
     """
-    mode = music_button_mode if music_button_mode is not None else ("detect" if has_video else "none")
+    q_cur = _normalize_quality(current_quality)
+    c_flags = cached_flags or {}
     rows: List[List[Dict[str, str]]] = []
-    row1: List[Dict[str, str]] = []
 
-    if mode == "official":
-        row1.append({"text": "🎵 دانلود موزیک", "callback_data": f"rec:{url_hash}"})
-    elif mode == "detect":
-        row1.append({"text": "🎵 تشخیص موزیک", "callback_data": f"rec:{url_hash}"})
+    mp3_cost = credits_manager.compute_action_cost(settings, "mp3", duration_sec=duration_sec)
+    cost_720 = credits_manager.compute_action_cost(settings, "720", duration_sec=duration_sec)
+    cost_1080 = credits_manager.compute_action_cost(settings, "1080", duration_sec=duration_sec)
+
+    def _mp3_btn(full_label: bool = False) -> Dict[str, str]:
+        bolt = "⚡ " if c_flags.get("has_mp3_cache") else ""
+        if full_label:
+            txt = f"{bolt}🎧 دانلود صوتی MP3 ({_cost_tag_fa(mp3_cost)})"
+        else:
+            txt = f"{bolt}🎧 MP3 ({_cost_tag_fa(mp3_cost)})"
+        return {"text": txt, "callback_data": f"mp3:{url_hash}"}
+
+    def _720_btn() -> Dict[str, str]:
+        bolt = "⚡ " if c_flags.get("has_720_cache") else "🎬 "
+        return {
+            "text": f"{bolt}720p ({_cost_tag_fa(cost_720)})",
+            "callback_data": f"q720:{url_hash}",
+        }
+
+    def _1080_btn() -> Dict[str, str]:
+        bolt = "⚡ " if c_flags.get("has_1080_cache") else "💎 "
+        return {
+            "text": f"{bolt}1080p ({_cost_tag_fa(cost_1080)})",
+            "callback_data": f"q1080:{url_hash}",
+        }
+
+    if audio_only_card:
+        if can_mp3:
+            rows.append([_mp3_btn(full_label=True)])
+        hd_row: List[Dict[str, str]] = []
+        if can_720:
+            hd_row.append(_720_btn())
+        if can_1080:
+            hd_row.append(_1080_btn())
+        if hd_row:
+            rows.append(hd_row)
+        if has_caption:
+            rows.append([{"text": "📝 دریافت کپشن", "callback_data": f"cap:{url_hash}"}])
+        return {"inline_keyboard": rows} if rows else None
+
+    row1: List[Dict[str, str]] = []
+    if can_mp3 and q_cur != "mp3":
+        row1.append(_mp3_btn(full_label=False))
+    else:
+        mode = (
+            music_button_mode
+            if music_button_mode is not None
+            else ("detect" if has_video else "none")
+        )
+        if mode == "official":
+            row1.append({"text": "🎵 دانلود موزیک", "callback_data": f"rec:{url_hash}"})
+        elif mode == "detect":
+            row1.append({"text": "🎵 تشخیص موزیک", "callback_data": f"rec:{url_hash}"})
 
     if has_caption:
         row1.append({"text": "📝 دریافت کپشن", "callback_data": f"cap:{url_hash}"})
@@ -263,15 +439,43 @@ def build_post_keyboard(
     if row1:
         rows.append(row1)
 
-    if has_higher_quality and not is_hd:
-        hd_lbl = (
-            f"✨ دریافت با کیفیت بالاتر ({hd_target_height}p)"
-            if hd_target_height >= 720
-            else "✨ دریافت با کیفیت بالاتر"
-        )
-        rows.append([{"text": hd_lbl, "callback_data": f"hd:{url_hash}"}])
+    if q_cur in ("standard", "mp3"):
+        row2: List[Dict[str, str]] = []
+        if can_720:
+            row2.append(_720_btn())
+        if can_1080:
+            row2.append(_1080_btn())
+        if row2:
+            rows.append(row2)
+    elif q_cur == "720" and can_1080:
+        rows.append([_1080_btn()])
 
     return {"inline_keyboard": rows} if rows else None
+
+
+def build_audio_only_card_text(
+    title: str,
+    duration_sec: int,
+    est_mp3_mb: int,
+    can_720: bool,
+    settings: CreditSettings,
+) -> str:
+    safe_title = html.escape((title or "ویدیوی یوتیوب").strip()[:160])
+    dur_clock = _format_duration_clock(duration_sec)
+    mp3_cost = credits_manager.compute_action_cost(settings, "mp3", duration_sec=duration_sec)
+    size_line = f"📦 حجم تقریبی MP3: حدود <code>{est_mp3_mb} MB</code>\n" if est_mp3_mb > 0 else ""
+    extra_note = (
+        "💡 می‌توانید نسخه صوتی MP3 (یا نسخه 720p در صورت نیاز) را از دکمه‌های زیر دریافت کنید."
+        if can_720
+        else "💡 به دلیل طولانی بودن این ویدیو، می‌توانید نسخه بهینه‌شده صوتی MP3 آن را از دکمه زیر دریافت کنید."
+    )
+    return (
+        f"🎬 <b>{safe_title}</b>\n\n"
+        f"⏱ مدت‌زمان: <code>{dur_clock}</code>\n"
+        f"{size_line}"
+        f"💳 هزینه فایل صوتی MP3: <b>{_cost_tag_fa(mp3_cost)}</b>\n\n"
+        f"{extra_note}"
+    )
 
 
 def _build_cancel_keyboard(job_id: str) -> Dict[str, Any]:
@@ -283,7 +487,7 @@ def _build_cancel_keyboard(job_id: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۴. لایه ارتباط مستقیم با Telegram Bot API + ناظر پیشرفت زنده
+# ۴. لایه ارتباط مستقیم با Telegram Bot API + بررسی عضویت کانال + ناظر پیشرفت
 # =========================================================
 
 def _get_tg_http() -> httpx.AsyncClient:
@@ -334,6 +538,46 @@ async def tg_api(
     except Exception as exc:
         log.warning("Telegram API %s error: %s", method, exc)
         return {"ok": False, "description": f"{type(exc).__name__}: {exc}"}
+
+
+async def _check_force_sub_for_1080(
+    user_id: int, settings: CreditSettings, is_admin: bool = False
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """بررسی قفل عضویت کانال صرفاً برای کیفیت 1080p (در صورت روشن بودن در پنل و تنظیم FORCE_SUB_CHANNEL_ID)."""
+    if is_admin or not settings.force_sub_1080 or not FORCE_SUB_CHANNEL_ID or not user_id:
+        return True, "", None
+
+    chat_ref: Any = (
+        int(FORCE_SUB_CHANNEL_ID)
+        if FORCE_SUB_CHANNEL_ID.lstrip("-").isdigit()
+        else FORCE_SUB_CHANNEL_ID
+    )
+    res = await tg_api(
+        "getChatMember",
+        {"chat_id": chat_ref, "user_id": int(user_id)},
+        timeout=10.0,
+    )
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        status = str(res["result"].get("status") or "").lower()
+        if status in ("creator", "administrator", "member", "restricted"):
+            return True, "", None
+
+        kb = None
+        if FORCE_SUB_CHANNEL_URL:
+            kb = {
+                "inline_keyboard": [
+                    [{"text": "📢 عضویت در کانال", "url": FORCE_SUB_CHANNEL_URL}]
+                ]
+            }
+        return (
+            False,
+            "🔒 برای دریافت کیفیت <b>1080p</b>، ابتدا عضو کانال ما شوید و سپس دوباره روی دکمه 1080p کلیک کنید.",
+            kb,
+        )
+
+    # در صورت خطای پیکربندی کانال (مثلاً ادمین نبودن ربات در کانال)، کاربر را بلاک نمی‌کنیم
+    log.warning("Force-sub check skipped due to API error: %s", res.get("description"))
+    return True, "", None
 
 
 def _extract_file_id_from_msg(msg: Any) -> Tuple[str, str]:
@@ -583,12 +827,15 @@ async def _send_single_by_ref(
     width: int = 0,
     height: int = 0,
     duration: int = 0,
+    parse_mode: Optional[str] = None,
 ) -> Tuple[bool, Optional[int], str, str]:
     if not media_ref:
         return False, None, "", "لینک رسانه خالی است."
 
     if media_type == "photo":
         method, field_name = "sendPhoto", "photo"
+    elif media_type == "audio":
+        method, field_name = "sendAudio", "audio"
     else:
         method, field_name = "sendVideo", "video"
 
@@ -597,6 +844,8 @@ async def _send_single_by_ref(
         field_name: media_ref,
         "caption": caption[:1024],
     }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     if reply_markup:
         payload["reply_markup"] = reply_markup
     if reply_to_id:
@@ -872,7 +1121,7 @@ async def _deliver_from_bridge(
 
 
 # =========================================================
-# ۶. جریان تشخیص و ارسال موزیک برای @octadownloaderbot
+# ۶. جریان تشخیص موزیک و جریان دانلود فایل صوتی MP3 یوتیوب
 # =========================================================
 
 async def _run_dl_music_flow(
@@ -1020,8 +1269,216 @@ async def _run_dl_music_flow(
         )
 
 
+async def _handle_user_youtube_mp3(
+    chat_id: int,
+    user_id: int,
+    message_id: Optional[int],
+    raw_url: str,
+) -> None:
+    """دانلود و ارسال فایل صوتی MP3 یوتیوب در @octadownloaderbot (≤20m رایگان | >20m = 1 کردیت)."""
+    is_adm = _is_admin(user_id)
+    settings = await credits_manager.get_settings()
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+    cache_hash = _cache_key_for_quality(url_hash, "mp3")
+
+    meta = await redis_pool.get_social_meta(url_hash) or {}
+    known_dur = int(meta.get("max_video_duration") or 0)
+    known_title = str(meta.get("title") or "")
+    known_author = str(meta.get("author") or "")
+
+    # اگر متادیتای مدت‌زمان هنوز ثبت نشده باشد، ابتدا سبک استخراج می‌کنیم تا نرخ دقیق مشخص شود
+    if known_dur <= 0:
+        probe_res = await extract_social_media(canonical, quality="standard")
+        if probe_res.ok:
+            known_dur = int(probe_res.max_video_duration or 0)
+            known_title = probe_res.title or known_title
+            known_author = probe_res.author or known_author
+
+    if known_dur > int(settings.max_mp3_min) * 60 and not is_adm:
+        await _tg_send_text(
+            chat_id,
+            f"⚠️ مدت‌زمان این ویدیو بیشتر از سقف مجاز فایل صوتی ({settings.max_mp3_min} دقیقه) است.",
+            reply_to_id=message_id,
+        )
+        return
+
+    cost = credits_manager.compute_action_cost(settings, "mp3", duration_sec=known_dur)
+
+    # ۱) بررسی کش MP3 (با کسر کردیت ثابت در صورت بالای ۲۰ دقیقه بودن)
+    cached_mp3 = await redis_pool.get_social_media_cache(cache_hash, bot_tag=BOT_TAG)
+    if cached_mp3 and cached_mp3.get("file_id"):
+        reservation: Optional[CreditReservation] = None
+        if cost > 0:
+            reservation = await credits_manager.reserve_credits(user_id, cost, is_admin=is_adm)
+            if not reservation.ok:
+                await _tg_send_text(chat_id, reservation.error, reply_to_id=message_id)
+                return
+
+        cap_title = str(cached_mp3.get("title") or known_title or "فایل صوتی")
+        footer = f"🎧 <b>{html.escape(cap_title[:120])}</b>\n{_brand_footer(quality='mp3', reservation=reservation)}"
+        ok_c, _, _, _ = await _send_single_by_ref(
+            chat_id=chat_id,
+            media_type="audio",
+            media_ref=str(cached_mp3["file_id"]),
+            caption=footer,
+            reply_to_id=message_id,
+            parse_mode="HTML",
+        )
+        if ok_c:
+            await redis_pool.bump_stat("cache_hits", 1)
+            return
+        if reservation:
+            await credits_manager.refund_credits(reservation)
+
+    # ۲) محافظ‌های سرور برای تبدیل جدید (Cooldown + قفل فردی + رزرو اتمیک)
+    if cost > 0:
+        cd_ok, cd_rem = await credits_manager.check_cooldown(user_id, is_admin=is_adm)
+        if not cd_ok:
+            await _tg_send_text(
+                chat_id,
+                f"⏳ لطفاً <b>{cd_rem} ثانیه</b> صبر کنید و سپس درخواست بعدی را ارسال نمایید.",
+                reply_to_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+    job = job_registry.create(quality_label="MP3")
+    lock_acquired = False
+    reservation = None
+
+    if cost > 0:
+        lock_ok, lock_err = await credits_manager.acquire_user_lock(user_id, job.job_id, is_admin=is_adm)
+        if not lock_ok:
+            await _tg_send_text(chat_id, lock_err, reply_to_id=message_id)
+            return
+        lock_acquired = True
+
+        reservation = await credits_manager.reserve_credits(user_id, cost, is_admin=is_adm)
+        if not reservation.ok:
+            await credits_manager.release_user_lock(user_id, is_admin=is_adm)
+            await _tg_send_text(chat_id, reservation.error, reply_to_id=message_id)
+            return
+
+    await _tg_chat_action(chat_id, "upload_voice")
+    initial_card = format_progress_card(job.to_dict())
+    status_id = await _tg_send_text(
+        chat_id,
+        initial_card,
+        reply_to_id=message_id,
+        reply_markup=_build_cancel_keyboard(job.job_id),
+    )
+
+    stop_watcher = asyncio.Event()
+    watcher_task = asyncio.create_task(
+        _live_progress_watcher(chat_id, status_id, job.job_id, stop_watcher, initial_card)
+    )
+
+    async def _stop_ui() -> None:
+        stop_watcher.set()
+        if not watcher_task.done():
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
+
+    rec = None
+    try:
+        rec, title, author, dur_sec, err_mp3 = await download_youtube_mp3_to_temp(
+            raw_url=canonical,
+            known_duration=known_dur,
+            known_title=known_title,
+            known_author=known_author,
+            job_id=job.job_id,
+        )
+        if not rec or not rec.path.exists():
+            await _stop_ui()
+            await credits_manager.refund_credits(reservation)
+            await _tg_edit_text(
+                chat_id,
+                status_id,
+                f"❌ {err_mp3 or 'ساخت فایل صوتی MP3 ناموفق بود.'}",
+                reply_markup={"inline_keyboard": []},
+            )
+            return
+
+        footer = f"🎧 <b>{html.escape(title[:120])}</b>\n{_brand_footer(quality='mp3', reservation=reservation)}"
+        ok_up, _, saved_fid, err_up = await _upload_local_file_to_chat(
+            chat_id=chat_id,
+            media_type="audio",
+            file_path=rec.path,
+            caption=footer,
+            reply_to_id=message_id,
+            duration=dur_sec,
+            title=title,
+            performer=author or BOT_USERNAME,
+            parse_mode="HTML",
+            job_id=job.job_id,
+            quality_label="MP3",
+        )
+        await _stop_ui()
+
+        if ok_up:
+            job_registry.finish(job.job_id, "done")
+            await _tg_delete_msg(chat_id, status_id)
+            await redis_pool.bump_stat("downloads", 1)
+            if cost > 0:
+                await credits_manager.set_cooldown(user_id, is_admin=is_adm)
+            if saved_fid:
+                await redis_pool.save_social_media_cache(
+                    cache_hash,
+                    {
+                        "is_slideshow": False,
+                        "media_type": "audio",
+                        "file_id": saved_fid,
+                        "title": title,
+                        "author": author,
+                        "duration": dur_sec,
+                    },
+                    bot_tag=BOT_TAG,
+                )
+        else:
+            job_registry.finish(job.job_id, "error")
+            await credits_manager.refund_credits(reservation)
+            await _tg_edit_text(
+                chat_id,
+                status_id,
+                f"❌ ارسال فایل صوتی ناموفق بود: {err_up or 'خطای موقت'}",
+                reply_markup={"inline_keyboard": []},
+            )
+    except DownloadCancelledError:
+        await _stop_ui()
+        if job_registry.has_reached_upload(job.job_id):
+            cancel_msg = "🚫 عملیات در حین آپلود لغو شد (به دلیل مصرف ترافیک، کردیت بازگردانده نشد)."
+        else:
+            await credits_manager.refund_credits(reservation)
+            cancel_msg = (
+                "🚫 عملیات لغو شد و کردیت شما بازگردانده شد."
+                if (reservation and reservation.cost > 0 and not is_adm)
+                else "🚫 عملیات دانلود لغو شد."
+            )
+        await _tg_edit_text(chat_id, status_id, cancel_msg, reply_markup={"inline_keyboard": []})
+    except Exception as exc:
+        await _stop_ui()
+        job_registry.finish(job.job_id, "error")
+        await credits_manager.refund_credits(reservation)
+        log.exception("Error in _handle_user_youtube_mp3: %s", exc)
+        await _tg_edit_text(
+            chat_id,
+            status_id,
+            "❌ خطای غیرمنتظره در ساخت فایل صوتی رخ داد.",
+            reply_markup={"inline_keyboard": []},
+        )
+    finally:
+        if rec:
+            temp_store.delete_file(rec.file_id)
+        if lock_acquired:
+            await credits_manager.release_user_lock(user_id, is_admin=is_adm)
+
+
 # =========================================================
-# ۷. پردازش لینک ارسالی کاربران در @octadownloaderbot (با پیشرفت زنده و Cancel)
+# ۷. پردازش لینک ارسالی کاربران در @octadownloaderbot (480p / 720p / 1080p)
 # =========================================================
 
 async def _handle_user_social_link(
@@ -1031,7 +1488,9 @@ async def _handle_user_social_link(
     raw_url: str,
     want_music_directly: bool = False,
     quality: str = "standard",
+    chat_type: str = "private",
 ) -> None:
+    q = _normalize_quality(quality)
     if want_music_directly:
         await _run_dl_music_flow(
             chat_id=chat_id,
@@ -1042,9 +1501,39 @@ async def _handle_user_social_link(
         )
         return
 
-    is_hd = quality == "hd"
+    if q == "mp3":
+        await _handle_user_youtube_mp3(
+            chat_id=chat_id,
+            user_id=user_id,
+            message_id=message_id,
+            raw_url=raw_url,
+        )
+        return
 
-    if not _is_admin(user_id):
+    is_adm = _is_admin(user_id)
+    settings = await credits_manager.get_settings()
+    is_hd_tier = q in ("720", "1080", "hd")
+    credit_cost = credits_manager.compute_action_cost(settings, q)
+
+    # ۱) محدودیت‌های اختصاصی 1080p (فقط چت خصوصی + قفل عضویت کانال در صورت فعال بودن)
+    if q == "1080" and not is_adm:
+        if settings.private_only_1080 and chat_type != "private":
+            await _tg_send_text(
+                chat_id,
+                f"🔒 دانلود کیفیت <b>1080p</b> فقط در چت خصوصی ربات ({html.escape(BOT_USERNAME)}) امکان‌پذیر است.",
+                reply_to_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+        sub_ok, sub_err, sub_kb = await _check_force_sub_for_1080(user_id, settings, is_admin=is_adm)
+        if not sub_ok:
+            await _tg_send_text(
+                chat_id, sub_err, reply_to_id=message_id, reply_markup=sub_kb, parse_mode="HTML"
+            )
+            return
+
+    # ۲) بررسی سهمیه دانلود عادی روزانه (فقط برای دانلود استاندارد 480p)
+    if not is_hd_tier and not is_adm:
         allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="dl")
         if not allowed:
             await _tg_send_text(
@@ -1056,29 +1545,42 @@ async def _handle_user_social_link(
 
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
-    cache_hash = _cache_key_for_quality(url_hash, quality)
+    cache_hash = _cache_key_for_quality(url_hash, q)
 
-    # ۱) بررسی کش فوری Redis برای @octadownloaderbot (مجزا برای استاندارد و HD)
-    cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=BOT_TAG)
     meta = await redis_pool.get_social_meta(url_hash) or {}
-    q_meta = extract_quality_meta_fields(meta, quality=quality)
+    q_meta = extract_quality_meta_fields(meta, quality=q)
+    cached_flags = await _get_cached_variant_flags(url_hash, bot_tag=BOT_TAG)
 
+    # ۳) بررسی کش فوری Redis (مجزا برای standard / 720 / 1080) — کش نیز کردیت ثابت را کسر می‌کند!
+    cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=BOT_TAG)
     if cached_media:
+        reservation_c: Optional[CreditReservation] = None
+        if credit_cost > 0:
+            reservation_c = await credits_manager.reserve_credits(
+                user_id, credit_cost, is_admin=is_adm
+            )
+            if not reservation_c.ok:
+                await _tg_send_text(chat_id, reservation_c.error, reply_to_id=message_id)
+                return
+
         await redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
-        cached_h = int(
-            cached_media.get("quality_height")
-            or q_meta.get("hd_target_height" if is_hd else "current_height")
-            or 0
+        cached_h = int(cached_media.get("quality_height") or q_meta.get("current_height") or 0)
+        footer_cached = _brand_footer(
+            quality=q, quality_height=cached_h, reservation=reservation_c
         )
-        footer_cached = _brand_footer(quality_height=cached_h, is_hd=is_hd)
         kb = build_post_keyboard(
             url_hash=url_hash,
+            settings=settings,
             has_caption=bool(meta.get("caption")),
             music_button_mode=resolve_music_button_mode(meta),
-            has_higher_quality=bool(q_meta.get("has_higher_quality")),
-            hd_target_height=int(q_meta.get("hd_target_height") or 0),
-            is_hd=is_hd,
+            current_quality=q,
+            duration_sec=int(meta.get("max_video_duration") or 0),
+            can_720=bool(q_meta.get("can_720")),
+            can_1080=bool(q_meta.get("can_1080")),
+            can_mp3=bool(q_meta.get("can_mp3")),
+            cached_flags=cached_flags,
         )
+        sent_cached = False
         if cached_media.get("is_slideshow") and cached_media.get("slides"):
             items = [
                 {"media_type": s.get("media_type", "photo"), "value": s.get("file_id", "")}
@@ -1086,12 +1588,11 @@ async def _handle_user_social_link(
                 if s.get("file_id")
             ]
             if items:
-                ok_c, _, _ = await _deliver_slideshow(chat_id, items, footer_cached, kb, message_id)
-                if ok_c:
-                    await redis_pool.bump_stat("cache_hits", 1)
-                    return
+                sent_cached, _, _ = await _deliver_slideshow(
+                    chat_id, items, footer_cached, kb, message_id
+                )
         elif cached_media.get("file_id"):
-            ok_c, _, _, _ = await _send_single_by_ref(
+            sent_cached, _, _, _ = await _send_single_by_ref(
                 chat_id=chat_id,
                 media_type=str(cached_media.get("media_type") or "video"),
                 media_ref=str(cached_media["file_id"]),
@@ -1099,23 +1600,39 @@ async def _handle_user_social_link(
                 reply_markup=kb,
                 reply_to_id=message_id,
             )
-            if ok_c:
-                await redis_pool.bump_stat("cache_hits", 1)
-                return
 
-    # ۲) بررسی کش کانال پل (برای فایل‌های سنگین‌تر از ۲۰ مگابایت)
+        if sent_cached:
+            await redis_pool.bump_stat("cache_hits", 1)
+            return
+        if reservation_c:
+            await credits_manager.refund_credits(reservation_c)
+
+    # ۴) بررسی کش کانال پل (آنی با ۰ بایت ترافیک Railway، اما با کسر کردیت ثابت)
     bridge_cached = await redis_pool.get_bridge_cache(cache_hash)
     if bridge_cached and bridge_cached.get("items"):
+        reservation_b: Optional[CreditReservation] = None
+        if credit_cost > 0:
+            reservation_b = await credits_manager.reserve_credits(
+                user_id, credit_cost, is_admin=is_adm
+            )
+            if not reservation_b.ok:
+                await _tg_send_text(chat_id, reservation_b.error, reply_to_id=message_id)
+                return
+
         await redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
         br_h = int((bridge_cached["items"][0] or {}).get("quality_height") or 0)
-        footer_br = _brand_footer(quality_height=br_h, is_hd=is_hd)
+        footer_br = _brand_footer(quality=q, quality_height=br_h, reservation=reservation_b)
         kb = build_post_keyboard(
             url_hash=url_hash,
+            settings=settings,
             has_caption=bool(meta.get("caption")),
             music_button_mode=resolve_music_button_mode(meta),
-            has_higher_quality=bool(q_meta.get("has_higher_quality")),
-            hd_target_height=int(q_meta.get("hd_target_height") or 0),
-            is_hd=is_hd,
+            current_quality=q,
+            duration_sec=int(meta.get("max_video_duration") or 0),
+            can_720=bool(q_meta.get("can_720")),
+            can_1080=bool(q_meta.get("can_1080")),
+            can_mp3=bool(q_meta.get("can_mp3")),
+            cached_flags=cached_flags,
         )
         ok_br, _ = await _deliver_from_bridge(
             chat_id, bridge_cached["items"], footer_br, kb, message_id
@@ -1123,10 +1640,44 @@ async def _handle_user_social_link(
         if ok_br:
             await redis_pool.bump_stat("cache_hits", 1)
             return
+        if reservation_b:
+            await credits_manager.refund_credits(reservation_b)
 
-    # ۳) استخراج و دانلود زنده با کارت پیشرفت گرافیکی + دکمه لغو عملیات
+    # ۵) محافظ‌های سرور برای دانلود جدید HD (Cooldown + قفل هم‌زمانی + رزرو اتمیک کردیت)
+    q_label_init = "1080p" if q == "1080" else ("720p" if q == "720" else ("کیفیت بالا" if q == "hd" else ""))
+    job = job_registry.create(quality_label=q_label_init)
+    lock_acquired = False
+    reservation: Optional[CreditReservation] = None
+
+    if is_hd_tier and credit_cost > 0:
+        cd_ok, cd_rem = await credits_manager.check_cooldown(user_id, is_admin=is_adm)
+        if not cd_ok:
+            await _tg_send_text(
+                chat_id,
+                f"⏳ لطفاً <b>{cd_rem} ثانیه</b> صبر کنید و سپس درخواست باکیفیت بعدی را ارسال کنید.",
+                reply_to_id=message_id,
+                parse_mode="HTML",
+            )
+            return
+
+        lock_ok, lock_err = await credits_manager.acquire_user_lock(
+            user_id, job.job_id, is_admin=is_adm
+        )
+        if not lock_ok:
+            await _tg_send_text(chat_id, lock_err, reply_to_id=message_id)
+            return
+        lock_acquired = True
+
+        reservation = await credits_manager.reserve_credits(
+            user_id, credit_cost, is_admin=is_adm
+        )
+        if not reservation.ok:
+            await credits_manager.release_user_lock(user_id, is_admin=is_adm)
+            await _tg_send_text(chat_id, reservation.error, reply_to_id=message_id)
+            return
+
+    # ۶) استخراج و دانلود زنده با کارت پیشرفت گرافیکی + دکمه لغو عملیات
     await _tg_chat_action(chat_id, "upload_video")
-    job = job_registry.create(quality_label="کیفیت بالا" if is_hd else "")
     initial_card = format_progress_card(job.to_dict())
     status_id = await _tg_send_text(
         chat_id,
@@ -1151,12 +1702,13 @@ async def _handle_user_social_link(
 
     try:
         result: ExtractionResult = await extract_social_media(
-            raw_url, quality=quality, job_id=job.job_id
+            raw_url, quality=q, job_id=job.job_id
         )
-        if not result.ok or not result.slides:
+        if not result.ok or (not result.slides and not result.audio_only_card):
             await _stop_progress_ui()
-            if not _is_admin(user_id):
+            if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
+            await credits_manager.refund_credits(reservation)
             await _tg_edit_text(
                 chat_id,
                 status_id,
@@ -1168,30 +1720,73 @@ async def _handle_user_social_link(
         await redis_pool.save_callback_ref(
             result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
         )
-        footer = _brand_footer(quality_height=result.current_height, is_hd=is_hd)
+        cached_flags = await _get_cached_variant_flags(result.url_hash, bot_tag=BOT_TAG)
+
+        # ۶-الف) حالت کارت متنی صوتی برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p بالای 50MB)
+        if result.audio_only_card:
+            await _stop_progress_ui()
+            job_registry.finish(job.job_id, "done")
+            if not is_hd_tier and not is_adm:
+                await redis_pool.refund_quota(user_id, action="dl")
+            card_txt = build_audio_only_card_text(
+                title=result.title,
+                duration_sec=result.max_video_duration,
+                est_mp3_mb=result.est_mp3_mb,
+                can_720=result.can_720,
+                settings=settings,
+            )
+            kb_card = build_post_keyboard(
+                url_hash=result.url_hash,
+                settings=settings,
+                has_caption=bool(result.caption),
+                current_quality="standard",
+                duration_sec=result.max_video_duration,
+                can_720=result.can_720,
+                can_1080=result.can_1080,
+                can_mp3=result.can_mp3,
+                audio_only_card=True,
+                cached_flags=cached_flags,
+            )
+            await _tg_edit_text(
+                chat_id,
+                status_id,
+                card_txt,
+                parse_mode="HTML",
+                reply_markup=kb_card or {"inline_keyboard": []},
+            )
+            return
+
+        footer = _brand_footer(
+            quality=q, quality_height=result.current_height, reservation=reservation
+        )
         kb = build_post_keyboard(
             url_hash=result.url_hash,
+            settings=settings,
             has_caption=bool(result.caption),
             music_button_mode=resolve_music_button_mode(result),
-            has_higher_quality=result.has_higher_quality,
-            hd_target_height=result.hd_target_height,
-            is_hd=is_hd,
+            current_quality=q,
+            duration_sec=result.max_video_duration,
+            can_720=result.can_720,
+            can_1080=result.can_1080,
+            can_mp3=result.can_mp3,
+            cached_flags=cached_flags,
         )
 
         valid_slides = [s for s in result.slides if not s.too_large]
         if not valid_slides:
             await _stop_progress_ui()
-            if not _is_admin(user_id):
+            if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
+            await credits_manager.refund_credits(reservation)
             await _tg_edit_text(
                 chat_id,
                 status_id,
-                "❌ حجم فایل بیش از سقف مجاز تلگرام (۵۰ مگابایت) است.",
+                "❌ حجم فایل بیش از سقف مجاز است.",
                 reply_markup={"inline_keyboard": []},
             )
             return
 
-        # ۳-الف) پست تک‌رسانه‌ای
+        # ۶-ب) پست تک‌رسانه‌ای (شامل مسیر MTProto برای ویدیوهای بالای ۵۰ مگابایت)
         if len(valid_slides) == 1:
             s0 = valid_slides[0]
             sent_ok = False
@@ -1201,80 +1796,132 @@ async def _handle_user_social_link(
                 f"{result.current_height}p" if result.current_height > 0 else ""
             )
 
-            if s0.telegram_direct_safe and not s0.needs_bridge and s0.direct_url:
-                job_registry.update(job.job_id, stage="uploading", percent=65.0, quality_label=q_lbl or None)
-                sent_ok, _, saved_fid, last_err = await _send_single_by_ref(
-                    chat_id=chat_id,
-                    media_type=s0.media_type,
-                    media_ref=s0.direct_url,
-                    caption=footer,
-                    reply_markup=kb,
-                    reply_to_id=message_id,
-                    width=s0.width,
-                    height=s0.height,
-                    duration=s0.duration,
+            # مسیر سرویس کمکی MTProto برای ویدیوهای بالای ۴۹ مگابایت
+            if s0.needs_mtproto and is_mtproto_ready(settings):
+                est_mb = max(55, int(round((s0.size_bytes or 0) / (1024 * 1024))))
+                cap_ok, used_mb, cap_mb = await credits_manager.check_global_daily_cap(
+                    estimated_mb=est_mb, is_admin=is_adm
                 )
-
-            if not sent_ok:
-                rec = await download_slide_to_temp(
-                    s0,
-                    fallback_page_url=result.canonical_url,
-                    platform=result.platform,
-                    quality=quality,
-                    job_id=job.job_id,
-                )
-                if s0.too_large:
+                if not cap_ok:
                     await _stop_progress_ui()
-                    if not _is_admin(user_id):
-                        await redis_pool.refund_quota(user_id, action="dl")
+                    await credits_manager.refund_credits(reservation)
                     await _tg_edit_text(
                         chat_id,
                         status_id,
-                        "❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت تلگرام است.",
+                        (
+                            f"⚠️ ظرفیت روزانه سرور دانلود فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
+                            f"• فایل‌های زیر ۵۰ مگابایت، 480p، MP3 و آرشیو کش‌شده همچنان فعال هستند.\n"
+                            f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
+                        ),
                         reply_markup={"inline_keyboard": []},
                     )
                     return
-                if rec and rec.path.exists():
-                    try:
-                        if s0.needs_bridge and BRIDGE_CHANNEL_ID:
-                            br = await _upload_slide_to_bridge(
-                                s0,
-                                result.canonical_url,
-                                result.platform,
-                                quality=quality,
-                                job_id=job.job_id,
-                            )
-                            if br:
-                                await redis_pool.save_bridge_cache(cache_hash, {"items": [br]})
-                                sent_ok, last_err = await _deliver_from_bridge(
-                                    chat_id, [br], footer, kb, message_id
-                                )
-                                saved_fid = str(br.get("dl_file_id") or "")
 
-                        if not sent_ok and rec.path.exists():
-                            sent_ok, _, saved_fid, last_err = await _upload_local_file_to_chat(
-                                chat_id=chat_id,
-                                media_type=s0.media_type,
-                                file_path=rec.path,
-                                caption=footer,
-                                reply_markup=kb,
-                                reply_to_id=message_id,
-                                width=s0.width,
-                                height=s0.height,
-                                duration=s0.duration,
-                                job_id=job.job_id,
-                                quality_label=q_lbl,
-                            )
-                    finally:
-                        temp_store.delete_file(rec.file_id)
+                max_mb_cfg = (
+                    int(settings.max_1080_mb) if q == "1080" else int(settings.max_720_mb)
+                )
+                ok_mt, br_mt, err_mt = await delegate_to_mtproto_uploader(
+                    source_url=result.canonical_url,
+                    quality=q,
+                    max_mb=max_mb_cfg,
+                    bridge_channel_id=BRIDGE_CHANNEL_ID,
+                    format_selector=s0.format_selector,
+                    width=s0.width,
+                    height=s0.height,
+                    duration=s0.duration,
+                    job_id=job.job_id,
+                )
+                if ok_mt and br_mt:
+                    await redis_pool.save_bridge_cache(cache_hash, {"items": [br_mt]})
+                    await credits_manager.record_global_upload_mb(
+                        int(br_mt.get("size_bytes") or s0.size_bytes or 0)
+                    )
+                    sent_ok, last_err = await _deliver_from_bridge(
+                        chat_id, [br_mt], footer, kb, message_id
+                    )
                 else:
-                    last_err = last_err or "دانلود فایل روی سرور ناموفق بود."
+                    last_err = err_mt or "آپلود فایل سنگین توسط سرویس کمکی ناموفق بود."
+
+            else:
+                if s0.telegram_direct_safe and not s0.needs_bridge and s0.direct_url:
+                    job_registry.update(
+                        job.job_id, stage="uploading", percent=65.0, quality_label=q_lbl or None
+                    )
+                    sent_ok, _, saved_fid, last_err = await _send_single_by_ref(
+                        chat_id=chat_id,
+                        media_type=s0.media_type,
+                        media_ref=s0.direct_url,
+                        caption=footer,
+                        reply_markup=kb,
+                        reply_to_id=message_id,
+                        width=s0.width,
+                        height=s0.height,
+                        duration=s0.duration,
+                    )
+
+                if not sent_ok:
+                    rec = await download_slide_to_temp(
+                        s0,
+                        fallback_page_url=result.canonical_url,
+                        platform=result.platform,
+                        quality=q,
+                        job_id=job.job_id,
+                    )
+                    if s0.too_large:
+                        await _stop_progress_ui()
+                        if not is_hd_tier and not is_adm:
+                            await redis_pool.refund_quota(user_id, action="dl")
+                        await credits_manager.refund_credits(reservation)
+                        await _tg_edit_text(
+                            chat_id,
+                            status_id,
+                            "❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت است.",
+                            reply_markup={"inline_keyboard": []},
+                        )
+                        return
+                    if rec and rec.path.exists():
+                        try:
+                            if s0.needs_bridge and BRIDGE_CHANNEL_ID:
+                                br = await _upload_slide_to_bridge(
+                                    s0,
+                                    result.canonical_url,
+                                    result.platform,
+                                    quality=q,
+                                    job_id=job.job_id,
+                                )
+                                if br:
+                                    await redis_pool.save_bridge_cache(cache_hash, {"items": [br]})
+                                    sent_ok, last_err = await _deliver_from_bridge(
+                                        chat_id, [br], footer, kb, message_id
+                                    )
+                                    saved_fid = str(br.get("dl_file_id") or "")
+
+                            if not sent_ok and rec.path.exists():
+                                sent_ok, _, saved_fid, last_err = await _upload_local_file_to_chat(
+                                    chat_id=chat_id,
+                                    media_type=s0.media_type,
+                                    file_path=rec.path,
+                                    caption=footer,
+                                    reply_markup=kb,
+                                    reply_to_id=message_id,
+                                    width=s0.width,
+                                    height=s0.height,
+                                    duration=s0.duration,
+                                    job_id=job.job_id,
+                                    quality_label=q_lbl,
+                                )
+                        finally:
+                            temp_store.delete_file(rec.file_id)
+                    else:
+                        last_err = last_err or "دانلود فایل روی سرور ناموفق بود."
 
             await _stop_progress_ui()
             if sent_ok:
                 job_registry.finish(job.job_id, "done")
                 await _tg_delete_msg(chat_id, status_id)
                 await redis_pool.bump_stat("downloads", 1)
+                if is_hd_tier and credit_cost > 0:
+                    await credits_manager.set_cooldown(user_id, is_admin=is_adm)
                 if saved_fid:
                     await redis_pool.save_social_media_cache(
                         cache_hash,
@@ -1288,8 +1935,9 @@ async def _handle_user_social_link(
                     )
             else:
                 job_registry.finish(job.job_id, "error")
-                if not _is_admin(user_id):
+                if not is_hd_tier and not is_adm:
                     await redis_pool.refund_quota(user_id, action="dl")
+                await credits_manager.refund_credits(reservation)
                 await _tg_edit_text(
                     chat_id,
                     status_id,
@@ -1298,7 +1946,7 @@ async def _handle_user_social_link(
                 )
             return
 
-        # ۳-ب) پست چنداسلایدی (Slideshow)
+        # ۶-ج) پست چنداسلایدی (Slideshow)
         slide_items: List[Dict[str, str]] = []
         bridge_items: List[Dict[str, Any]] = []
 
@@ -1312,7 +1960,7 @@ async def _handle_user_social_link(
                     sl,
                     fallback_page_url=result.canonical_url,
                     platform=result.platform,
-                    quality=quality,
+                    quality=q,
                     job_id=job.job_id,
                 )
                 if not rec:
@@ -1323,7 +1971,7 @@ async def _handle_user_social_link(
                         sl,
                         result.canonical_url,
                         result.platform,
-                        quality=quality,
+                        quality=q,
                         job_id=job.job_id,
                     )
                     if br:
@@ -1359,7 +2007,7 @@ async def _handle_user_social_link(
                     sl,
                     fallback_page_url=result.canonical_url,
                     platform=result.platform,
-                    quality=quality,
+                    quality=q,
                     job_id=job.job_id,
                 )
                 if rec and rec.signed_url:
@@ -1382,8 +2030,9 @@ async def _handle_user_social_link(
                 )
         else:
             job_registry.finish(job.job_id, "error")
-            if not _is_admin(user_id):
+            if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
+            await credits_manager.refund_credits(reservation)
             await _tg_edit_text(
                 chat_id,
                 status_id,
@@ -1393,30 +2042,44 @@ async def _handle_user_social_link(
 
     except DownloadCancelledError:
         await _stop_progress_ui()
-        if not _is_admin(user_id):
+        if not is_hd_tier and not is_adm:
             await redis_pool.refund_quota(user_id, action="dl")
+
+        if reservation and reservation.cost > 0 and not is_adm:
+            if job_registry.has_reached_upload(job.job_id):
+                cancel_msg = "🚫 عملیات در حین آپلود لغو شد (به دلیل مصرف ترافیک، کردیت بازگردانده نشد)."
+            else:
+                await credits_manager.refund_credits(reservation)
+                cancel_msg = "🚫 عملیات دانلود لغو شد و کردیت شما بازگردانده شد."
+        else:
+            cancel_msg = "🚫 عملیات دانلود توسط شما لغو شد."
+
         await _tg_edit_text(
             chat_id,
             status_id,
-            "🚫 عملیات دانلود توسط شما لغو شد.",
+            cancel_msg,
             reply_markup={"inline_keyboard": []},
         )
     except Exception as exc:
         await _stop_progress_ui()
         job_registry.finish(job.job_id, "error")
         log.exception("Error in _handle_user_social_link: %s", exc)
-        if not _is_admin(user_id):
+        if not is_hd_tier and not is_adm:
             await redis_pool.refund_quota(user_id, action="dl")
+        await credits_manager.refund_credits(reservation)
         await _tg_edit_text(
             chat_id,
             status_id,
             "❌ خطای غیرمنتظره در پردازش لینک رخ داد؛ لطفاً دوباره تلاش کنید.",
             reply_markup={"inline_keyboard": []},
         )
+    finally:
+        if lock_acquired:
+            await credits_manager.release_user_lock(user_id, is_admin=is_adm)
 
 
 # =========================================================
-# ۸. هندلر دستورات ادمین، پیام‌ها و دکمه‌های شیشه‌ای تلگرام
+# ۸. هندلر دستورات ادمین (/panel و...)، پیام‌ها و دکمه‌های شیشه‌ای تلگرام
 # =========================================================
 
 def _extract_hash_from_reply_markup(reply_msg: Dict[str, Any]) -> str:
@@ -1430,7 +2093,7 @@ def _extract_hash_from_reply_markup(reply_msg: Dict[str, Any]) -> str:
             if not isinstance(btn, dict):
                 continue
             cb = str(btn.get("callback_data") or "")
-            if cb.startswith(("cap:", "rec:", "hd:")):
+            if cb.startswith(("cap:", "rec:", "hd:", "q720:", "q1080:", "mp3:")):
                 return cb.split(":", 1)[1].strip()
     return ""
 
@@ -1441,6 +2104,17 @@ async def _handle_admin_command(
     parts = text.strip().split(maxsplit=1)
     cmd = parts[0].split("@", 1)[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/panel":
+        panel_txt, panel_kb = await credits_manager.render_admin_panel(tab="credits")
+        await _tg_send_text(
+            chat_id,
+            panel_txt,
+            reply_to_id=message_id,
+            reply_markup=panel_kb,
+            parse_mode="HTML",
+        )
+        return True
 
     if cmd == "/inspect":
         target = extract_social_url(arg) or (
@@ -1486,7 +2160,7 @@ async def _handle_admin_command(
         if not target:
             await _tg_send_text(
                 chat_id,
-                "فرمت صحیح:\n<code>/clearcache https://instagram.com/...</code>",
+                "فرمت صحیح:\n<code>/clearcache https://youtube.com/...</code>",
                 reply_to_id=message_id,
                 parse_mode="HTML",
             )
@@ -1494,16 +2168,13 @@ async def _handle_admin_command(
 
         canonical = normalize_social_url(target)
         h = compute_url_hash(canonical)
-        keys = [
-            f"octa:soc:dl:{h}",
-            f"octa:soc:dl:{h}:hd",
-            f"octa:soc:main:{h}",
-            f"octa:soc:main:{h}:hd",
-            f"octa:socmeta:{h}",
-            f"octa:bridge:{h}",
-            f"octa:bridge:{h}:hd",
-            f"octa:cb:{h}",
-        ]
+        suffixes = ("", ":720", ":1080", ":hd", ":mp3")
+        keys: List[str] = [f"octa:socmeta:{h}", f"octa:cb:{h}"]
+        for sfx in suffixes:
+            keys.append(f"octa:soc:dl:{h}{sfx}")
+            keys.append(f"octa:soc:main:{h}{sfx}")
+            keys.append(f"octa:bridge:{h}{sfx}")
+
         deleted = 0
         for k in keys:
             try:
@@ -1513,7 +2184,10 @@ async def _handle_admin_command(
                 pass
         await _tg_send_text(
             chat_id,
-            f"🧹 کش لینک (استاندارد + HD) پاک شد.\n🔗 <code>{html.escape(canonical)}</code>\n🆔 Hash: <code>{h}</code>\n🗑 کلیدهای حذف‌شده: <code>{deleted}</code>",
+            f"🧹 تمام کش‌های لینک (480p / 720p / 1080p / MP3) پاک شد.\n"
+            f"🔗 <code>{html.escape(canonical)}</code>\n"
+            f"🆔 Hash: <code>{h}</code>\n"
+            f"🗑 کلیدهای حذف‌شده: <code>{deleted}</code>",
             reply_to_id=message_id,
             parse_mode="HTML",
         )
@@ -1522,6 +2196,8 @@ async def _handle_admin_command(
     if cmd in ("/debug", "/status"):
         uptime_min = int((time.time() - START_TIME) // 60)
         t_stats = temp_store.stats()
+        s_cfg = await credits_manager.get_settings()
+        used_mb = await credits_manager.get_global_daily_mb_used()
         try:
             await redis_pool.ping_all()
         except Exception:
@@ -1536,8 +2212,11 @@ async def _handle_admin_command(
             f"👥 کل کاربران: <code>{users_cnt}</code>",
             f"📦 فایل‌های موقت: <code>{t_stats['active_files']}</code> ({t_stats['total_mb']} MB)",
             f"🌉 کانال پل: {'✅ فعال' if BRIDGE_CHANNEL_ID else '⚪ غیرفعال'}",
-            f"📊 آمار کل: <code>{html.escape(json.dumps(stats, ensure_ascii=False))}</code>",
-            f"🗄 وضعیت Redis: <code>{html.escape(json.dumps(r_report, ensure_ascii=False)[:1200])}</code>",
+            f"🚀 سرویس MTProto (>50MB): {'✅ آماده' if is_mtproto_ready(s_cfg) else '⚪ غیرفعال/تنظیم‌نشده'}",
+            f"📊 مصرف امروز سرور سنگین: <code>{used_mb}/{s_cfg.global_daily_mb} MB</code>",
+            f"💳 کردیت روزانه: <code>{s_cfg.daily_credits}</code> (720p={s_cfg.cost_720} | 1080p={s_cfg.cost_1080} | MP3>{s_cfg.mp3_free_max_min}m={s_cfg.cost_long_mp3})",
+            f"📈 آمار کل: <code>{html.escape(json.dumps(stats, ensure_ascii=False))}</code>",
+            f"🗄 وضعیت Redis: <code>{html.escape(json.dumps(r_report, ensure_ascii=False)[:900])}</code>",
         ]
         await _tg_send_text(chat_id, "\n".join(lines), reply_to_id=message_id, parse_mode="HTML")
         return True
@@ -1596,17 +2275,96 @@ async def _handle_admin_command(
     return False
 
 
+async def _handle_admin_panel_callback(
+    cq_id: str,
+    chat_id: int,
+    message_id: Optional[int],
+    user_id: int,
+    data: str,
+) -> None:
+    if not _is_admin(user_id):
+        await tg_api(
+            "answerCallbackQuery",
+            {"callback_query_id": cq_id, "text": "⛔ دسترسی فقط برای مدیر سیستم است.", "show_alert": True},
+        )
+        return
+
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "close":
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": "پنل بسته شد."})
+        await _tg_delete_msg(chat_id, message_id)
+        return
+
+    if action == "noop":
+        await tg_api(
+            "answerCallbackQuery",
+            {"callback_query_id": cq_id, "text": "از دکمه‌های ➖ و ➕ برای تغییر عدد استفاده کنید."},
+        )
+        return
+
+    if action == "tab":
+        tab = parts[2] if len(parts) > 2 else "credits"
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
+        txt, kb = await credits_manager.render_admin_panel(tab=tab)
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if action in ("inc", "dec") and len(parts) >= 4:
+        fname, tab = parts[2], parts[3]
+        _, toast = await credits_manager.step_numeric_setting(fname, 1 if action == "inc" else -1)
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:180]})
+        txt, kb = await credits_manager.render_admin_panel(tab=tab)
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if action == "tog" and len(parts) >= 4:
+        fname, tab = parts[2], parts[3]
+        _, toast = await credits_manager.toggle_bool_setting(fname)
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:180]})
+        txt, kb = await credits_manager.render_admin_panel(tab=tab)
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if action == "reset_ask":
+        tab = parts[2] if len(parts) > 2 else "credits"
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
+        txt, kb = await credits_manager.render_admin_panel(tab=tab, confirm_reset=True)
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if action == "reset_yes":
+        await credits_manager.reset_to_defaults()
+        await tg_api(
+            "answerCallbackQuery",
+            {"callback_query_id": cq_id, "text": "♻️ تمام تنظیمات به پیش‌فرض برگشت."},
+        )
+        txt, kb = await credits_manager.render_admin_panel(tab="credits")
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
+
+
 async def _process_callback_query(cq: Dict[str, Any]) -> None:
     cq_id = str(cq.get("id") or "")
     data = str(cq.get("data") or "")
     from_user = cq.get("from") or {}
     user_id = int(from_user.get("id") or 0)
     msg = cq.get("message") or {}
-    chat_id = int((msg.get("chat") or {}).get("id") or 0)
+    chat_obj = msg.get("chat") or {}
+    chat_id = int(chat_obj.get("id") or 0)
+    chat_type = str(chat_obj.get("type") or "private")
     reply_to_id = int(msg.get("message_id") or 0) or None
 
     if not chat_id or not data:
         await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
+        return
+
+    # ۰) پنل تنظیمات ادمین
+    if data.startswith("adm_cfg:"):
+        await _handle_admin_panel_callback(cq_id, chat_id, reply_to_id, user_id, data)
         return
 
     # ۱) دکمه لغو عملیات دانلود/آپلود
@@ -1616,12 +2374,6 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
         await tg_api(
             "answerCallbackQuery",
             {"callback_query_id": cq_id, "text": "در حال لغو عملیات..."},
-        )
-        await _tg_edit_text(
-            chat_id,
-            reply_to_id,
-            "🚫 عملیات دانلود لغو شد.",
-            reply_markup={"inline_keyboard": []},
         )
         return
 
@@ -1650,9 +2402,10 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
             )
         return
 
-    # ۳) دکمه دریافت با کیفیت بالاتر (1080p ← 720p)
-    if data.startswith("hd:"):
-        url_hash = data.split(":", 1)[1].strip()
+    # ۳) دکمه‌های کیفیت مجزا (q720: / q1080: / hd:) و فایل صوتی (mp3:)
+    if data.startswith(("q720:", "q1080:", "hd:", "mp3:")):
+        prefix, url_hash = data.split(":", 1)
+        url_hash = url_hash.strip()
         ref = await redis_pool.get_callback_ref(url_hash) or {}
         target_url = str(ref.get("url") or "")
         if not target_url:
@@ -1670,9 +2423,16 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
             )
             return
 
+        quality_map = {"q720": "720", "q1080": "1080", "hd": "hd", "mp3": "mp3"}
+        toast_map = {
+            "q720": "در حال آماده‌سازی کیفیت 720p...",
+            "q1080": "در حال آماده‌سازی کیفیت 1080p...",
+            "hd": "در حال آماده‌سازی نسخه باکیفیت...",
+            "mp3": "در حال آماده‌سازی فایل صوتی MP3...",
+        }
         await tg_api(
             "answerCallbackQuery",
-            {"callback_query_id": cq_id, "text": "در حال آماده‌سازی نسخه باکیفیت..."},
+            {"callback_query_id": cq_id, "text": toast_map.get(prefix, "در حال پردازش...")},
         )
         await _handle_user_social_link(
             chat_id=chat_id,
@@ -1680,7 +2440,8 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
             message_id=reply_to_id,
             raw_url=target_url,
             want_music_directly=False,
-            quality="hd",
+            quality=quality_map[prefix],
+            chat_type=chat_type,
         )
         return
 
@@ -1732,7 +2493,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
 
         chat = msg.get("chat") or {}
         chat_id = int(chat.get("id") or 0)
-        chat_type = str(chat.get("type") or "")
+        chat_type = str(chat.get("type") or "private")
         from_user = msg.get("from") or {}
         user_id = int(from_user.get("id") or 0)
         message_id = int(msg.get("message_id") or 0)
@@ -1747,16 +2508,28 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         except Exception:
             pass
 
-        if text.startswith("/") and _is_admin(user_id):
+        cmd_token = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+
+        if cmd_token and _is_admin(user_id):
             if await _handle_admin_command(chat_id, message_id, text, reply_msg):
                 return
 
-        if text.split()[0].split("@")[0].lower() == "/start":
+        if cmd_token in ("/credits", "/quota"):
+            cr_text = await credits_manager.format_user_credits_text(
+                user_id=user_id, is_admin=_is_admin(user_id)
+            )
+            await _tg_send_text(chat_id, cr_text, reply_to_id=message_id, parse_mode="HTML")
+            return
+
+        if cmd_token == "/start":
+            s = await credits_manager.get_settings()
             welcome = (
                 f"👋 سلام! به <b>{html.escape(BOT_USERNAME)}</b> خوش آمدید.\n\n"
-                "🔗 کافیست لینک پست، ریلز یا ویدیو از <b>اینستاگرام، یوتیوب، تیک‌تاک، X (توییتر)، پینترست، آپارات</b> و سایر شبکه‌ها را بفرستید تا با بهترین کیفیت برایتان دانلود کنم.\n\n"
-                "✨ در ویدیوهای چندکیفیتی می‌توانید با دکمه «دریافت با کیفیت بالاتر» نسخه 1080p یا 720p را نیز دریافت کنید.\n"
-                "🎵 همچنین هر زمان روی هر ویدیو یا لینکی <b>ریپلای کنید و بنویسید «آهنگ»</b>، موزیک آن را برایتان پیدا می‌کنم.\n\n"
+                "🔗 کافیست لینک پست، ریلز یا ویدیو از <b>اینستاگرام، یوتیوب، تیک‌تاک، X (توییتر)، پینترست، آپارات</b> و سایر شبکه‌ها را بفرستید.\n\n"
+                f"🎬 در ویدیوهای یوتیوب می‌توانید کیفیت‌های <b>480p (رایگان)</b>، <b>720p ({s.cost_720} کردیت)</b>، "
+                f"<b>1080p ({s.cost_1080} کردیت)</b> و <b>فایل صوتی MP3 (تا {s.mp3_free_max_min} دقیقه رایگان)</b> را دریافت کنید.\n"
+                "🔋 برای مشاهده سهمیه روزانه خود دستور /credits را بفرستید.\n"
+                "🎵 همچنین با ریپلای روی هر ویدیو و نوشتن «آهنگ»، موزیک آن را برایتان پیدا می‌کنم.\n\n"
                 f"🤖 ساخته شده توسط استودیو اکتا | ربات هوش مصنوعی ما: {html.escape(MAIN_BOT_USERNAME)}"
             )
             await _tg_send_text(chat_id, welcome, reply_to_id=message_id, parse_mode="HTML")
@@ -1793,6 +2566,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
                 raw_url=social_url,
                 want_music_directly=want_music,
                 quality="standard",
+                chat_type=chat_type,
             )
             return
 
@@ -1815,8 +2589,11 @@ class WorkerDownloadRequest(BaseModel):
     bot_tag: str = "main"
     brand_tag: str = MAIN_BOT_USERNAME
     use_bridge: bool = True
-    quality: str = "standard"  # "standard" | "hd"
+    quality: str = "standard"  # "standard" | "720" | "1080" | "hd" | "mp3"
     job_id: str = ""
+    user_id: int = 0
+    is_admin: bool = False
+    chat_type: str = "private"
     force_download_indices: List[int] = Field(default_factory=list)
 
 
@@ -1847,11 +2624,34 @@ class WorkerMusicSearchRequest(BaseModel):
     brand_tag: str = MAIN_BOT_USERNAME
 
 
+class WorkerRefundRequest(BaseModel):
+    user_id: int
+    date_str: str
+    daily_spent: int = 0
+    bonus_spent: int = 0
+
+
 def _verify_worker_secret(secret_header: Optional[str]) -> None:
     if not WORKER_API_SECRET:
         raise HTTPException(status_code=503, detail="WORKER_API_SECRET is not configured")
     if not secret_header or not hmac.compare_digest(secret_header.strip(), WORKER_API_SECRET):
         raise HTTPException(status_code=401, detail="Invalid X-Worker-Secret")
+
+
+def _reservation_to_dict(res: Optional[CreditReservation]) -> Dict[str, Any]:
+    if not res or not res.ok:
+        return {}
+    return {
+        "user_id": res.user_id,
+        "date_str": res.date_str,
+        "cost": res.cost,
+        "daily_spent": res.daily_spent,
+        "bonus_spent": res.bonus_spent,
+        "remaining_daily": res.remaining_daily,
+        "remaining_bonus": res.remaining_bonus,
+        "daily_limit": res.daily_limit,
+        "is_admin": res.is_admin,
+    }
 
 
 # =========================================================
@@ -1901,6 +2701,7 @@ async def lifespan(app: FastAPI):
         if _tg_http and not _tg_http.is_closed:
             await _tg_http.aclose()
         await close_downloader()
+        await credits_manager.close()
         if hasattr(music_engine, "close_music_engine"):
             await _maybe_await(music_engine.close_music_engine())
         if hasattr(redis_pool, "close"):
@@ -1973,17 +2774,70 @@ async def worker_status(
         except Exception:
             pass
     r_report = await _maybe_await(redis_pool.get_status_report())
+    s_cfg = await credits_manager.get_settings()
+    used_mb = await credits_manager.get_global_daily_mb_used()
     return {
         "ok": True,
         "uptime_sec": int(time.time() - START_TIME),
         "temp_store": temp_store.stats(),
         "redis": r_report,
+        "credits_settings": s_cfg.to_dict(),
+        "global_daily_mb_used": used_mb,
         "config": {
             "bridge_channel_enabled": bool(BRIDGE_CHANNEL_ID),
+            "mtproto_ready": is_mtproto_ready(s_cfg),
             "public_base_url": PUBLIC_BASE_URL,
             "max_slides": MAX_SLIDES_PER_POST,
         },
     }
+
+
+@app.get("/api/settings")
+async def worker_get_settings(
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    _verify_worker_secret(x_worker_secret)
+    s_cfg = await credits_manager.get_settings()
+    return {"ok": True, "settings": s_cfg.to_dict()}
+
+
+@app.get("/api/credits/{user_id}")
+async def worker_user_credits(
+    user_id: int,
+    is_admin: bool = Query(default=False),
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    _verify_worker_secret(x_worker_secret)
+    adm = bool(is_admin or _is_admin(user_id))
+    bal = await credits_manager.get_user_balance(user_id)
+    s_cfg = await credits_manager.get_settings()
+    text_html = await credits_manager.format_user_credits_text(user_id, is_admin=adm)
+    return {
+        "ok": True,
+        "balance": bal,
+        "settings": s_cfg.to_dict(),
+        "text_html": text_html,
+    }
+
+
+@app.post("/api/credits/refund")
+async def worker_refund_credits(
+    req: WorkerRefundRequest,
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    _verify_worker_secret(x_worker_secret)
+    if req.user_id and (req.daily_spent > 0 or req.bonus_spent > 0):
+        dummy = CreditReservation(
+            ok=True,
+            user_id=req.user_id,
+            date_str=req.date_str,
+            cost=req.daily_spent + req.bonus_spent,
+            daily_spent=req.daily_spent,
+            bonus_spent=req.bonus_spent,
+            is_admin=False,
+        )
+        await credits_manager.refund_credits(dummy)
+    return {"ok": True}
 
 
 @app.get("/api/job/{job_id}")
@@ -2019,76 +2873,220 @@ async def worker_download(
     req: WorkerDownloadRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
+    """
+    اندپوینت مرکزی برای @AIOctabot با اجرای یکپارچه:
+    - مدل کردیت ثابت (شامل کسر روی کش)، قفل فردی، Cooldown و قطع‌کن روزانه
+    - تبدیل MP3 تطبیقی یوتیوب، کارت متنی ویدیوهای بالای ۲۵ دقیقه و ارجاع >50MB به MTProto
+    """
     _verify_worker_secret(x_worker_secret)
 
-    quality = "hd" if (req.quality or "").lower() == "hd" else "standard"
-    is_hd = quality == "hd"
+    q = _normalize_quality(req.quality)
+    is_hd_tier = q in ("720", "1080", "hd")
+    is_adm = bool(req.is_admin or _is_admin(req.user_id))
+    has_uid = int(req.user_id or 0) > 0
+    settings = await credits_manager.get_settings()
+
     canonical = normalize_social_url(req.url)
     url_hash = compute_url_hash(canonical)
-    cache_hash = _cache_key_for_quality(url_hash, quality)
+    cache_hash = _cache_key_for_quality(url_hash, q)
     force_set = set(req.force_download_indices or [])
-    job_id = (req.job_id or "").strip()
+    job_id = (req.job_id or "").strip() or uuid.uuid4().hex[:12]
 
-    if job_id:
-        job_registry.create(job_id=job_id, quality_label="کیفیت بالا" if is_hd else "")
-
-    try:
-        if job_id and job_registry.is_cancelled(job_id):
-            raise DownloadCancelledError("CANCELLED_BY_USER")
-
-        # ۱) بررسی کش اختصاصی bot_tag در Redis (مجزا برای standard و hd)
-        if not force_set:
-            cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=req.bot_tag)
-            meta = await redis_pool.get_social_meta(url_hash) or {}
-            enriched_meta = {
-                **meta,
-                **extract_music_meta_fields(meta),
-                **extract_quality_meta_fields(meta, quality=quality),
+    # ۱) محدودیت‌های اختصاصی 1080p (چت خصوصی + عضویت کانال)
+    if q == "1080" and has_uid and not is_adm:
+        if settings.private_only_1080 and (req.chat_type or "private") != "private":
+            return {
+                "ok": False,
+                "url_hash": url_hash,
+                "error": f"🔒 دانلود کیفیت 1080p فقط در چت خصوصی ربات ({req.brand_tag}) امکان‌پذیر است.",
             }
-            if cached_media:
+        sub_ok, sub_err, sub_kb = await _check_force_sub_for_1080(
+            req.user_id, settings, is_admin=is_adm
+        )
+        if not sub_ok:
+            return {
+                "ok": False,
+                "url_hash": url_hash,
+                "error": sub_err,
+                "reply_markup": sub_kb,
+                "parse_mode": "HTML",
+            }
+
+    meta = await redis_pool.get_social_meta(url_hash) or {}
+    known_dur = int(meta.get("max_video_duration") or 0)
+
+    # برای MP3 اگر مدت‌زمان در متادیتا نبود، قبل از محاسبه هزینه چک می‌کنیم
+    if q == "mp3" and known_dur <= 0:
+        probe_res = await extract_social_media(canonical, quality="standard")
+        if probe_res.ok:
+            known_dur = int(probe_res.max_video_duration or 0)
+            meta = await redis_pool.get_social_meta(url_hash) or meta
+
+    if q == "mp3" and known_dur > int(settings.max_mp3_min) * 60 and not is_adm:
+        return {
+            "ok": False,
+            "url_hash": url_hash,
+            "error": f"مدت‌زمان این ویدیو بیشتر از سقف مجاز فایل صوتی ({settings.max_mp3_min} دقیقه) است.",
+        }
+
+    credit_cost = (
+        credits_manager.compute_action_cost(settings, q, duration_sec=known_dur)
+        if has_uid
+        else 0
+    )
+
+    q_label_init = (
+        "MP3"
+        if q == "mp3"
+        else ("1080p" if q == "1080" else ("720p" if q == "720" else ("کیفیت بالا" if q == "hd" else "")))
+    )
+    job_registry.create(job_id=job_id, quality_label=q_label_init)
+
+    cached_flags = await _get_cached_variant_flags(url_hash, bot_tag=req.bot_tag)
+    enriched_meta = {
+        **meta,
+        **extract_music_meta_fields(meta),
+        **extract_quality_meta_fields(meta, quality=q),
+    }
+
+    # ۲) بررسی کش اختصاصی Redis و کانال پل (آنی، ۰ بایت ترافیک Railway، ولی با کسر کردیت ثابت)
+    if not force_set:
+        cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=req.bot_tag)
+        if cached_media:
+            res_c: Optional[CreditReservation] = None
+            if credit_cost > 0:
+                res_c = await credits_manager.reserve_credits(
+                    req.user_id, credit_cost, is_admin=is_adm
+                )
+                if not res_c.ok:
+                    return {"ok": False, "url_hash": url_hash, "error": res_c.error}
+
+            await redis_pool.save_callback_ref(
+                url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
+            )
+            job_registry.finish(job_id, "done")
+            return {
+                "ok": True,
+                "mode": "redis_cache",
+                "url_hash": url_hash,
+                "cache_hash": cache_hash,
+                "canonical_url": canonical,
+                "quality": q,
+                "cached_media": cached_media,
+                "meta": enriched_meta,
+                "cached_flags": cached_flags,
+                "settings": settings.to_dict(),
+                "credits_info": _reservation_to_dict(res_c),
+            }
+
+        if req.use_bridge and BRIDGE_CHANNEL_ID and q != "mp3":
+            bridge_cached = await redis_pool.get_bridge_cache(cache_hash)
+            if bridge_cached and bridge_cached.get("items"):
+                res_b: Optional[CreditReservation] = None
+                if credit_cost > 0:
+                    res_b = await credits_manager.reserve_credits(
+                        req.user_id, credit_cost, is_admin=is_adm
+                    )
+                    if not res_b.ok:
+                        return {"ok": False, "url_hash": url_hash, "error": res_b.error}
+
                 await redis_pool.save_callback_ref(
                     url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
                 )
-                if job_id:
-                    job_registry.finish(job_id, "done")
+                job_registry.finish(job_id, "done")
                 return {
                     "ok": True,
-                    "mode": "redis_cache",
+                    "mode": "bridge_cache",
                     "url_hash": url_hash,
                     "cache_hash": cache_hash,
                     "canonical_url": canonical,
-                    "quality": quality,
-                    "cached_media": cached_media,
+                    "quality": q,
+                    "bridge": bridge_cached,
                     "meta": enriched_meta,
+                    "cached_flags": cached_flags,
+                    "settings": settings.to_dict(),
+                    "credits_info": _reservation_to_dict(res_b),
                 }
 
-            # ۲) بررسی کش کانال پل (برای فایل‌های سنگین)
-            if req.use_bridge and BRIDGE_CHANNEL_ID:
-                bridge_cached = await redis_pool.get_bridge_cache(cache_hash)
-                if bridge_cached and bridge_cached.get("items"):
-                    await redis_pool.save_callback_ref(
-                        url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
-                    )
-                    if job_id:
-                        job_registry.finish(job_id, "done")
-                    return {
-                        "ok": True,
-                        "mode": "bridge_cache",
-                        "url_hash": url_hash,
-                        "cache_hash": cache_hash,
-                        "canonical_url": canonical,
-                        "quality": quality,
-                        "bridge": bridge_cached,
-                        "meta": enriched_meta,
-                    }
+    # ۳) محافظ‌های سرور برای پردازش جدید (Cooldown + قفل فردی + رزرو اتمیک)
+    lock_acquired = False
+    reservation: Optional[CreditReservation] = None
 
-        # ۳) استخراج زنده
-        result: ExtractionResult = await extract_social_media(
-            req.url, quality=quality, job_id=job_id
+    if has_uid and credit_cost > 0:
+        cd_ok, cd_rem = await credits_manager.check_cooldown(req.user_id, is_admin=is_adm)
+        if not cd_ok:
+            return {
+                "ok": False,
+                "url_hash": url_hash,
+                "error": f"⏳ لطفاً {cd_rem} ثانیه صبر کنید و سپس درخواست بعدی را ارسال نمایید.",
+            }
+
+        lock_ok, lock_err = await credits_manager.acquire_user_lock(
+            req.user_id, job_id, is_admin=is_adm
         )
-        if not result.ok or not result.slides:
-            if job_id:
+        if not lock_ok:
+            return {"ok": False, "url_hash": url_hash, "error": lock_err}
+        lock_acquired = True
+
+        reservation = await credits_manager.reserve_credits(
+            req.user_id, credit_cost, is_admin=is_adm
+        )
+        if not reservation.ok:
+            await credits_manager.release_user_lock(req.user_id, is_admin=is_adm)
+            return {"ok": False, "url_hash": url_hash, "error": reservation.error}
+
+    try:
+        if job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
+        # ۴) مسیر اختصاصی فایل صوتی MP3 یوتیوب
+        if q == "mp3":
+            rec, title, author, dur_sec, err_mp3 = await download_youtube_mp3_to_temp(
+                raw_url=canonical,
+                known_duration=known_dur,
+                known_title=str(meta.get("title") or ""),
+                known_author=str(meta.get("author") or ""),
+                job_id=job_id,
+            )
+            if not rec or not rec.path.exists():
+                await credits_manager.refund_credits(reservation)
                 job_registry.finish(job_id, "error")
+                return {
+                    "ok": False,
+                    "url_hash": url_hash,
+                    "error": err_mp3 or "ساخت فایل صوتی MP3 ناموفق بود.",
+                }
+
+            if credit_cost > 0 and has_uid:
+                await credits_manager.set_cooldown(req.user_id, is_admin=is_adm)
+            job_registry.update(job_id, stage="uploading", percent=96.0, speed_bps=0.0)
+            return {
+                "ok": True,
+                "mode": "mp3_ready",
+                "url_hash": url_hash,
+                "cache_hash": cache_hash,
+                "canonical_url": canonical,
+                "quality": "mp3",
+                "mp3": {
+                    "temp_file_id": rec.file_id,
+                    "temp_url": rec.signed_url,
+                    "filename": rec.filename,
+                    "size_bytes": rec.size_bytes,
+                    "title": title,
+                    "author": author,
+                    "duration": dur_sec,
+                },
+                "settings": settings.to_dict(),
+                "credits_info": _reservation_to_dict(reservation),
+            }
+
+        # ۵) استخراج زنده برای ویدیو/عکس (480p / 720p / 1080p)
+        result: ExtractionResult = await extract_social_media(
+            req.url, quality=q, job_id=job_id
+        )
+        if not result.ok or (not result.slides and not result.audio_only_card):
+            await credits_manager.refund_credits(reservation)
+            job_registry.finish(job_id, "error")
             return {
                 "ok": False,
                 "url_hash": url_hash,
@@ -2099,17 +3097,95 @@ async def worker_download(
         await redis_pool.save_callback_ref(
             result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
         )
+        cached_flags = await _get_cached_variant_flags(result.url_hash, bot_tag=req.bot_tag)
+
+        # حالت کارت متنی صوتی برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p>50MB)
+        if result.audio_only_card:
+            job_registry.finish(job_id, "done")
+            return {
+                "ok": True,
+                "mode": "audio_only_card",
+                "url_hash": result.url_hash,
+                "cache_hash": cache_hash,
+                "canonical_url": result.canonical_url,
+                "platform": result.platform,
+                "title": result.title,
+                "caption": result.caption,
+                "max_video_duration": result.max_video_duration,
+                "card_text_html": build_audio_only_card_text(
+                    title=result.title,
+                    duration_sec=result.max_video_duration,
+                    est_mp3_mb=result.est_mp3_mb,
+                    can_720=result.can_720,
+                    settings=settings,
+                ),
+                "cached_flags": cached_flags,
+                "settings": settings.to_dict(),
+                **extract_quality_meta_fields(result, quality=q),
+            }
 
         out_slides: List[Dict[str, Any]] = []
         bridge_items_all: List[Dict[str, Any]] = []
 
         for sl in result.slides:
-            if job_id and job_registry.is_cancelled(job_id):
+            if job_registry.is_cancelled(job_id):
                 raise DownloadCancelledError("CANCELLED_BY_USER")
 
             sdict = sl.to_public_dict()
             if sl.too_large:
                 sdict["delivery"] = "too_large"
+                out_slides.append(sdict)
+                continue
+
+            # مسیر سرویس کمکی MTProto برای فایل‌های بالای ۴۹ مگابایت
+            if sl.needs_mtproto and is_mtproto_ready(settings):
+                est_mb = max(55, int(round((sl.size_bytes or 0) / (1024 * 1024))))
+                cap_ok, used_mb, cap_mb = await credits_manager.check_global_daily_cap(
+                    estimated_mb=est_mb, is_admin=is_adm
+                )
+                if not cap_ok:
+                    await credits_manager.refund_credits(reservation)
+                    job_registry.finish(job_id, "error")
+                    return {
+                        "ok": False,
+                        "url_hash": url_hash,
+                        "error": (
+                            f"⚠️ ظرفیت روزانه سرور فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
+                            f"• دانلود 480p، MP3 و آرشیو کش‌شده همچنان فعال است.\n"
+                            f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
+                        ),
+                    }
+
+                max_mb_cfg = (
+                    int(settings.max_1080_mb) if q == "1080" else int(settings.max_720_mb)
+                )
+                ok_mt, br_mt, err_mt = await delegate_to_mtproto_uploader(
+                    source_url=result.canonical_url,
+                    quality=q,
+                    max_mb=max_mb_cfg,
+                    bridge_channel_id=BRIDGE_CHANNEL_ID,
+                    format_selector=sl.format_selector,
+                    width=sl.width,
+                    height=sl.height,
+                    duration=sl.duration,
+                    job_id=job_id,
+                )
+                if not ok_mt or not br_mt:
+                    await credits_manager.refund_credits(reservation)
+                    job_registry.finish(job_id, "error")
+                    return {
+                        "ok": False,
+                        "url_hash": url_hash,
+                        "error": err_mt or "آپلود فایل سنگین توسط سرویس کمکی ناموفق بود.",
+                    }
+
+                await credits_manager.record_global_upload_mb(
+                    int(br_mt.get("size_bytes") or sl.size_bytes or 0)
+                )
+                bridge_items_all.append(br_mt)
+                sdict["delivery"] = "bridge"
+                sdict["bridge"] = br_mt
+                sdict["size_bytes"] = int(br_mt.get("size_bytes") or sl.size_bytes or 0)
                 out_slides.append(sdict)
                 continue
 
@@ -2128,7 +3204,7 @@ async def worker_download(
                 sl,
                 fallback_page_url=result.canonical_url,
                 platform=result.platform,
-                quality=quality,
+                quality=q,
                 job_id=job_id,
             )
             if sl.too_large or not rec:
@@ -2142,7 +3218,7 @@ async def worker_download(
                     sl,
                     result.canonical_url,
                     result.platform,
-                    quality=quality,
+                    quality=q,
                     job_id=job_id,
                 )
                 if br:
@@ -2164,8 +3240,10 @@ async def worker_download(
         ):
             await redis_pool.save_bridge_cache(cache_hash, {"items": bridge_items_all})
 
-        if job_id:
-            job_registry.update(job_id, stage="uploading", percent=96.0, speed_bps=0.0)
+        if is_hd_tier and credit_cost > 0 and has_uid:
+            await credits_manager.set_cooldown(req.user_id, is_admin=is_adm)
+
+        job_registry.update(job_id, stage="uploading", percent=96.0, speed_bps=0.0)
 
         return {
             "ok": True,
@@ -2175,21 +3253,43 @@ async def worker_download(
             "canonical_url": result.canonical_url,
             "platform": result.platform,
             "source_layer": result.source_layer,
+            "title": result.title,
             "caption": result.caption,
             "author": result.author,
             "is_slideshow": result.is_slideshow,
-            "quality": quality,
+            "quality": q,
             "slides": out_slides,
+            "cached_flags": cached_flags,
+            "settings": settings.to_dict(),
+            "credits_info": _reservation_to_dict(reservation),
             **extract_music_meta_fields(result),
-            **extract_quality_meta_fields(result, quality=quality),
+            **extract_quality_meta_fields(result, quality=q),
         }
     except DownloadCancelledError:
+        refunded = False
+        if reservation and reservation.cost > 0 and not is_adm:
+            if not job_registry.has_reached_upload(job_id):
+                await credits_manager.refund_credits(reservation)
+                refunded = True
+        msg_cancel = (
+            "عملیات دانلود لغو شد و کردیت شما بازگردانده شد."
+            if refunded
+            else (
+                "عملیات در حین آپلود لغو شد (به دلیل مصرف ترافیک، کردیت بازگردانده نشد)."
+                if (reservation and reservation.cost > 0 and not is_adm)
+                else "عملیات دانلود توسط شما لغو شد."
+            )
+        )
         return {
             "ok": False,
             "cancelled": True,
+            "refunded": refunded,
             "url_hash": url_hash,
-            "error": "عملیات دانلود توسط شما لغو شد.",
+            "error": msg_cancel,
         }
+    finally:
+        if lock_acquired:
+            await credits_manager.release_user_lock(req.user_id, is_admin=is_adm)
 
 
 @app.post("/api/prepare_temp")
@@ -2199,12 +3299,12 @@ async def worker_prepare_temp(
 ) -> Dict[str, Any]:
     _verify_worker_secret(x_worker_secret)
 
-    quality = "hd" if (req.quality or "").lower() == "hd" else "standard"
+    q = _normalize_quality(req.quality)
     job_id = (req.job_id or "").strip()
 
     try:
         result: ExtractionResult = await extract_social_media(
-            req.url, quality=quality, job_id=job_id
+            req.url, quality=q, job_id=job_id
         )
         if not result.ok or not result.slides:
             return {"ok": False, "error": result.error or "خطا در استخراج لینک برای آماده‌سازی فایل موقت."}
@@ -2219,7 +3319,7 @@ async def worker_prepare_temp(
                 sl,
                 fallback_page_url=result.canonical_url,
                 platform=result.platform,
-                quality=quality,
+                quality=q,
                 job_id=job_id,
             )
             if sl.too_large or not rec:
@@ -2233,7 +3333,7 @@ async def worker_prepare_temp(
                     sl,
                     result.canonical_url,
                     result.platform,
-                    quality=quality,
+                    quality=q,
                     job_id=job_id,
                 )
                 if br:
