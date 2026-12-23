@@ -6,9 +6,9 @@
 - ریست روزانه ساعت ۰۰:۰۰ به وقت رسمی تهران (UTC+03:30)
 - اشتراک کامل کردیت و تنظیمات بین @octadownloaderbot و @AIOctabot از طریق Upstash Redis
 - کش محلی ۶۰ ثانیه‌ای در رم (بدون فشار به Redis و بدون افت سرعت)
-- ذخیره هم‌زمان تنظیمات روی تمام اکانت‌های سالم Upstash (ضدریست در زمان Failover)
-- محدوده‌های امن سخت‌کدشده (Hard Guardrails) برای حفاظت از دیسک ۱ گیگابایتی و اعتبار ۵ دلاری Railway
-- تراکنش اتمیک کسر/رزرو کردیت، قفل هم‌زمانی فردی، Cooldown و قطع‌کن سراسری روزانه
+- کشف دقیق و همگام‌سازی خودکار روی تمام اکانت‌های Upstash (اکانت Core + استخر EXTRA_REDIS_ACCOUNTS)
+- قفل هم‌زمانی فردی هم برای دانلودهای باکیفیت (HD) و هم برای دانلودهای رایگان (ضداسپم صف سرور)
+- محدوده‌های امن سخت‌کدشده (Hard Guardrails) برای حفاظت از دیسک ۱ گیگابایتی و اعتبار Railway
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from config import CORE_REDIS_ACCOUNT, EXTRA_REDIS_ACCOUNTS
 from redis_pool import redis_pool
 
 log = logging.getLogger("octa.credits")
@@ -35,7 +37,8 @@ TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 CONFIG_REDIS_KEY = "octa:config:credits"
 CONFIG_CACHE_TTL_SEC = 60.0
 DAILY_KEY_EXPIRE_SEC = 48 * 3600
-USER_LOCK_TTL_SEC = 600
+USER_LOCK_TTL_SEC = 360          # ۶ دقیقه (پوشش کامل jobهای سنگین بدون قفل ۱۰ دقیقه‌ای پس از کرش)
+GENERAL_LOCK_TTL_SEC = 240       # ۴ دقیقه برای دانلودهای عادی (480p / MP3 رایگان)
 
 
 # =========================================================
@@ -57,6 +60,10 @@ def _env_bool(name: str, default: bool) -> bool:
     if not raw:
         return default
     return raw in ("1", "true", "yes", "on")
+
+
+def _has_force_sub_channel() -> bool:
+    return bool(os.getenv("FORCE_SUB_CHANNEL_ID", "").strip())
 
 
 @dataclass
@@ -122,7 +129,7 @@ def build_default_settings() -> CreditSettings:
         "cooldown_sec": _env_int("HD_COOLDOWN_SECONDS", 120),
         "mtproto_enabled": _env_bool("MTPROTO_UPLOADER_ENABLED", True),
         "private_only_1080": _env_bool("PRIVATE_ONLY_1080", True),
-        "force_sub_1080": bool(os.getenv("FORCE_SUB_CHANNEL_ID", "").strip()),
+        "force_sub_1080": _has_force_sub_channel(),
     }
     return sanitize_settings(raw)
 
@@ -157,13 +164,15 @@ def sanitize_settings(data: Dict[str, Any]) -> CreditSettings:
 
 
 # =========================================================
-# ۲. لایه ارتباط ایمن و خودکفا با تمام اکانت‌های Upstash Redis
+# ۲. لایه ارتباط ایمن و همگام با تمام اکانت‌های Upstash Redis
 # =========================================================
 
 def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
     """
-    کشف خودکار تمام اکانت‌های Upstash REST از redis_pool و متغیرهای محیطی
-    (بدون وابستگی شکننده به متدهای خصوصی redis_pool.py).
+    کشف دقیق تمام اکانت‌های Upstash REST به‌ترتیب اولویت:
+    ۱) اکانت Core و استخر EXTRA_REDIS_ACCOUNTS از config.py (دقیقاً منطبق با redis_pool.py)
+    ۲) نودهای زنده داخل شیء redis_pool (_core و _pool)
+    ۳) متغیرهای محیطی استاندارد و UPSTASH_EXTRA_REDIS
     """
     found: List[Tuple[str, str]] = []
     seen_urls = set()
@@ -175,45 +184,31 @@ def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
             seen_urls.add(u)
             found.append((u, t))
 
-    # ۱) استخراج از شیء redis_pool در صورت وجود لیست اکانت‌ها
-    for attr in ("accounts", "_accounts", "nodes", "_nodes", "clients", "_clients"):
-        items = getattr(redis_pool, attr, None)
-        if isinstance(items, (list, tuple)):
-            for item in items:
-                if isinstance(item, dict):
-                    _add(
-                        item.get("url") or item.get("rest_url"),
-                        item.get("token") or item.get("rest_token"),
-                    )
-                else:
-                    _add(
-                        getattr(item, "url", None) or getattr(item, "rest_url", None),
-                        getattr(item, "token", None) or getattr(item, "rest_token", None),
-                    )
+    # ۱) مستقیم از config.py (Core اول، سپس اکانت‌های اضافه)
+    if CORE_REDIS_ACCOUNT:
+        _add(CORE_REDIS_ACCOUNT.url, CORE_REDIS_ACCOUNT.token)
+    for acc in EXTRA_REDIS_ACCOUNTS:
+        _add(acc.url, acc.token)
 
-    # ۲) استخراج از متغیرهای محیطی استاندارد
+    # ۲) بررسی نودهای زنده در redis_pool (_core و _pool)
+    core_node = getattr(redis_pool, "_core", None)
+    if core_node and getattr(core_node, "account", None):
+        _add(core_node.account.url, core_node.account.token)
+    for node in getattr(redis_pool, "_pool", None) or ():
+        acc = getattr(node, "account", None)
+        if acc:
+            _add(acc.url, acc.token)
+
+    # ۳) پشتیبان از متغیرهای محیطی
     _add(os.getenv("UPSTASH_REDIS_REST_URL"), os.getenv("UPSTASH_REDIS_REST_TOKEN"))
-    for i in range(1, 11):
+    raw_extra = os.getenv("UPSTASH_EXTRA_REDIS", "").strip()
+    if raw_extra:
+        for entry in re.split(r"[,;\n]+", raw_extra):
+            if "|" in entry:
+                u, t = entry.split("|", 1)
+                _add(u, t)
+    for i in range(2, 11):
         _add(os.getenv(f"UPSTASH_REDIS_REST_URL_{i}"), os.getenv(f"UPSTASH_REDIS_REST_TOKEN_{i}"))
-        _add(os.getenv(f"UPSTASH_URL_{i}"), os.getenv(f"UPSTASH_TOKEN_{i}"))
-
-    # ۳) پشتیبانی از لیست JSON یا جداشده با ویرگول در متغیر UPSTASH_REDIS_ACCOUNTS
-    raw_multi = os.getenv("UPSTASH_REDIS_ACCOUNTS", "").strip()
-    if raw_multi:
-        try:
-            parsed = json.loads(raw_multi)
-            if isinstance(parsed, list):
-                for entry in parsed:
-                    if isinstance(entry, dict):
-                        _add(
-                            entry.get("url") or entry.get("rest_url"),
-                            entry.get("token") or entry.get("rest_token"),
-                        )
-        except Exception:
-            for chunk in raw_multi.split(","):
-                if "|" in chunk:
-                    u, t = chunk.split("|", 1)
-                    _add(u, t)
 
     return found
 
@@ -251,6 +246,7 @@ class CreditsManager:
         self._mem_daily: Dict[str, int] = {}
         self._mem_global_mb: Dict[str, int] = {}
         self._mem_locks: Dict[int, Tuple[str, float]] = {}
+        self._mem_gen_locks: Dict[int, Tuple[str, float]] = {}
         self._mem_cooldowns: Dict[int, float] = {}
 
     def _get_http(self) -> httpx.AsyncClient:
@@ -434,7 +430,12 @@ class CreditsManager:
         label, _ = BOOL_FIELD_SPECS[field_name]
         cur = await self.get_settings(force_refresh=True)
         d = cur.to_dict()
-        d[field_name] = not bool(d[field_name])
+        next_val = not bool(d[field_name])
+
+        if field_name == "force_sub_1080" and next_val and not _has_force_sub_channel():
+            return cur, "⚠️ ابتدا متغیر FORCE_SUB_CHANNEL_ID را در Railway تنظیم کنید."
+
+        d[field_name] = next_val
         saved, _ = await self.save_settings(sanitize_settings(d))
         state_fa = "روشن ✅" if getattr(saved, field_name) else "خاموش ⚪"
         return saved, f"{label}: {state_fa}"
@@ -534,7 +535,6 @@ class CreditsManager:
 
         ok_inc, new_used_raw = await self._redis_cmd(["INCRBY", daily_key, int(cost)])
         if not ok_inc:
-            # حالت پشتیبان حافظه محلی در صورت قطعی Redis
             cur_mem = int(self._mem_daily.get(daily_key, 0))
             if cur_mem + cost > daily_limit:
                 return CreditReservation(
@@ -564,7 +564,6 @@ class CreditsManager:
         new_used = int(new_used_raw or 0)
         await self._redis_cmd(["EXPIRE", daily_key, DAILY_KEY_EXPIRE_SEC])
 
-        # کل هزینه در سهمیه روزانه جا شد
         if new_used <= daily_limit:
             ok_b, raw_b = await self._redis_cmd(["GET", bonus_key])
             rem_bonus = max(0, int(raw_b or 0)) if ok_b else 0
@@ -580,7 +579,6 @@ class CreditsManager:
                 daily_limit=daily_limit,
             )
 
-        # بخشی یا کل هزینه از سهمیه روزانه سرریز شده؛ بررسی کردیت هدیه (Bonus)
         overflow = min(cost, new_used - daily_limit)
         daily_part = cost - overflow
         await self._redis_cmd(["DECRBY", daily_key, overflow])
@@ -601,7 +599,6 @@ class CreditsManager:
                 daily_limit=daily_limit,
             )
 
-        # کمبود موجودی: بازگرداندن اتمیک همه مقادیر
         if ok_bd:
             await self._redis_cmd(["INCRBY", bonus_key, overflow])
         if daily_part > 0:
@@ -642,13 +639,13 @@ class CreditsManager:
             await self._redis_cmd(["INCRBY", bonus_key, int(reservation.bonus_spent)])
 
     # ---------------------------------------------------------
-    # قفل هم‌زمانی فردی، Cooldown و قطع‌کن سراسری ترافیک (Global Daily Cap)
+    # قفل هم‌زمانی فردی (HD و دانلود رایگان)، Cooldown و قطع‌کن سراسری ترافیک
     # ---------------------------------------------------------
 
     async def acquire_user_lock(
         self, user_id: int, job_id: str, is_admin: bool = False
     ) -> Tuple[bool, str]:
-        if is_admin:
+        if is_admin or not user_id:
             return True, ""
         lock_key = f"octa:hd_lock:{user_id}"
         ok, res = await self._redis_cmd(
@@ -659,7 +656,6 @@ class CreditsManager:
                 return True, ""
             return False, "⏳ شما هم‌اکنون یک دانلود باکیفیت در حال اجرا دارید. لطفاً تا پایان آن صبر کنید یا ابتدا آن را لغو نمایید."
 
-        # Fallback حافظه محلی
         now = time.time()
         existing = self._mem_locks.get(user_id)
         if existing and existing[1] > now:
@@ -668,13 +664,41 @@ class CreditsManager:
         return True, ""
 
     async def release_user_lock(self, user_id: int, is_admin: bool = False) -> None:
-        if is_admin:
+        if is_admin or not user_id:
             return
         self._mem_locks.pop(user_id, None)
         await self._redis_cmd(["DEL", f"octa:hd_lock:{user_id}"])
 
+    async def acquire_general_lock(
+        self, user_id: int, job_id: str, is_admin: bool = False
+    ) -> Tuple[bool, str]:
+        """قفل ضداسپم برای دانلودهای رایگان (480p و MP3 زیر ۲۰ دقیقه) جهت جلوگیری از اشغال صف سرور."""
+        if is_admin or not user_id:
+            return True, ""
+        lock_key = f"octa:dl_lock:{user_id}"
+        ok, res = await self._redis_cmd(
+            ["SET", lock_key, job_id or "active", "NX", "EX", GENERAL_LOCK_TTL_SEC]
+        )
+        if ok:
+            if res == "OK":
+                return True, ""
+            return False, "⏳ یک لینک دیگر برای شما در حال دانلود است؛ لطفاً چند لحظه تا پایان آن صبر کنید."
+
+        now = time.time()
+        existing = self._mem_gen_locks.get(user_id)
+        if existing and existing[1] > now:
+            return False, "⏳ یک لینک دیگر برای شما در حال دانلود است؛ لطفاً چند لحظه تا پایان آن صبر کنید."
+        self._mem_gen_locks[user_id] = (job_id or "active", now + GENERAL_LOCK_TTL_SEC)
+        return True, ""
+
+    async def release_general_lock(self, user_id: int, is_admin: bool = False) -> None:
+        if is_admin or not user_id:
+            return
+        self._mem_gen_locks.pop(user_id, None)
+        await self._redis_cmd(["DEL", f"octa:dl_lock:{user_id}"])
+
     async def check_cooldown(self, user_id: int, is_admin: bool = False) -> Tuple[bool, int]:
-        if is_admin:
+        if is_admin or not user_id:
             return True, 0
         settings = await self.get_settings()
         if settings.cooldown_sec <= 0:
@@ -693,7 +717,7 @@ class CreditsManager:
         return (rem <= 0), max(0, rem)
 
     async def set_cooldown(self, user_id: int, is_admin: bool = False) -> None:
-        if is_admin:
+        if is_admin or not user_id:
             return
         settings = await self.get_settings()
         if settings.cooldown_sec <= 0:
@@ -815,7 +839,6 @@ class CreditsManager:
             ]
         ]
 
-        # دکمه‌های پله‌ای ➖ و ➕ برای فیلدهای عددی تب فعال
         for fname, (label, _, _, _, unit, ftab) in NUMERIC_FIELD_SPECS.items():
             if ftab != tab_norm:
                 continue
@@ -828,11 +851,13 @@ class CreditsManager:
                 ]
             )
 
-        # دکمه‌های خاموش/روشن برای تب حفاظت سرور
         if tab_norm == "guard":
             for fname, (label, _) in BOOL_FIELD_SPECS.items():
                 is_on = bool(getattr(s, fname))
-                icon = "✅ روشن" if is_on else "⚪ خاموش"
+                if fname == "force_sub_1080" and not _has_force_sub_channel():
+                    icon = "⚪ بدون کانال"
+                else:
+                    icon = "✅ روشن" if is_on else "⚪ خاموش"
                 rows.append(
                     [
                         {
