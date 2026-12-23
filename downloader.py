@@ -1,13 +1,15 @@
 """
 موتور مرکزی استخراج، دانلود چندلایه، مدیریت پیشرفت زنده (Live Progress + Cancel)،
-انتخاب هوشمند کیفیت (480p پیش‌فرض + 1080p/720p درخواستی) و تشخیص موزیک (On-Demand).
+انتخاب هوشمند کیفیت (480p پیش‌فرض + 720p + 1080p + MP3 تطبیقی یوتیوب)،
+اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص موزیک (On-Demand).
 
-نسخه کامل ارتقایافته:
-1. استخراج مطمئن کپشن ریلزها و پست‌های اینستاگرام (Embed + Page SJS + og:description + Mirrors + GraphQL)
-2. کیفیت پیش‌فرض هوشمند 480p برای یوتیوب و ویدیوهای چندکیفیتی + دکمه «کیفیت بالاتر» (1080p → 720p زیر 50MB)
-3. موتور Live Progress و Cancel آنی برای دانلود (yt-dlp / httpx)، ادغام (ffmpeg) و آپلود به تلگرام
-4. معماری درخواستی هوشمند ۳حالته موزیک (official / detect / none) با سقف ۹۰ ثانیه
-5. پشتیبانی کامل Deno/EJS، چرخش پروفایل‌های یوتیوب و لینک‌های موقت امضاشده
+نسخه کامل ارتقایافته (گام ۲ از ۵):
+1. رفع باگ تشخیص رزولوشن 1080p و 720p برای ویدیوهای سینمایی عریض (1920x800) و عمودی (1080x1920)
+2. اولویت‌دهی هوشمند به H.264 و 30fps (بهینه‌سازی ۴۰ تا ۶۰ درصدی ترافیک Railway)
+3. خواندن زنده تمام سقف‌های حجم و مدت‌زمان از credits_manager (پنل /panel)
+4. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
+5. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با همگام‌سازی پیشرفت زنده و Cancel
+6. ثبت reached_upload_stage برای اجرای دقیق قانون دو مرحله‌ای بازگشت کردیت هنگام لغو
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import html
 import json
 import logging
 import mimetypes
+import os
 import re
 import shutil
 import tempfile
@@ -27,7 +30,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiofiles
@@ -56,13 +59,47 @@ from config import (
     TEMP_URL_TTL_SECONDS,
     YT_COOKIES_B64,
 )
+from credits_manager import CreditSettings, credits_manager
 from redis_pool import compute_url_hash, normalize_social_url, redis_pool
 
 log = logging.getLogger("octa.downloader")
 
 
 # =========================================================
-# ۱. استثنای لغو عملیات، مدیریت Jobهای زنده و کارت پیشرفت مدرن
+# ۱. تنظیمات سرویس کمکی MTProto و سقف‌های ایمن
+# =========================================================
+
+# سقف مدت‌زمان (ثانیه) برای نمایش دکمه «تشخیص موزیک» روی ویدیوهای غیر-یوتیوب
+SMART_MUSIC_MAX_DURATION_SEC = 90
+# حاشیه امن ۱ مگابایت کمتر از سقف ۵۰ مگابایت Bot API معمولی تلگرام
+SAFE_VIDEO_BUDGET_BYTES = max(10 * 1024 * 1024, MAX_UPLOAD_VIDEO_BYTES - (1 * 1024 * 1024))
+
+
+def _mtproto_url() -> str:
+    return os.getenv("MTPROTO_UPLOADER_URL", "").strip().rstrip("/")
+
+
+def _mtproto_secret() -> str:
+    return os.getenv("MTPROTO_UPLOADER_SECRET", "").strip()
+
+
+def _bridge_channel_id_env() -> int:
+    raw = os.getenv("BRIDGE_CHANNEL_ID", "").strip()
+    try:
+        return int(raw) if raw else 0
+    except ValueError:
+        return 0
+
+
+def is_mtproto_ready(settings: Optional[CreditSettings] = None) -> bool:
+    """بررسی فعال بودن تنظیمات و زیرساخت سرویس کمکی آپلود فایل‌های بالای ۵۰ مگابایت."""
+    if settings is not None and not settings.mtproto_enabled:
+        return False
+    return bool(_mtproto_url() and _mtproto_secret() and _bridge_channel_id_env())
+
+
+# =========================================================
+# ۲. استثنای لغو عملیات، مدیریت Jobهای زنده و کارت پیشرفت مدرن
 # =========================================================
 
 class DownloadCancelledError(Exception):
@@ -80,6 +117,7 @@ class DownloadJob:
     quality_label: str = ""
     detail: str = ""
     cancelled: bool = False
+    reached_upload_stage: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -94,6 +132,7 @@ class DownloadJob:
             "quality_label": self.quality_label,
             "detail": self.detail,
             "cancelled": self.cancelled,
+            "reached_upload_stage": self.reached_upload_stage,
             "updated_at": self.updated_at,
         }
 
@@ -136,8 +175,16 @@ class JobRegistry:
         for k, v in kwargs.items():
             if hasattr(job, k) and v is not None:
                 setattr(job, k, v)
+        if kwargs.get("stage") == "uploading":
+            job.reached_upload_stage = True
         job.updated_at = time.time()
         return job
+
+    def has_reached_upload(self, job_id: Optional[str]) -> bool:
+        if not job_id:
+            return False
+        job = self._jobs.get(job_id.strip())
+        return bool(job and job.reached_upload_stage)
 
     def cancel(self, job_id: str) -> bool:
         if not job_id:
@@ -231,15 +278,23 @@ def format_progress_card(job_data: Dict[str, Any]) -> str:
         )
 
     if stage == "merging":
-        return (
-            f"⚙️ در حال پردازش و ادغام کیفیت{q_tag}...\n"
-            f"{bar} {pct_int}%"
+        is_mp3 = "mp3" in q_label.lower()
+        hdr = (
+            f"🎧 در حال تبدیل به فایل صوتی MP3{q_tag}..."
+            if is_mp3
+            else f"⚙️ در حال پردازش و ادغام کیفیت{q_tag}..."
         )
+        return f"{hdr}\n{bar} {pct_int}%"
 
     if stage == "uploading":
         header = f"☁️ در حال آپلود به تلگرام{q_tag}..."
     else:
-        header = f"📥 در حال دانلود ویدیو{q_tag}..."
+        is_mp3 = "mp3" in q_label.lower()
+        header = (
+            f"🎧 در حال دریافت صدای ویدیو{q_tag}..."
+            if is_mp3
+            else f"📥 در حال دانلود ویدیو{q_tag}..."
+        )
 
     lines = [header, f"{bar} {pct_int}%"]
 
@@ -334,13 +389,8 @@ class ProgressFileReader:
 
 
 # =========================================================
-# ۲. الگوهای تشخیص لینک، تنظیمات شبکه و آستانه هوشمند موزیک
+# ۳. الگوهای تشخیص لینک، تنظیمات شبکه و آستانه هوشمند موزیک
 # =========================================================
-
-# سقف مدت‌زمان (ثانیه) برای نمایش دکمه «تشخیص موزیک» روی ویدیوهای Original Audio
-SMART_MUSIC_MAX_DURATION_SEC = 90
-# حاشیه امن ۱ مگابایت کمتر از سقف ۵۰ مگابایت تلگرام برای سربار کانتینر mp4
-SAFE_VIDEO_BUDGET_BYTES = max(10 * 1024 * 1024, MAX_UPLOAD_VIDEO_BYTES - (1 * 1024 * 1024))
 
 SOCIAL_URL_RE = re.compile(
     r"(https?://(?:www\.|m\.|mobile\.|vt\.|vm\.|d\.)?"
@@ -450,7 +500,7 @@ def _compute_max_video_duration(slides: List["MediaSlide"]) -> int:
 
 
 # =========================================================
-# ۳. مدل‌های داده (ساختار اسلاید، کیفیت، خروجی استخراج و موزیک)
+# ۴. مدل‌های داده (ساختار اسلاید، کیفیت، خروجی استخراج و موزیک)
 # =========================================================
 
 @dataclass
@@ -466,12 +516,14 @@ class MediaSlide:
     headers: Dict[str, str] = field(default_factory=dict)
     telegram_direct_safe: bool = False
     needs_bridge: bool = False
+    needs_mtproto: bool = False
     too_large: bool = False
     temp_file_id: str = ""
     temp_url: str = ""
     local_path: str = ""
     format_selector: str = ""
     quality_height: int = 0
+    fps: float = 0.0
 
     def to_public_dict(self) -> Dict[str, Any]:
         return {
@@ -485,10 +537,12 @@ class MediaSlide:
             "thumb_url": self.thumb_url,
             "telegram_direct_safe": self.telegram_direct_safe,
             "needs_bridge": self.needs_bridge,
+            "needs_mtproto": self.needs_mtproto,
             "too_large": self.too_large,
             "temp_file_id": self.temp_file_id,
             "temp_url": self.temp_url,
             "quality_height": self.quality_height,
+            "fps": self.fps,
         }
 
 
@@ -501,6 +555,7 @@ class ExtractionResult:
     platform: str
     source_layer: str = ""
     slides: List[MediaSlide] = field(default_factory=list)
+    title: str = ""
     caption: str = ""
     author: str = ""
     music_artist: str = ""
@@ -509,11 +564,20 @@ class ExtractionResult:
     has_music: bool = False
     max_video_duration: int = 0
     music_button_mode: str = "none"  # "official" | "detect" | "none"
-    quality_mode: str = "standard"  # "standard" | "hd"
+    quality_mode: str = "standard"  # "standard" | "720" | "1080" | "mp3" | "hd"
     current_height: int = 0
     max_available_height: int = 0
     has_higher_quality: bool = False
     hd_target_height: int = 0
+    audio_only_card: bool = False
+    can_720: bool = False
+    can_1080: bool = False
+    can_mp3: bool = False
+    est_720_mb: int = 0
+    est_1080_mb: int = 0
+    est_mp3_mb: int = 0
+    needs_mtproto_720: bool = False
+    needs_mtproto_1080: bool = False
     is_slideshow: bool = False
     error: str = ""
     tried_layers: List[str] = field(default_factory=list)
@@ -527,6 +591,7 @@ class ExtractionResult:
             "platform": self.platform,
             "source_layer": self.source_layer,
             "slides": [s.to_public_dict() for s in self.slides],
+            "title": self.title,
             "caption": self.caption,
             "author": self.author,
             "music_artist": self.music_artist,
@@ -540,6 +605,15 @@ class ExtractionResult:
             "max_available_height": self.max_available_height,
             "has_higher_quality": self.has_higher_quality,
             "hd_target_height": self.hd_target_height,
+            "audio_only_card": self.audio_only_card,
+            "can_720": self.can_720,
+            "can_1080": self.can_1080,
+            "can_mp3": self.can_mp3,
+            "est_720_mb": self.est_720_mb,
+            "est_1080_mb": self.est_1080_mb,
+            "est_mp3_mb": self.est_mp3_mb,
+            "needs_mtproto_720": self.needs_mtproto_720,
+            "needs_mtproto_1080": self.needs_mtproto_1080,
             "is_slideshow": self.is_slideshow,
             "error": self.error,
             "tried_layers": self.tried_layers,
@@ -567,7 +641,7 @@ class RecognizedTrack:
 
 
 # =========================================================
-# ۴. مدیریت فایل‌های موقت و لینک‌های امضاشده (HMAC Temp URL)
+# ۵. مدیریت فایل‌های موقت و لینک‌های امضاشده (HMAC Temp URL)
 # =========================================================
 
 @dataclass
@@ -723,12 +797,15 @@ temp_store = TempMediaStore(
 
 
 # =========================================================
-# ۵. توابع کمکی شبکه، تشخیص لینک، پلتفرم، کوکی و پاکسازی کپشن
+# ۶. توابع کمکی شبکه، تشخیص لینک، پلتفرم، کوکی و پاکسازی کپشن
 # =========================================================
 
 _heavy_semaphore = asyncio.Semaphore(MAX_CONCURRENT_HEAVY_JOBS)
+_long_audio_semaphore = asyncio.Semaphore(1)
 _http_client: Optional[httpx.AsyncClient] = None
 _http_loop_id: Optional[int] = None
+_mtproto_http: Optional[httpx.AsyncClient] = None
+_mtproto_loop_id: Optional[int] = None
 _groq_key_index = 0
 
 
@@ -750,15 +827,32 @@ def _get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
+def _get_mtproto_http() -> httpx.AsyncClient:
+    """کلاینت مستقل بدون پراکسی برای ارتباط مستقیم با میکروسرویس کمکی MTProto روی Railway."""
+    global _mtproto_http, _mtproto_loop_id
+    loop_id = id(asyncio.get_running_loop())
+    if _mtproto_http is None or _mtproto_http.is_closed or _mtproto_loop_id != loop_id:
+        _mtproto_http = httpx.AsyncClient(
+            http2=False,
+            timeout=httpx.Timeout(320.0, connect=15.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=6),
+        )
+        _mtproto_loop_id = loop_id
+    return _mtproto_http
+
+
 async def close_downloader() -> None:
-    global _http_client, _http_loop_id
-    if _http_client and not _http_client.is_closed:
-        try:
-            await _http_client.aclose()
-        except Exception:
-            pass
+    global _http_client, _http_loop_id, _mtproto_http, _mtproto_loop_id
+    for cli in (_http_client, _mtproto_http):
+        if cli and not cli.is_closed:
+            try:
+                await cli.aclose()
+            except Exception:
+                pass
     _http_client = None
     _http_loop_id = None
+    _mtproto_http = None
+    _mtproto_loop_id = None
 
 
 def extract_social_url(text: str) -> Optional[str]:
@@ -871,10 +965,14 @@ def _is_telegram_friendly_url(url: str, headers: Dict[str, str]) -> bool:
 
 
 # =========================================================
-# ۶. سنجش حجم فایل بدون دانلود (Probe) و اعمال شرط حجم
+# ۷. سنجش حجم فایل بدون دانلود (Probe) و اعمال شرط حجم/MTProto
 # =========================================================
 
-async def _probe_slide_size(slide: MediaSlide) -> MediaSlide:
+async def _probe_slide_size(
+    slide: MediaSlide,
+    max_video_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
+    allow_mtproto: bool = False,
+) -> MediaSlide:
     client = _get_http_client()
     req_headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
 
@@ -928,35 +1026,58 @@ async def _probe_slide_size(slide: MediaSlide) -> MediaSlide:
     upload_limit = (
         MAX_UPLOAD_PHOTO_BYTES
         if slide.media_type == "photo"
-        else MAX_UPLOAD_VIDEO_BYTES
+        else max(MAX_UPLOAD_VIDEO_BYTES, max_video_bytes)
     )
 
     if slide.size_bytes > upload_limit:
         slide.too_large = True
         slide.telegram_direct_safe = False
         slide.needs_bridge = False
+        slide.needs_mtproto = False
+    elif slide.media_type == "video" and slide.size_bytes > SAFE_VIDEO_BUDGET_BYTES:
+        if allow_mtproto:
+            slide.too_large = False
+            slide.telegram_direct_safe = False
+            slide.needs_bridge = True
+            slide.needs_mtproto = True
+        else:
+            slide.too_large = True
+            slide.telegram_direct_safe = False
+            slide.needs_bridge = False
+            slide.needs_mtproto = False
     elif slide.size_bytes > url_limit:
         slide.telegram_direct_safe = False
         slide.needs_bridge = True
+        slide.needs_mtproto = False
     else:
         slide.needs_bridge = False
+        slide.needs_mtproto = False
         slide.telegram_direct_safe = _is_telegram_friendly_url(slide.direct_url, slide.headers)
 
     return slide
 
 
-async def _probe_all_slides(slides: List[MediaSlide]) -> List[MediaSlide]:
+async def _probe_all_slides(
+    slides: List[MediaSlide],
+    max_video_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
+    allow_mtproto: bool = False,
+) -> List[MediaSlide]:
     if not slides:
         return []
     capped = slides[:MAX_SLIDES_PER_POST]
-    results = await asyncio.gather(*(_probe_slide_size(s) for s in capped))
+    results = await asyncio.gather(
+        *(
+            _probe_slide_size(s, max_video_bytes=max_video_bytes, allow_mtproto=allow_mtproto)
+            for s in capped
+        )
+    )
     for i, slide in enumerate(results):
         slide.index = i
     return list(results)
 
 
 # =========================================================
-# ۷. لایه‌های استخراج اینستاگرام (با تقویت ویژه استخراج کپشن ریلزها)
+# ۸. لایه‌های استخراج اینستاگرام (با تقویت ویژه استخراج کپشن ریلزها)
 # =========================================================
 
 def _extract_ig_shortcode(url: str) -> Optional[str]:
@@ -1367,7 +1488,7 @@ async def _extract_instagram_graphql(
 
 
 def _extract_embed_html_caption(body: str) -> str:
-    """استخراج کپشن از ساختار HTML صفحه embed/captioned اینستاگرام (پشتیبانی از ریلزها)."""
+    """استخراج کپشن از ساختار HTML صفحه embed/captioned اینستاگرام."""
     caption = ""
     for pat in (
         r'<div[^>]+class="[^"]*Caption[^"]*"[^>]*>(.*?)<div[^>]+class="[^"]*CaptionComments',
@@ -1809,10 +1930,7 @@ async def _enrich_instagram_caption_and_meta(
     url_hash: str,
     result: ExtractionResult,
 ) -> ExtractionResult:
-    """
-    اگر رسانه (مثلاً ریلز از kkinstagram) گرفته شده ولی کپشن یا متادیتای موزیک خالی است،
-    به‌صورت موازی و سریع (حداکثر ۵ ثانیه) از ig_page_sjs، GraphQL و میرورهای HTML کپشن را تکمیل می‌کند.
-    """
+    """تکمیل سریع و موازی کپشن ریلزها در صورتی که رسانه گرفته شده ولی کپشن خالی است."""
     if result.caption and (result.has_music or result.max_video_duration > 0):
         return result
 
@@ -1858,7 +1976,6 @@ async def _enrich_instagram_caption_and_meta(
         return result
 
     extra_caption = ""
-    # ۱) بررسی نتیجه ig_page_sjs
     if len(done) >= 1 and isinstance(done[0], tuple):
         sjs_res, sjs_cap = done[0]
         if sjs_cap and not extra_caption:
@@ -1866,11 +1983,9 @@ async def _enrich_instagram_caption_and_meta(
         if isinstance(sjs_res, ExtractionResult):
             result = _merge_best_result(result, sjs_res, extra_caption) or result
 
-    # ۲) بررسی نتیجه GraphQL
     if len(done) >= 2 and isinstance(done[1], ExtractionResult):
         result = _merge_best_result(result, done[1], extra_caption) or result
 
-    # ۳) بررسی کپشن میرورهای HTML
     for item in done[2:]:
         if isinstance(item, str) and item.strip() and not result.caption:
             result.caption = item.strip()
@@ -1883,7 +1998,7 @@ async def _enrich_instagram_caption_and_meta(
 
 
 # =========================================================
-# ۸. لایه سریع X / Twitter (FxTwitter API) و Cobalt API
+# ۹. لایه سریع X / Twitter (FxTwitter API) و Cobalt API
 # =========================================================
 
 async def _extract_x_api(
@@ -2030,7 +2145,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۹. لایه جامع yt-dlp (Deno/EJS + کیفیت پیش‌فرض 480p + کیفیت بالاتر 1080p/720p)
+# ۱۰. لایه جامع yt-dlp (رفع باگ 1080p عریض/عمودی + 30fps + تفکیک 480/720/1080/MP3)
 # =========================================================
 
 class _YtDlpLogger:
@@ -2129,6 +2244,52 @@ def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[st
     ]
 
 
+def _classify_resolution_tier(width: int, height: int) -> int:
+    """
+    تشخیص دقیق رده رزولوشن برای همه نسبت‌های تصویر:
+    - استاندارد 16:9 (1920x1080 -> 1080 | 1280x720 -> 720 | 854x480 -> 480)
+    - سینمایی عریض 21:9 (1920x800 -> 1080 | 1280x534 -> 720)
+    - عمودی Shorts 9:16 (1080x1920 -> 1080 | 720x1280 -> 720 | 480x854 -> 480)
+    - فیلتر کردن 1440p و 4K (برمی‌گرداند 0 تا در دسته 1080p نیایند)
+    """
+    w = max(0, int(width or 0))
+    h = max(0, int(height or 0))
+    if w == 0 and h == 0:
+        return 0
+
+    if w > 0 and h > 0:
+        short_side = min(w, h)
+        long_side = max(w, h)
+
+        # رد کردن 1440p / 4K
+        if short_side > 1200 or long_side > 2350:
+            return 0
+        # 1080p (شامل عمودی 1080x1920 و عریض 1920x800)
+        if (900 <= short_side <= 1200) or (1750 <= long_side <= 2350 and short_side >= 580):
+            return 1080
+        # 720p (شامل عمودی 720x1280 و عریض 1280x534)
+        if (600 <= short_side < 900) or (1150 <= long_side < 1750 and short_side >= 380):
+            return 720
+        # 480p (شامل عمودی 480x854 و عریض 854x360)
+        if (400 <= short_side < 600) or (750 <= long_side < 1150 and short_side >= 260):
+            return 480
+        # 360p
+        if (220 <= short_side < 400) or (460 <= long_side < 750):
+            return 360
+        return 0
+
+    # اگر فقط ارتفاع موجود بود
+    if 900 <= h <= 1200:
+        return 1080
+    if 600 <= h < 900:
+        return 720
+    if 400 <= h < 600:
+        return 480
+    if 220 <= h < 400:
+        return 360
+    return 0
+
+
 def _estimate_format_bytes(fmt: Dict[str, Any], duration_sec: float) -> int:
     size = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
     if size > 0:
@@ -2137,6 +2298,35 @@ def _estimate_format_bytes(fmt: Dict[str, Any], duration_sec: float) -> int:
     if tbr > 0 and duration_sec > 0:
         return int((tbr * 1000.0 / 8.0) * duration_sec)
     return 0
+
+
+def _bytes_to_mb_int(num_bytes: int) -> int:
+    if num_bytes <= 0:
+        return 0
+    return max(1, int(round(num_bytes / (1024 * 1024))))
+
+
+def choose_mp3_profile(duration_sec: int, settings: CreditSettings) -> Tuple[int, int]:
+    """
+    تعیین بیت‌ریت و کانال صوتی تطبیقی MP3 برای حفظ کیفیت عالی زیر سقف ۵۰ مگابایت:
+    - تا مرز رایگان (پیش‌فرض ۲۰ دقیقه): 128kbps استریو
+    - بین ۲۰ تا ۴۵ دقیقه: 96kbps استریو (~۱۵ تا ۳۲ مگابایت)
+    - بین ۴۵ تا ۹۰ دقیقه: 64kbps مونو (~۲۲ تا ۴۳ مگابایت)
+    """
+    free_sec = max(60, int(settings.mp3_free_max_min) * 60)
+    if duration_sec <= 0 or duration_sec <= free_sec:
+        return 128, 2
+    if duration_sec <= 45 * 60:
+        return 96, 2
+    return 64, 1
+
+
+def _estimate_mp3_mb(duration_sec: int, settings: CreditSettings) -> int:
+    if duration_sec <= 0:
+        return 0
+    kbps, _ = choose_mp3_profile(duration_sec, settings)
+    est_bytes = int((kbps * 1000 / 8) * duration_sec)
+    return _bytes_to_mb_int(est_bytes)
 
 
 def _is_h264_mp4(fmt: Dict[str, Any]) -> bool:
@@ -2157,24 +2347,29 @@ def _pick_best_audio_stream(audio_only: List[Dict[str, Any]], duration_sec: floa
 
     def _score(f: Dict[str, Any]) -> Tuple[int, float]:
         abr = float(f.get("abr") or f.get("tbr") or 128.0)
-        # اولویت با صدای متعادل 96-160kbps برای حفظ بودجه ۵۰ مگابایت
-        in_sweet_spot = 1 if 64.0 <= abr <= 165.0 else 0
+        # اولویت با بازه بهینه موبایل 96-135kbps برای صرفه‌جویی در ترافیک Railway
+        in_sweet_spot = 1 if 88.0 <= abr <= 138.0 else 0
         return (in_sweet_spot, -abs(abr - 128.0))
 
     return max(pool, key=_score)
 
 
 def _select_ytdlp_quality(
-    entry: Dict[str, Any], quality: str = "standard"
+    entry: Dict[str, Any],
+    platform: str,
+    quality: str,
+    settings: CreditSettings,
+    mtproto_ready: bool,
 ) -> Dict[str, Any]:
     """
-    انتخاب دقیق فرمت بر اساس کیفیت درخواستی و بودجه ۵۰ مگابایت تلگرام:
-    - quality="standard": اولویت با 480p (به‌جای 360p)، سپس بهترین رزولوشن متعادل زیر 50MB
-    - quality="hd": اولویت با 1080p زیر 50MB، و در صورت نبود یا بزرگ‌تر بودن ← 720p زیر 50MB
-    خروجی شامل اطلاعات hd_target_height و has_higher_quality برای نمایش دکمه «کیفیت بالاتر» است.
+    انتخاب هوشمند فرمت بر اساس کیفیت درخواستی، تنظیمات پنل ادمین و سقف ترافیک:
+    - quality in ("standard", "480"): اولویت 480p زیر ۴۹ مگابایت + محاسبه کامل دسترس‌پذیری 720p / 1080p / MP3
+    - quality == "720": انتخاب دقیق 720p (اولویت H.264 و 30fps، زیر max_720_mb با MTProto یا ۴۹MB بدون آن)
+    - quality == "1080": انتخاب دقیق 1080p (اولویت H.264 و 30fps، زیر max_1080_mb با MTProto یا ۴۹MB بدون آن)
+    - quality == "hd": پشتیبان سازگاری قبلی (1080 ← 720)
     """
     formats = entry.get("formats") or []
-    duration_sec = float(entry.get("duration") or 0.0)
+    duration_sec = int(float(entry.get("duration") or 0.0))
     best_headers: Dict[str, str] = dict(entry.get("http_headers") or {})
 
     muxed: List[Dict[str, Any]] = []
@@ -2196,104 +2391,236 @@ def _select_ytdlp_quality(
         elif acodec != "none" and vcodec == "none":
             audio_only.append(f)
 
-    best_audio = _pick_best_audio_stream(audio_only, duration_sec)
-    audio_size = _estimate_format_bytes(best_audio, duration_sec) if best_audio else 0
+    best_audio = _pick_best_audio_stream(audio_only, float(duration_sec))
+    audio_size = _estimate_format_bytes(best_audio, float(duration_sec)) if best_audio else 0
 
-    def _candidates_in_range(min_h: int, max_h: int) -> List[Dict[str, Any]]:
-        """لیست کاندیدهای قابل پخش (muxed یا DASH) در بازه ارتفاع مشخص که زیر سقف 49MB جا می‌شوند."""
+    limit_480 = SAFE_VIDEO_BUDGET_BYTES
+    limit_720 = (
+        min(int(settings.max_720_mb), 350) * 1024 * 1024
+        if mtproto_ready
+        else SAFE_VIDEO_BUDGET_BYTES
+    )
+    limit_1080 = (
+        min(int(settings.max_1080_mb), 350) * 1024 * 1024
+        if mtproto_ready
+        else SAFE_VIDEO_BUDGET_BYTES
+    )
+
+    dur_ok_720 = (duration_sec <= 0) or (duration_sec <= int(settings.max_720_min) * 60)
+    dur_ok_1080 = (duration_sec <= 0) or (duration_sec <= int(settings.max_1080_min) * 60)
+    dur_ok_mp3 = (duration_sec <= 0) or (duration_sec <= int(settings.max_mp3_min) * 60)
+    can_mp3 = bool(platform == "youtube" and dur_ok_mp3 and (best_audio or muxed))
+    est_mp3_mb = _estimate_mp3_mb(duration_sec, settings) if can_mp3 else 0
+
+    def _collect_tier(target_tier: int, byte_limit: int) -> Tuple[List[Dict[str, Any]], bool]:
         cands: List[Dict[str, Any]] = []
+        any_in_tier = False
+
         for f in muxed:
+            w = int(f.get("width") or 0)
             h = int(f.get("height") or 0)
-            if min_h <= h <= max_h:
-                sz = _estimate_format_bytes(f, duration_sec)
-                if sz == 0 or sz <= SAFE_VIDEO_BUDGET_BYTES:
-                    cands.append(
-                        {
-                            "kind": "muxed",
-                            "v": f,
-                            "a": None,
-                            "height": h,
-                            "width": int(f.get("width") or 0),
-                            "size": sz,
-                            "h264": _is_h264_mp4(f),
-                            "tbr": float(f.get("tbr") or 0.0),
-                        }
-                    )
+            if _classify_resolution_tier(w, h) != target_tier:
+                continue
+            any_in_tier = True
+            sz = _estimate_format_bytes(f, float(duration_sec))
+            if sz == 0 or sz <= byte_limit:
+                fps = float(f.get("fps") or 30.0)
+                cands.append(
+                    {
+                        "kind": "muxed",
+                        "v": f,
+                        "a": None,
+                        "tier": target_tier,
+                        "width": w,
+                        "height": h,
+                        "size": sz,
+                        "fps": fps,
+                        "is_30fps": fps <= 32.0,
+                        "h264": _is_h264_mp4(f),
+                        "tbr": float(f.get("tbr") or 0.0),
+                    }
+                )
+
         if best_audio:
             for f in video_only:
+                w = int(f.get("width") or 0)
                 h = int(f.get("height") or 0)
-                if min_h <= h <= max_h:
-                    v_sz = _estimate_format_bytes(f, duration_sec)
-                    total_sz = (v_sz + audio_size) if (v_sz > 0 and audio_size > 0) else v_sz
-                    if total_sz == 0 or total_sz <= SAFE_VIDEO_BUDGET_BYTES:
-                        cands.append(
-                            {
-                                "kind": "dash",
-                                "v": f,
-                                "a": best_audio,
-                                "height": h,
-                                "width": int(f.get("width") or 0),
-                                "size": total_sz,
-                                "h264": _is_h264_mp4(f),
-                                "tbr": float(f.get("tbr") or f.get("vbr") or 0.0),
-                            }
-                        )
-        return cands
+                if _classify_resolution_tier(w, h) != target_tier:
+                    continue
+                any_in_tier = True
+                v_sz = _estimate_format_bytes(f, float(duration_sec))
+                total_sz = (v_sz + audio_size) if (v_sz > 0 and audio_size > 0) else v_sz
+                if total_sz == 0 or total_sz <= byte_limit:
+                    fps = float(f.get("fps") or 30.0)
+                    cands.append(
+                        {
+                            "kind": "dash",
+                            "v": f,
+                            "a": best_audio,
+                            "tier": target_tier,
+                            "width": w,
+                            "height": h,
+                            "size": total_sz,
+                            "fps": fps,
+                            "is_30fps": fps <= 32.0,
+                            "h264": _is_h264_mp4(f),
+                            "tbr": float(f.get("tbr") or f.get("vbr") or 0.0),
+                        }
+                    )
 
-    def _pick_best_cand(cands: List[Dict[str, Any]], prefer_muxed: bool = True) -> Optional[Dict[str, Any]]:
+        return cands, any_in_tier
+
+    def _pick_best(cands: List[Dict[str, Any]], prefer_muxed: bool = False) -> Optional[Dict[str, Any]]:
         if not cands:
             return None
         return max(
             cands,
             key=lambda c: (
                 1 if c["h264"] else 0,
+                1 if c["is_30fps"] else 0,
+                1 if (c["size"] == 0 or c["size"] <= SAFE_VIDEO_BUDGET_BYTES) else 0,
                 1 if (prefer_muxed and c["kind"] == "muxed") else 0,
-                c["height"],
                 c["tbr"],
             ),
         )
 
-    cands_1080 = _candidates_in_range(900, 1080)
-    cands_720 = _candidates_in_range(600, 899)
-    cands_480 = _candidates_in_range(420, 540)
-    cands_360 = _candidates_in_range(240, 419)
+    cands_1080, exists_1080 = _collect_tier(1080, limit_1080)
+    cands_720, exists_720 = _collect_tier(720, limit_720)
+    cands_480, _ = _collect_tier(480, limit_480)
+    cands_360, _ = _collect_tier(360, limit_480)
 
-    hd_target_height = 1080 if cands_1080 else (720 if cands_720 else 0)
-    max_avail_h = max(
-        [int(f.get("height") or 0) for f in (muxed + video_only) if int(f.get("height") or 0) <= 1080]
-        or [0]
+    best_1080 = _pick_best(cands_1080, prefer_muxed=False) if dur_ok_1080 else None
+    best_720 = _pick_best(cands_720, prefer_muxed=False) if dur_ok_720 else None
+    best_480 = _pick_best(cands_480, prefer_muxed=True)
+    best_360 = _pick_best(cands_360, prefer_muxed=True)
+
+    # کاندیدهای زیر ۴۹ مگابایت برای حالت استاندارد در نبود 480p/360p
+    best_720_light = _pick_best(
+        [c for c in cands_720 if c["size"] == 0 or c["size"] <= SAFE_VIDEO_BUDGET_BYTES],
+        prefer_muxed=True,
+    )
+    best_1080_light = _pick_best(
+        [c for c in cands_1080 if c["size"] == 0 or c["size"] <= SAFE_VIDEO_BUDGET_BYTES],
+        prefer_muxed=True,
     )
 
-    chosen: Optional[Dict[str, Any]] = None
-    hd_too_large = False
+    max_avail_h = 1080 if exists_1080 else (720 if exists_720 else (480 if cands_480 else (360 if cands_360 else 0)))
+    est_720_mb = _bytes_to_mb_int(best_720["size"]) if best_720 else 0
+    est_1080_mb = _bytes_to_mb_int(best_1080["size"]) if best_1080 else 0
+    needs_mtproto_720 = bool(best_720 and best_720["size"] > SAFE_VIDEO_BUDGET_BYTES)
+    needs_mtproto_1080 = bool(best_1080 and best_1080["size"] > SAFE_VIDEO_BUDGET_BYTES)
 
-    if quality == "hd":
-        # اولویت اول 1080p، در صورت نبود یا حجیم بودن ← 720p
-        chosen = _pick_best_cand(cands_1080, prefer_muxed=False) or _pick_best_cand(
-            cands_720, prefer_muxed=False
-        )
-        if not chosen:
-            # بررسی کنیم آیا استریم 720p/1080p اصلاً وجود داشته ولی بالای 50MB بوده؟
-            any_hd_exists = any(
-                600 <= int(f.get("height") or 0) <= 1080 for f in (muxed + video_only)
+    q = (quality or "standard").strip().lower()
+
+    # ۱) بررسی سقف حداکثر مدت برای یوتیوب (بالای ۹۰ دقیقه)
+    if platform == "youtube" and duration_sec > int(settings.max_mp3_min) * 60:
+        return {
+            "ok": False,
+            "error": (
+                f"مدت‌زمان این ویدیو ({duration_sec // 60} دقیقه) بیشتر از سقف مجاز "
+                f"({settings.max_mp3_min} دقیقه) است."
+            ),
+        }
+
+    # ۲) حالت صریح 1080p
+    if q == "1080":
+        if not dur_ok_1080:
+            return {
+                "ok": False,
+                "error": (
+                    f"ویدیوهای طولانی‌تر از {settings.max_1080_min} دقیقه به دلیل حجم بالا "
+                    f"در کیفیت 1080p قابل دانلود نیستند."
+                ),
+            }
+        if not best_1080:
+            cap_mb = int(settings.max_1080_mb) if mtproto_ready else 50
+            msg = (
+                f"حجم نسخه 1080p این ویدیو بیشتر از سقف مجاز ({cap_mb} مگابایت) است."
+                if exists_1080
+                else "نسخه 1080p برای این ویدیو موجود نیست."
             )
-            if any_hd_exists:
-                hd_too_large = True
-    else:
-        # حالت پیش‌فرض (standard): اولویت با 480p (به‌جای 360p)
-        chosen = _pick_best_cand(cands_480, prefer_muxed=True)
+            return {"ok": False, "error": msg}
+        chosen = best_1080
+
+    # ۳) حالت صریح 720p
+    elif q == "720":
+        if not dur_ok_720:
+            return {
+                "ok": False,
+                "error": (
+                    f"ویدیوهای طولانی‌تر از {settings.max_720_min} دقیقه به دلیل حجم بالا "
+                    f"در کیفیت 720p قابل دانلود نیستند؛ می‌توانید نسخه صوتی MP3 را دریافت کنید."
+                ),
+            }
+        if not best_720:
+            cap_mb = int(settings.max_720_mb) if mtproto_ready else 50
+            msg = (
+                f"حجم نسخه 720p این ویدیو بیشتر از سقف مجاز ({cap_mb} مگابایت) است."
+                if exists_720
+                else "نسخه 720p برای این ویدیو موجود نیست."
+            )
+            return {"ok": False, "error": msg}
+        chosen = best_720
+
+    # ۴) حالت سازگار با دکمه قدیمی hd (اولویت 1080 سپس 720)
+    elif q == "hd":
+        chosen = best_1080 or best_720
         if not chosen:
-            # اگر 480p موجود نبود، برای ویدیوهای غیر-360 یا کوتاه سراغ 720p زیر 20MB یا 360p می‌رویم
-            chosen = _pick_best_cand(cands_360, prefer_muxed=True) or _pick_best_cand(
-                cands_720, prefer_muxed=True
-            ) or _pick_best_cand(cands_1080, prefer_muxed=True)
+            cap_mb = int(settings.max_1080_mb) if mtproto_ready else 50
+            return {
+                "ok": False,
+                "error": f"نسخه باکیفیت (720p/1080p) این ویدیو بیش از سقف مجاز ({cap_mb} مگابایت) یا ناموجود است.",
+            }
+
+    # ۵) حالت پیش‌فرض (standard / 480p)
+    else:
+        # ویدیوهای یوتیوب طولانی‌تر از سقف 720p (پیش‌فرض ۲۵ دقیقه) -> کارت تمیز MP3 بدون دانلود ویدیوی حجیم
+        if platform == "youtube" and duration_sec > int(settings.max_720_min) * 60:
+            return {
+                "ok": True,
+                "audio_only_card": True,
+                "can_720": False,
+                "can_1080": False,
+                "can_mp3": can_mp3,
+                "est_720_mb": 0,
+                "est_1080_mb": 0,
+                "est_mp3_mb": est_mp3_mb,
+                "needs_mtproto_720": False,
+                "needs_mtproto_1080": False,
+                "max_available_height": max_avail_h,
+                "hd_target_height": 0,
+                "has_higher_quality": False,
+            }
+
+        chosen = best_480 or best_360 or best_720_light or best_1080_light
+        if not chosen and platform == "youtube" and can_mp3:
+            # حتی 480p/360p هم بالای ۴۹ مگابایت شده -> ارسال کارت MP3 (+ دکمه 720p اگر با MTProto مجاز باشد)
+            return {
+                "ok": True,
+                "audio_only_card": True,
+                "can_720": bool(best_720),
+                "can_1080": bool(best_1080),
+                "can_mp3": True,
+                "est_720_mb": est_720_mb,
+                "est_1080_mb": est_1080_mb,
+                "est_mp3_mb": est_mp3_mb,
+                "needs_mtproto_720": needs_mtproto_720,
+                "needs_mtproto_1080": needs_mtproto_1080,
+                "max_available_height": max_avail_h,
+                "hd_target_height": 1080 if best_1080 else (720 if best_720 else 0),
+                "has_higher_quality": bool(best_720 or best_1080),
+            }
 
     if chosen:
         v_fmt = chosen["v"]
         a_fmt = chosen["a"]
-        cur_h = int(chosen["height"] or 0)
+        cur_tier = int(chosen["tier"] or 0)
         cur_w = int(chosen["width"] or 0)
+        cur_h = int(chosen["height"] or 0)
         est_size = int(chosen["size"] or 0)
+        fps = float(chosen.get("fps") or 30.0)
+        needs_mtproto = bool(est_size > SAFE_VIDEO_BUDGET_BYTES and mtproto_ready)
+
         if v_fmt.get("http_headers"):
             best_headers.update(v_fmt["http_headers"])
 
@@ -2304,69 +2631,101 @@ def _select_ytdlp_quality(
             direct_u = ""
             fmt_sel = f"{v_fmt.get('format_id')}+{a_fmt.get('format_id')}"
 
-        has_higher = bool(
-            quality == "standard" and hd_target_height >= 720 and cur_h < hd_target_height
-        )
+        show_720 = bool(best_720 and cur_tier < 720)
+        show_1080 = bool(best_1080 and cur_tier < 1080)
+        hd_target = 1080 if show_1080 else (720 if show_720 else 0)
+        has_higher = bool(q in ("standard", "480") and (show_720 or show_1080))
+
         return {
             "ok": True,
+            "audio_only_card": False,
             "media_type": "video",
             "direct_url": direct_u,
             "format_selector": fmt_sel,
             "size_bytes": est_size,
             "width": cur_w,
             "height": cur_h,
+            "quality_tier": cur_tier,
+            "fps": fps,
+            "needs_mtproto": needs_mtproto,
             "headers": best_headers,
             "max_available_height": max_avail_h,
-            "hd_target_height": hd_target_height,
+            "hd_target_height": hd_target,
             "has_higher_quality": has_higher,
-            "hd_too_large": False,
+            "can_720": show_720,
+            "can_1080": show_1080,
+            "can_mp3": can_mp3,
+            "est_720_mb": est_720_mb if show_720 else 0,
+            "est_1080_mb": est_1080_mb if show_1080 else 0,
+            "est_mp3_mb": est_mp3_mb,
+            "needs_mtproto_720": needs_mtproto_720 if show_720 else False,
+            "needs_mtproto_1080": needs_mtproto_1080 if show_1080 else False,
         }
 
-    # پشتیبانی از لینک مستقیم تک‌فرمتی یا عکس
-    if not hd_too_large:
-        direct = entry.get("url") or ""
-        ext = (entry.get("ext") or "").lower()
-        if direct:
-            is_photo = ext in ("jpg", "jpeg", "png", "webp")
-            size = int(entry.get("filesize") or entry.get("filesize_approx") or 0)
-            if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
-                return {
-                    "ok": True,
-                    "media_type": "photo" if is_photo else "video",
-                    "direct_url": direct,
-                    "format_selector": "",
-                    "size_bytes": size,
-                    "width": int(entry.get("width") or 0),
-                    "height": int(entry.get("height") or 0),
-                    "headers": best_headers,
-                    "max_available_height": int(entry.get("height") or 0),
-                    "hd_target_height": 0,
-                    "has_higher_quality": False,
-                    "hd_too_large": False,
-                }
-        thumb = entry.get("thumbnail") or ""
-        if thumb and not formats:
+    # پشتیبانی از لینک مستقیم تک‌فرمتی یا عکس (برای پلتفرم‌های غیر-یوتیوب)
+    direct = entry.get("url") or ""
+    ext = (entry.get("ext") or "").lower()
+    if direct:
+        is_photo = ext in ("jpg", "jpeg", "png", "webp")
+        size = int(entry.get("filesize") or entry.get("filesize_approx") or 0)
+        if size == 0 or size <= MAX_UPLOAD_VIDEO_BYTES:
             return {
                 "ok": True,
-                "media_type": "photo",
-                "direct_url": thumb,
+                "audio_only_card": False,
+                "media_type": "photo" if is_photo else "video",
+                "direct_url": direct,
                 "format_selector": "",
-                "size_bytes": 0,
-                "width": 0,
-                "height": 0,
+                "size_bytes": size,
+                "width": int(entry.get("width") or 0),
+                "height": int(entry.get("height") or 0),
+                "quality_tier": _classify_resolution_tier(
+                    int(entry.get("width") or 0), int(entry.get("height") or 0)
+                ),
+                "fps": float(entry.get("fps") or 0.0),
+                "needs_mtproto": False,
                 "headers": best_headers,
-                "max_available_height": 0,
+                "max_available_height": int(entry.get("height") or 0),
                 "hd_target_height": 0,
                 "has_higher_quality": False,
-                "hd_too_large": False,
+                "can_720": False,
+                "can_1080": False,
+                "can_mp3": False,
+                "est_720_mb": 0,
+                "est_1080_mb": 0,
+                "est_mp3_mb": 0,
+                "needs_mtproto_720": False,
+                "needs_mtproto_1080": False,
             }
 
-    return {
-        "ok": False,
-        "hd_too_large": hd_too_large,
-        "max_available_height": max_avail_h,
-        "hd_target_height": hd_target_height,
-    }
+    thumb = entry.get("thumbnail") or ""
+    if thumb and not formats:
+        return {
+            "ok": True,
+            "audio_only_card": False,
+            "media_type": "photo",
+            "direct_url": thumb,
+            "format_selector": "",
+            "size_bytes": 0,
+            "width": 0,
+            "height": 0,
+            "quality_tier": 0,
+            "fps": 0.0,
+            "needs_mtproto": False,
+            "headers": best_headers,
+            "max_available_height": 0,
+            "hd_target_height": 0,
+            "has_higher_quality": False,
+            "can_720": False,
+            "can_1080": False,
+            "can_mp3": False,
+            "est_720_mb": 0,
+            "est_1080_mb": 0,
+            "est_mp3_mb": 0,
+            "needs_mtproto_720": False,
+            "needs_mtproto_1080": False,
+        }
+
+    return {"ok": False, "error": "فرمت قابل پخش مناسبی برای این ویدیو پیدا نشد."}
 
 
 def _extract_ytdlp_sync(
@@ -2374,7 +2733,9 @@ def _extract_ytdlp_sync(
     canonical: str,
     url_hash: str,
     platform: str,
-    quality: str = "standard",
+    quality: str,
+    settings: CreditSettings,
+    mtproto_ready: bool,
     job_id: str = "",
 ) -> Optional[ExtractionResult]:
     base_opts = _build_ytdlp_base_opts(platform)
@@ -2421,32 +2782,99 @@ def _extract_ytdlp_sync(
             if isinstance(entries, (list, tuple))
             else [info]
         )
+
+        title = str(info.get("title") or "").strip()[:240]
+        caption = _clean_caption(info.get("description") or title or "")
+        author = str(info.get("uploader") or info.get("channel") or info.get("creator") or "").strip()
+        music_artist = str(info.get("artist") or info.get("creator") or "").strip()
+        music_title = str(info.get("track") or "").strip()
+        if _is_original_audio_label(music_title):
+            music_artist, music_title = "", ""
+
         slides: List[MediaSlide] = []
         best_max_h = 0
         best_hd_target = 0
         any_higher = False
-        hd_too_large_hit = False
+        can_720 = False
+        can_1080 = False
+        can_mp3 = False
+        est_720_mb = 0
+        est_1080_mb = 0
+        est_mp3_mb = 0
+        needs_mtproto_720 = False
+        needs_mtproto_1080 = False
+        explicit_error = ""
 
         for idx, entry in enumerate(items[:MAX_SLIDES_PER_POST]):
-            sel = _select_ytdlp_quality(entry, quality=quality)
+            sel = _select_ytdlp_quality(
+                entry=entry,
+                platform=platform,
+                quality=quality,
+                settings=settings,
+                mtproto_ready=mtproto_ready,
+            )
             if not sel.get("ok"):
-                if sel.get("hd_too_large"):
-                    hd_too_large_hit = True
+                if sel.get("error"):
+                    explicit_error = str(sel["error"])
                 log.warning(
-                    "yt-dlp [%s] no playable stream for %s (quality=%s, hd_too_large=%s, formats=%d)",
+                    "yt-dlp [%s] no playable stream for %s (quality=%s, err=%s, formats=%d)",
                     profile_name,
                     canonical,
                     quality,
-                    sel.get("hd_too_large"),
+                    explicit_error,
                     len(entry.get("formats") or []),
                 )
                 continue
 
-            cur_h = int(sel.get("height") or 0)
+            # حالت کارت صوتی MP3 برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p>50MB)
+            if sel.get("audio_only_card"):
+                vid_dur = int(float(entry.get("duration") or info.get("duration") or 0))
+                return ExtractionResult(
+                    ok=True,
+                    url=raw_url,
+                    canonical_url=canonical,
+                    url_hash=url_hash,
+                    platform=platform,
+                    source_layer=f"yt_dlp:{profile_name}",
+                    slides=[],
+                    title=title or str(entry.get("title") or "").strip()[:240],
+                    caption=caption,
+                    author=author,
+                    music_artist=music_artist,
+                    music_title=music_title,
+                    has_video=True,
+                    has_music=bool(music_title),
+                    max_video_duration=vid_dur,
+                    music_button_mode="none",
+                    quality_mode=quality,
+                    current_height=0,
+                    max_available_height=int(sel.get("max_available_height") or 0),
+                    has_higher_quality=bool(sel.get("has_higher_quality")),
+                    hd_target_height=int(sel.get("hd_target_height") or 0),
+                    audio_only_card=True,
+                    can_720=bool(sel.get("can_720")),
+                    can_1080=bool(sel.get("can_1080")),
+                    can_mp3=bool(sel.get("can_mp3")),
+                    est_720_mb=int(sel.get("est_720_mb") or 0),
+                    est_1080_mb=int(sel.get("est_1080_mb") or 0),
+                    est_mp3_mb=int(sel.get("est_mp3_mb") or 0),
+                    needs_mtproto_720=bool(sel.get("needs_mtproto_720")),
+                    needs_mtproto_1080=bool(sel.get("needs_mtproto_1080")),
+                    is_slideshow=False,
+                )
+
+            cur_tier = int(sel.get("quality_tier") or sel.get("height") or 0)
             best_max_h = max(best_max_h, int(sel.get("max_available_height") or 0))
             best_hd_target = max(best_hd_target, int(sel.get("hd_target_height") or 0))
-            if sel.get("has_higher_quality"):
-                any_higher = True
+            any_higher = any_higher or bool(sel.get("has_higher_quality"))
+            can_720 = can_720 or bool(sel.get("can_720"))
+            can_1080 = can_1080 or bool(sel.get("can_1080"))
+            can_mp3 = can_mp3 or bool(sel.get("can_mp3"))
+            est_720_mb = max(est_720_mb, int(sel.get("est_720_mb") or 0))
+            est_1080_mb = max(est_1080_mb, int(sel.get("est_1080_mb") or 0))
+            est_mp3_mb = max(est_mp3_mb, int(sel.get("est_mp3_mb") or 0))
+            needs_mtproto_720 = needs_mtproto_720 or bool(sel.get("needs_mtproto_720"))
+            needs_mtproto_1080 = needs_mtproto_1080 or bool(sel.get("needs_mtproto_1080"))
 
             slides.append(
                 MediaSlide(
@@ -2455,17 +2883,19 @@ def _extract_ytdlp_sync(
                     direct_url=str(sel["direct_url"]),
                     size_bytes=int(sel["size_bytes"] or 0),
                     width=int(sel["width"] or 0),
-                    height=cur_h,
+                    height=int(sel["height"] or 0),
                     duration=int(float(entry.get("duration") or 0)),
                     thumb_url=entry.get("thumbnail") or "",
                     headers=dict(sel.get("headers") or {}),
                     format_selector=str(sel.get("format_selector") or ""),
-                    quality_height=cur_h,
+                    quality_height=cur_tier,
+                    fps=float(sel.get("fps") or 0.0),
+                    needs_mtproto=bool(sel.get("needs_mtproto")),
                 )
             )
 
         if not slides:
-            if hd_too_large_hit:
+            if explicit_error:
                 return ExtractionResult(
                     ok=False,
                     url=raw_url,
@@ -2473,21 +2903,21 @@ def _extract_ytdlp_sync(
                     url_hash=url_hash,
                     platform=platform,
                     quality_mode=quality,
-                    error="حجم نسخه باکیفیت (720p/1080p) این ویدیو بیشتر از سقف مجاز ۵۰ مگابایت تلگرام است.",
+                    error=explicit_error,
                 )
             continue
 
-        caption = _clean_caption(info.get("description") or info.get("title") or "")
-        author = info.get("uploader") or info.get("channel") or info.get("creator") or ""
-        music_artist = (info.get("artist") or info.get("creator") or "").strip()
-        music_title = (info.get("track") or "").strip()
-        if _is_original_audio_label(music_title):
-            music_artist, music_title = "", ""
-
         has_vid = any(s.media_type == "video" for s in slides)
-        max_dur = _compute_max_video_duration(slides)
+        max_dur = _compute_max_video_duration(slides) or int(float(info.get("duration") or 0))
         has_music = bool(music_title)
         cur_height = max((int(s.quality_height or s.height or 0) for s in slides), default=0)
+
+        # در یوتیوب دکمه MP3 جایگزین دکمه تشخیص موزیک می‌شود تا کاربر گیج نشود
+        music_btn_mode = (
+            "none"
+            if platform == "youtube"
+            else determine_music_button_mode(has_vid, music_title, max_dur)
+        )
 
         return ExtractionResult(
             ok=True,
@@ -2497,6 +2927,7 @@ def _extract_ytdlp_sync(
             platform=platform,
             source_layer=f"yt_dlp:{profile_name}",
             slides=slides,
+            title=title,
             caption=caption,
             author=author,
             music_artist=music_artist,
@@ -2504,12 +2935,21 @@ def _extract_ytdlp_sync(
             has_video=has_vid,
             has_music=has_music,
             max_video_duration=max_dur,
-            music_button_mode=determine_music_button_mode(has_vid, music_title, max_dur),
+            music_button_mode=music_btn_mode,
             quality_mode=quality,
             current_height=cur_height,
             max_available_height=best_max_h,
             has_higher_quality=any_higher,
             hd_target_height=best_hd_target,
+            audio_only_card=False,
+            can_720=can_720,
+            can_1080=can_1080,
+            can_mp3=can_mp3,
+            est_720_mb=est_720_mb,
+            est_1080_mb=est_1080_mb,
+            est_mp3_mb=est_mp3_mb,
+            needs_mtproto_720=needs_mtproto_720,
+            needs_mtproto_1080=needs_mtproto_1080,
             is_slideshow=len(slides) > 1,
         )
 
@@ -2521,17 +2961,27 @@ async def _extract_ytdlp(
     canonical: str,
     url_hash: str,
     platform: str,
-    quality: str = "standard",
+    quality: str,
+    settings: CreditSettings,
+    mtproto_ready: bool,
     job_id: str = "",
 ) -> Optional[ExtractionResult]:
     async with _heavy_semaphore:
         return await asyncio.to_thread(
-            _extract_ytdlp_sync, raw_url, canonical, url_hash, platform, quality, job_id
+            _extract_ytdlp_sync,
+            raw_url,
+            canonical,
+            url_hash,
+            platform,
+            quality,
+            settings,
+            mtproto_ready,
+            job_id,
         )
 
 
 # =========================================================
-# ۱۰. هماهنگ‌کننده اصلی استخراج لینک + ابزار عیب‌یابی زنده /inspect
+# ۱۱. هماهنگ‌کننده اصلی استخراج لینک + ابزار عیب‌یابی زنده /inspect
 # =========================================================
 
 def _merge_best_result(
@@ -2555,6 +3005,7 @@ def _merge_best_result(
         else:
             best = primary
         other = primary if best is secondary else secondary
+        best.title = best.title or other.title
         best.caption = best.caption or other.caption
         best.author = best.author or other.author
         best.music_artist = best.music_artist or other.music_artist
@@ -2591,6 +3042,13 @@ async def extract_social_media(
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
     platform = detect_platform(canonical)
+    q_norm = (quality or "standard").strip().lower()
+    if q_norm == "480":
+        q_norm = "standard"
+
+    settings = await credits_manager.get_settings()
+    mtproto_ready = is_mtproto_ready(settings)
+
     tried: List[str] = []
     result: Optional[ExtractionResult] = None
 
@@ -2669,7 +3127,6 @@ async def extract_social_media(
                     )
                     result = _merge_best_result(result, gql_res, emb_cap)
 
-            # تکمیل مطمئن کپشن ریلزها/پست‌ها در صورتی که رسانه گرفته شده ولی کپشن خالی است
             if result and result.slides and not result.caption:
                 tried.append("ig_caption_enrich")
                 result = await _enrich_instagram_caption_and_meta(
@@ -2680,49 +3137,92 @@ async def extract_social_media(
         tried.append("fxtwitter_api")
         result = await _extract_x_api(raw_url, canonical, url_hash)
 
-    if not result and COBALT_API_URLS and quality == "standard":
+    if not result and COBALT_API_URLS and q_norm == "standard" and platform != "youtube":
         tried.append("cobalt")
         result = await _extract_cobalt(raw_url, canonical, url_hash, platform)
 
     if not result:
         tried.append("yt_dlp")
         result = await _extract_ytdlp(
-            raw_url, canonical, url_hash, platform, quality=quality, job_id=job_id
+            raw_url=raw_url,
+            canonical=canonical,
+            url_hash=url_hash,
+            platform=platform,
+            quality=q_norm,
+            settings=settings,
+            mtproto_ready=mtproto_ready,
+            job_id=job_id,
         )
 
     if job_id and job_registry.is_cancelled(job_id):
         raise DownloadCancelledError("CANCELLED_BY_USER")
 
-    if not result or not result.ok or not result.slides:
+    if not result or not result.ok or (not result.slides and not result.audio_only_card):
         err_text = (
             (result.error if result and result.error else "")
             or "محتوای قابل دانلودی در این لینک پیدا نشد (ممکن است پیج خصوصی باشد یا لینک حذف شده باشد)."
         )
-        log.warning("Extraction failed for %s (quality=%s) | tried=%s | err=%s", canonical, quality, tried, err_text)
+        log.warning(
+            "Extraction failed for %s (quality=%s) | tried=%s | err=%s",
+            canonical,
+            q_norm,
+            tried,
+            err_text,
+        )
         return ExtractionResult(
             ok=False,
             url=raw_url,
             canonical_url=canonical,
             url_hash=url_hash,
             platform=platform,
-            quality_mode=quality,
+            quality_mode=q_norm,
             error=err_text,
             tried_layers=tried,
         )
 
-    result.slides = await _probe_all_slides(result.slides)
+    # محاسبه سقف مجاز حجم برای مرحله Probe بر اساس کیفیت درخواستی
+    if q_norm == "1080":
+        probe_max_bytes = (
+            min(int(settings.max_1080_mb), 350) * 1024 * 1024
+            if mtproto_ready
+            else MAX_UPLOAD_VIDEO_BYTES
+        )
+        allow_mt_probe = mtproto_ready
+    elif q_norm in ("720", "hd"):
+        probe_max_bytes = (
+            min(int(settings.max_720_mb if q_norm == "720" else settings.max_1080_mb), 350)
+            * 1024
+            * 1024
+            if mtproto_ready
+            else MAX_UPLOAD_VIDEO_BYTES
+        )
+        allow_mt_probe = mtproto_ready
+    else:
+        probe_max_bytes = MAX_UPLOAD_VIDEO_BYTES
+        allow_mt_probe = False
+
+    if result.slides:
+        result.slides = await _probe_all_slides(
+            result.slides,
+            max_video_bytes=probe_max_bytes,
+            allow_mtproto=allow_mt_probe,
+        )
+
     result.tried_layers = tried
-    result.quality_mode = quality
-    result.has_video = any(s.media_type == "video" for s in result.slides)
+    result.quality_mode = q_norm
+    result.has_video = result.audio_only_card or any(s.media_type == "video" for s in result.slides)
     result.has_music = bool(result.music_title) and not _is_original_audio_label(result.music_title)
     result.max_video_duration = max(
         int(result.max_video_duration or 0), _compute_max_video_duration(result.slides)
     )
-    result.music_button_mode = determine_music_button_mode(
-        result.has_video, result.music_title, result.max_video_duration
-    )
+    if platform != "youtube":
+        result.music_button_mode = determine_music_button_mode(
+            result.has_video, result.music_title, result.max_video_duration
+        )
+    else:
+        result.music_button_mode = "none"
     result.is_slideshow = len(result.slides) > 1
-    if result.current_height <= 0:
+    if result.current_height <= 0 and result.slides:
         result.current_height = max(
             (int(s.quality_height or s.height or 0) for s in result.slides), default=0
         )
@@ -2731,23 +3231,25 @@ async def extract_social_media(
         job_registry.update(job_id, quality_label=f"{result.current_height}p", percent=18.0)
 
     log.info(
-        "Extracted [%s] via %s | q=%s (%dp/max=%dp/hd_btn=%s) | slides=%d | dur=%ds | music_mode=%s | cap_len=%d | tried=%s",
+        "Extracted [%s] via %s | q=%s (%dp) | audio_card=%s | 720=%s(%dMB) | 1080=%s(%dMB) | mp3=%s | dur=%ds | cap_len=%d",
         platform,
         result.source_layer,
-        quality,
+        q_norm,
         result.current_height,
-        result.max_available_height,
-        result.has_higher_quality,
-        len(result.slides),
+        result.audio_only_card,
+        result.can_720,
+        result.est_720_mb,
+        result.can_1080,
+        result.est_1080_mb,
+        result.can_mp3,
         result.max_video_duration,
-        result.music_button_mode,
         len(result.caption),
-        tried,
     )
 
     meta_updates: Dict[str, Any] = {
         "canonical_url": canonical,
         "platform": platform,
+        "title": result.title,
         "caption": result.caption,
         "author": result.author,
         "music_artist": result.music_artist,
@@ -2758,14 +3260,23 @@ async def extract_social_media(
         "music_button_mode": result.music_button_mode,
         "is_slideshow": result.is_slideshow,
         "slides_count": len(result.slides),
+        "can_mp3": result.can_mp3,
+        "est_mp3_mb": result.est_mp3_mb,
     }
-    if quality == "standard":
+    if q_norm == "standard":
         meta_updates.update(
             {
                 "current_height": result.current_height,
                 "max_available_height": result.max_available_height,
                 "has_higher_quality": result.has_higher_quality,
                 "hd_target_height": result.hd_target_height,
+                "audio_only_card": result.audio_only_card,
+                "can_720": result.can_720,
+                "can_1080": result.can_1080,
+                "est_720_mb": result.est_720_mb,
+                "est_1080_mb": result.est_1080_mb,
+                "needs_mtproto_720": result.needs_mtproto_720,
+                "needs_mtproto_1080": result.needs_mtproto_1080,
             }
         )
 
@@ -2855,7 +3366,7 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۱۱. دانلود فایل روی سرور دوم (با پیشرفت زنده و قابلیت لغو آنی)
+# ۱۲. دانلود فایل روی سرور اصلی (زیر ۵۰ مگابایت) + MP3 تطبیقی یوتیوب
 # =========================================================
 
 def _ytdlp_download_file_sync(
@@ -2866,6 +3377,7 @@ def _ytdlp_download_file_sync(
     quality: str = "standard",
     job_id: str = "",
     quality_label: str = "",
+    max_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
 ) -> Optional[Path]:
     base_opts = _build_ytdlp_base_opts(platform)
     has_cookies = bool(base_opts.get("cookiefile"))
@@ -2875,19 +3387,32 @@ def _ytdlp_download_file_sync(
         else [("default", {}, has_cookies)]
     )
 
+    q = (quality or "standard").strip().lower()
     if format_selector:
         fmt_selector = format_selector
-    elif quality == "hd":
+    elif q == "1080":
         fmt_selector = (
-            f"bestvideo[height<=1080][height>=720][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+            "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+        )
+    elif q == "720":
+        fmt_selector = (
+            "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720]+bestaudio/best[height<=720]"
+        )
+    elif q == "hd":
+        fmt_selector = (
+            "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
         )
     else:
         fmt_selector = (
             f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
             f"best[height<=480][ext=mp4]/"
-            f"best[ext=mp4][filesize<={MAX_UPLOAD_VIDEO_BYTES}]/"
+            f"best[ext=mp4][filesize<={max_bytes}]/"
             f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
             f"best"
         )
@@ -2950,7 +3475,7 @@ def _ytdlp_download_file_sync(
                 "format": fmt_selector,
                 "merge_output_format": "mp4",
                 "outtmpl": output_template,
-                "max_filesize": MAX_UPLOAD_VIDEO_BYTES,
+                "max_filesize": max_bytes,
                 "progress_hooks": [_progress_hook],
                 "postprocessor_hooks": [_pp_hook],
             }
@@ -2970,7 +3495,6 @@ def _ytdlp_download_file_sync(
                 if mp4_p.exists() and mp4_p.stat().st_size > 1024:
                     return mp4_p
         except DownloadCancelledError:
-            # پاکسازی فایل‌های نیمه‌کاره پس از لغو توسط کاربر
             base_stem = Path(output_template).name.split(".", 1)[0]
             for leftover in temp_store.base_dir.glob(f"{base_stem}*"):
                 try:
@@ -3090,6 +3614,7 @@ async def download_slide_to_temp(
                 quality,
                 job_id,
                 q_label,
+                max_allowed,
             )
             if yt_path and yt_path.exists():
                 if yt_path.stat().st_size > max_allowed:
@@ -3118,8 +3643,499 @@ async def download_slide_to_temp(
         return rec
 
 
+# ---------------------------------------------------------
+# استخراج اختصاصی فایل صوتی MP3 یوتیوب (بیت‌ریت تطبیقی + تگ‌گذاری)
+# ---------------------------------------------------------
+
+def _ytdlp_download_audio_raw_sync(
+    source_url: str,
+    output_template: str,
+    job_id: str = "",
+) -> Tuple[Optional[Path], str, str, int]:
+    """دانلود استریم صوتی خام از یوتیوب (بدون تبدیل) جهت تبدیل کنترل‌شده با ffmpeg."""
+    base_opts = _build_ytdlp_base_opts("youtube")
+    has_cookies = bool(base_opts.get("cookiefile"))
+    profiles = _build_youtube_client_profiles(has_cookies)
+    last_hook_t = 0.0
+
+    def _progress_hook(d: Dict[str, Any]) -> None:
+        nonlocal last_hook_t
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+        if not job_id:
+            return
+        status = d.get("status")
+        now = time.monotonic()
+        if status == "downloading":
+            if now - last_hook_t < 0.25:
+                return
+            last_hook_t = now
+            dl = int(d.get("downloaded_bytes") or 0)
+            tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            spd = float(d.get("speed") or 0.0)
+            pct = 12.0 + ((dl / tot * 48.0) if tot > 0 else 25.0)
+            job_registry.update(
+                job_id,
+                stage="downloading",
+                percent=min(60.0, pct),
+                downloaded_bytes=dl,
+                total_bytes=tot,
+                speed_bps=spd,
+                quality_label="MP3",
+            )
+
+    for profile_name, extra_opts, use_cookies in profiles:
+        if job_id and job_registry.is_cancelled(job_id):
+            raise DownloadCancelledError("CANCELLED_BY_USER")
+
+        opts = dict(base_opts)
+        opts.update(extra_opts)
+        if not use_cookies:
+            opts.pop("cookiefile", None)
+        opts.update(
+            {
+                "skip_download": False,
+                "noplaylist": True,
+                "format": "bestaudio[ext=m4a]/bestaudio[abr<=160]/bestaudio/best",
+                "outtmpl": output_template,
+                "progress_hooks": [_progress_hook],
+            }
+        )
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(source_url, download=True)
+                if not info:
+                    continue
+                filename = Path(ydl.prepare_filename(info))
+                if not filename.exists():
+                    stem = Path(output_template).name.split(".", 1)[0]
+                    matches = [p for p in temp_store.base_dir.glob(f"{stem}*") if p.is_file()]
+                    filename = matches[0] if matches else filename
+                if filename.exists() and filename.stat().st_size > 1024:
+                    title = str(info.get("title") or "").strip()[:160]
+                    author = str(info.get("uploader") or info.get("channel") or "").strip()[:120]
+                    duration = int(float(info.get("duration") or 0))
+                    return filename, title, author, duration
+        except DownloadCancelledError:
+            stem = Path(output_template).name.split(".", 1)[0]
+            for leftover in temp_store.base_dir.glob(f"{stem}*"):
+                try:
+                    leftover.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            log.warning("yt-dlp audio download [%s] failed: %s", profile_name, str(exc)[:220])
+            continue
+    return None, "", "", 0
+
+
+async def _transcode_to_mp3_cancellable(
+    src_path: Path,
+    out_mp3: Path,
+    bitrate_kbps: int,
+    channels: int,
+    title: str = "",
+    artist: str = "",
+    job_id: str = "",
+) -> bool:
+    """تبدیل صوت به MP3 با قابلیت لغو فوری توسط کاربر و تگ‌گذاری ID3."""
+    cmd: List[str] = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(src_path),
+        "-vn",
+        "-ac",
+        str(channels),
+        "-b:a",
+        f"{bitrate_kbps}k",
+        "-codec:a",
+        "libmp3lame",
+    ]
+    if title:
+        cmd.extend(["-metadata", f"title={title[:120]}"])
+    if artist:
+        cmd.extend(["-metadata", f"artist={artist[:120]}"])
+    cmd.append(str(out_mp3))
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        pct = 65.0
+        while proc.returncode is None:
+            if job_id and job_registry.is_cancelled(job_id):
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                out_mp3.unlink(missing_ok=True)
+                raise DownloadCancelledError("CANCELLED_BY_USER")
+
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.6)
+            except asyncio.TimeoutError:
+                pct = min(93.0, pct + 3.0)
+                if job_id:
+                    job_registry.update(
+                        job_id,
+                        stage="merging",
+                        percent=pct,
+                        speed_bps=0.0,
+                        quality_label=f"MP3 {bitrate_kbps}k",
+                    )
+
+        return proc.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 2048
+    except DownloadCancelledError:
+        raise
+    except Exception as exc:
+        log.warning("ffmpeg MP3 transcode failed: %s", exc)
+        return False
+
+
+async def download_youtube_mp3_to_temp(
+    raw_url: str,
+    known_duration: int = 0,
+    known_title: str = "",
+    known_author: str = "",
+    job_id: str = "",
+) -> Tuple[Optional[TempFileRecord], str, str, int, str]:
+    """
+    دانلود و تبدیل کامل ویدیوی یوتیوب به فایل صوتی MP3 با بیت‌ریت تطبیقی.
+    خروجی: (TempFileRecord | None, title, author, duration_sec, error_msg)
+    """
+    if job_id and job_registry.is_cancelled(job_id):
+        raise DownloadCancelledError("CANCELLED_BY_USER")
+
+    settings = await credits_manager.get_settings()
+    canonical = normalize_social_url(raw_url)
+    max_allowed_sec = int(settings.max_mp3_min) * 60
+    if known_duration > max_allowed_sec:
+        return (
+            None,
+            known_title,
+            known_author,
+            known_duration,
+            f"مدت‌زمان این ویدیو بیشتر از سقف مجاز فایل صوتی ({settings.max_mp3_min} دقیقه) است.",
+        )
+
+    is_long = known_duration > int(settings.mp3_free_max_min) * 60
+    fid_raw, _ = temp_store.allocate_path(".m4a")
+    fid_mp3, mp3_path = temp_store.allocate_path(".mp3")
+    raw_tmpl = str(temp_store.base_dir / f"{fid_raw}.%(ext)s")
+    raw_path: Optional[Path] = None
+
+    async def _do_work() -> Tuple[Optional[TempFileRecord], str, str, int, str]:
+        nonlocal raw_path
+        if job_id:
+            job_registry.update(job_id, stage="downloading", percent=12.0, quality_label="MP3")
+
+        raw_path, dl_title, dl_author, dl_dur = await asyncio.to_thread(
+            _ytdlp_download_audio_raw_sync, canonical, raw_tmpl, job_id
+        )
+        final_title = dl_title or known_title or "YouTube Audio"
+        final_author = dl_author or known_author or "YouTube"
+        final_dur = dl_dur or known_duration
+
+        if not raw_path or not raw_path.exists():
+            return None, final_title, final_author, final_dur, "دانلود جریان صوتی ویدیو ناموفق بود."
+
+        if final_dur > max_allowed_sec:
+            return (
+                None,
+                final_title,
+                final_author,
+                final_dur,
+                f"مدت‌زمان این ویدیو ({final_dur // 60} دقیقه) بیشتر از سقف مجاز ({settings.max_mp3_min} دقیقه) است.",
+            )
+
+        bitrate_kbps, channels = choose_mp3_profile(final_dur, settings)
+        if job_id:
+            job_registry.update(
+                job_id,
+                stage="merging",
+                percent=64.0,
+                speed_bps=0.0,
+                quality_label=f"MP3 {bitrate_kbps}k",
+            )
+
+        ok_conv = await _transcode_to_mp3_cancellable(
+            src_path=raw_path,
+            out_mp3=mp3_path,
+            bitrate_kbps=bitrate_kbps,
+            channels=channels,
+            title=final_title,
+            artist=final_author,
+            job_id=job_id,
+        )
+        if not ok_conv or not mp3_path.exists():
+            return None, final_title, final_author, final_dur, "تبدیل فایل صوتی به MP3 ناموفق بود."
+
+        if mp3_path.stat().st_size > MAX_UPLOAD_VIDEO_BYTES:
+            mp3_path.unlink(missing_ok=True)
+            return (
+                None,
+                final_title,
+                final_author,
+                final_dur,
+                "حجم فایل صوتی MP3 بیش از سقف مجاز ۵۰ مگابایت تلگرام است.",
+            )
+
+        safe_fn = re.sub(r'[\\/:*?"<>|]+', "_", final_title)[:70].strip(" ._") or f"audio_{fid_mp3}"
+        rec = temp_store.register_file(
+            path=mp3_path,
+            media_type="audio",
+            filename=f"{safe_fn}.mp3",
+            mime_type="audio/mpeg",
+            file_id=fid_mp3,
+        )
+        return rec, final_title, final_author, final_dur, ""
+
+    try:
+        if is_long:
+            async with _long_audio_semaphore:
+                async with _heavy_semaphore:
+                    return await _do_work()
+        else:
+            async with _heavy_semaphore:
+                return await _do_work()
+    except DownloadCancelledError:
+        mp3_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if raw_path and raw_path.exists():
+            try:
+                raw_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        for leftover in temp_store.base_dir.glob(f"{fid_raw}*"):
+            try:
+                leftover.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 # =========================================================
-# ۱۲. موتور تشخیص موزیک درخواستی (On-Demand: ffmpeg + Shazam + ACRCloud + Groq)
+# ۱۳. ارجاع فایل‌های بالای ۵۰ مگابایت به میکروسرویس کمکی MTProto
+# =========================================================
+
+async def _poll_mtproto_progress(
+    base_url: str,
+    secret: str,
+    job_id: str,
+    stop_event: asyncio.Event,
+) -> None:
+    """همگام‌سازی زنده پیشرفت و سیگنال Cancel بین Octa-Downloader و میکروسرویس MTProto."""
+    if not job_id:
+        return
+    client = _get_mtproto_http()
+    headers = {"X-Uploader-Secret": secret}
+    cancel_sent = False
+
+    while not stop_event.is_set():
+        if job_registry.is_cancelled(job_id) and not cancel_sent:
+            cancel_sent = True
+            try:
+                await client.post(
+                    f"{base_url}/api/job/{job_id}/cancel",
+                    headers=headers,
+                    timeout=8.0,
+                )
+            except Exception:
+                pass
+            break
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1.1)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+        if stop_event.is_set():
+            break
+
+        if job_registry.is_cancelled(job_id) and not cancel_sent:
+            cancel_sent = True
+            try:
+                await client.post(
+                    f"{base_url}/api/job/{job_id}/cancel",
+                    headers=headers,
+                    timeout=8.0,
+                )
+            except Exception:
+                pass
+            break
+
+        try:
+            resp = await client.get(
+                f"{base_url}/api/job/{job_id}",
+                headers=headers,
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("found"):
+                continue
+            j = data.get("job") or {}
+            st = str(j.get("stage") or "")
+            if st in ("analyzing", "downloading", "merging", "uploading"):
+                job_registry.update(
+                    job_id,
+                    stage=st,
+                    percent=float(j.get("percent") or 0.0),
+                    downloaded_bytes=int(j.get("downloaded_bytes") or 0),
+                    total_bytes=int(j.get("total_bytes") or 0),
+                    speed_bps=float(j.get("speed_bps") or 0.0),
+                    quality_label=str(j.get("quality_label") or "") or None,
+                )
+        except Exception:
+            continue
+
+
+async def delegate_to_mtproto_uploader(
+    source_url: str,
+    quality: str,
+    max_mb: int,
+    bridge_channel_id: int,
+    format_selector: str = "",
+    width: int = 0,
+    height: int = 0,
+    duration: int = 0,
+    job_id: str = "",
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """
+    ارسال کار دانلود و آپلود ویدیوی ۵۰ تا ۳۵۰ مگابایتی به سرویس رایگان کمکی MTProto.
+    - دانلود مستقیم از یوتیوب داخل خود سرویس کمکی انجام می‌شود (صفر ترافیک دوبرابر).
+    - در صورت خواب بودن سرویس روی Railway (502/503/504)، خودکار با /health بیدار و دوباره ارسال می‌شود.
+    - پس از آپلود به BRIDGE_CHANNEL_ID، فقط message_id و حجم واقعی فایل برگردانده می‌شود.
+    """
+    base_url = _mtproto_url()
+    secret = _mtproto_secret()
+    if not base_url or not secret or not bridge_channel_id:
+        return False, None, "سرویس کمکی آپلود فایل‌های بالای ۵۰ مگابایت پیکربندی نشده است."
+
+    if job_id and job_registry.is_cancelled(job_id):
+        raise DownloadCancelledError("CANCELLED_BY_USER")
+
+    q_label = "1080p" if quality == "1080" else ("720p" if quality == "720" else quality)
+    if job_id:
+        job_registry.update(job_id, stage="analyzing", percent=15.0, quality_label=q_label)
+
+    payload = {
+        "url": source_url,
+        "quality": quality,
+        "format_selector": format_selector,
+        "max_mb": min(int(max_mb), 350),
+        "bridge_channel_id": int(bridge_channel_id),
+        "width": int(width or 0),
+        "height": int(height or 0),
+        "duration": int(duration or 0),
+        "job_id": job_id or uuid.uuid4().hex[:12],
+        "quality_label": q_label,
+    }
+    headers = {
+        "X-Uploader-Secret": secret,
+        "Content-Type": "application/json",
+    }
+    client = _get_mtproto_http()
+
+    stop_poll = asyncio.Event()
+    poll_task = asyncio.create_task(
+        _poll_mtproto_progress(base_url, secret, payload["job_id"], stop_poll)
+    )
+
+    try:
+        for attempt in range(2):
+            if job_id and job_registry.is_cancelled(job_id):
+                raise DownloadCancelledError("CANCELLED_BY_USER")
+            try:
+                resp = await client.post(
+                    f"{base_url}/api/upload",
+                    headers=headers,
+                    json=payload,
+                    timeout=httpx.Timeout(310.0, connect=20.0),
+                )
+                if resp.status_code in (502, 503, 504) and attempt == 0:
+                    log.info("MTProto uploader sleeping (HTTP %s); waking via /health...", resp.status_code)
+                    try:
+                        await client.get(f"{base_url}/health", timeout=20.0)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2.5)
+                    continue
+
+                if resp.status_code == 401:
+                    return False, None, "خطای احراز هویت با سرویس کمکی MTProto."
+
+                data = resp.json()
+                if not isinstance(data, dict):
+                    return False, None, f"پاسخ نامعتبر از سرویس کمکی (HTTP {resp.status_code})."
+
+                if data.get("cancelled"):
+                    raise DownloadCancelledError("CANCELLED_BY_USER")
+
+                if data.get("ok") and data.get("message_id"):
+                    size_bytes = int(data.get("size_bytes") or 0)
+                    return (
+                        True,
+                        {
+                            "channel_id": int(data.get("channel_id") or bridge_channel_id),
+                            "message_id": int(data["message_id"]),
+                            "media_type": "video",
+                            "dl_file_id": "",
+                            "size_bytes": size_bytes,
+                            "quality_height": int(
+                                data.get("quality_height")
+                                or (1080 if quality == "1080" else 720)
+                            ),
+                            "via_mtproto": True,
+                        },
+                        "",
+                    )
+
+                return False, None, str(data.get("error") or "خطا در آپلود ویدیو توسط سرویس کمکی.")
+            except DownloadCancelledError:
+                raise
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError):
+                if attempt == 0:
+                    try:
+                        await client.get(f"{base_url}/health", timeout=20.0)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2.5)
+                    continue
+                return False, None, "سرویس کمکی فایل‌های سنگین موقتاً در دسترس نیست."
+            except httpx.ReadTimeout:
+                return False, None, "زمان آپلود این فایل سنگین بیش از حد مجاز طول کشید."
+            except Exception as exc:
+                log.warning("MTProto delegate error: %s", exc)
+                return False, None, "خطای غیرمنتظره در ارتباط با سرویس کمکی."
+
+        return False, None, "سرویس کمکی فایل‌های سنگین پاسخ نداد."
+    finally:
+        stop_poll.set()
+        if not poll_task.done():
+            poll_task.cancel()
+            try:
+                await poll_task
+            except asyncio.CancelledError:
+                pass
+
+
+# =========================================================
+# ۱۴. موتور تشخیص موزیک درخواستی (On-Demand: ffmpeg + Shazam + ACRCloud + Groq)
 # =========================================================
 
 async def _extract_audio_sample_ffmpeg(
