@@ -89,6 +89,7 @@ _X_STATUS_PATH_RE = re.compile(
 COOLDOWN_QUOTA_SEC = 3600.0
 COOLDOWN_NET_MIN_SEC = 40.0
 COOLDOWN_NET_MAX_SEC = 600.0
+MAX_SEEN_USERS_RAM = 20000
 
 
 # =========================================================
@@ -682,9 +683,23 @@ class MultiAccountRedisPool:
             return False
         if user_id in self._seen_users:
             return True
+        if len(self._seen_users) >= MAX_SEEN_USERS_RAM:
+            self._seen_users.clear()
         self._seen_users.add(user_id)
         ok, _ = await self.execute(
             ["SADD", "octa:dl:users", str(user_id)],
+            route_key="octa:dl:users",
+            use_core=True,
+        )
+        return ok
+
+    async def remove_user(self, user_id: int) -> bool:
+        """حذف کاربری که ربات را بلاک کرده از لیست ارسال همگانی."""
+        if not user_id or user_id <= 0:
+            return False
+        self._seen_users.discard(user_id)
+        ok, _ = await self.execute(
+            ["SREM", "octa:dl:users", str(user_id)],
             route_key="octa:dl:users",
             use_core=True,
         )
