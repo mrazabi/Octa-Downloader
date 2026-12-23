@@ -3,10 +3,10 @@
 انتخاب هوشمند کیفیت (480p پیش‌فرض + 720p + 1080p + MP3 تطبیقی یوتیوب)،
 اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص موزیک (On-Demand).
 
-نسخه کامل بهینه‌شده (رفع کندی 24KB/s و خطای SABR/Format یوتیوب):
-1. دانلود تکه‌ای 10MB + هم‌زمانی 4 رشته + اجبار IPv4 برای دور زدن تراتلینگ یوتیوب
-2. اولویت کلاینت‌های بدون کوکی (android_vr -> ios -> tv) جهت دور زدن محدودیت SABR اکانت
-3. رفع باگ Requested format is not available با الگوی fallback فرمت بین پروفایل‌ها
+نسخه اصلاح‌شده (تضمین 480p + رفع کندی 24KB/s و دور زدن SABR):
+1. جلوگیری از توقف استخراج روی 360p: اگر پروفایلی فقط 360p داد، خودکار سراغ پروفایل بعدی برای 480p/720p/1080p می‌رود
+2. ذخیره source_profile روی اسلاید و قفل کردن دانلود روی همان پروفایل و رزولوشن 480p (بدون سقوط بی‌صدا به 360p)
+3. دانلود تکه‌ای 10MB + هم‌زمانی 4 رشته + اجبار IPv4 برای حفظ سرعت بالا و دور زدن تراتلینگ یوتیوب
 4. رفع باگ تشخیص رزولوشن 1080p و 720p برای ویدیوهای عریض (1920x800) و عمودی (1080x1920)
 5. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
 6. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده و Cancel
@@ -525,6 +525,7 @@ class MediaSlide:
     temp_url: str = ""
     local_path: str = ""
     format_selector: str = ""
+    source_profile: str = ""
     quality_height: int = 0
     fps: float = 0.0
 
@@ -2148,7 +2149,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۱۰. لایه جامع yt-dlp (رفع کندی/SABR + 1080p عریض/عمودی + 30fps + 480/720/1080/MP3)
+# ۱۰. لایه جامع yt-dlp (تضمین 480p + رفع کندی/SABR + 1080p عریض/عمودی)
 # =========================================================
 
 class _YtDlpLogger:
@@ -2208,14 +2209,14 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
 
 def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
     """
-    اولویت‌بندی کلاینت‌های یوتیوب:
-    ابتدا کلاینت‌های سریع بدون کوکی (android_vr -> ios -> tv) تا درگیر محدودیت SABR اکانت نشوند،
-    و سپس در صورت نیاز (مثل ویدیوهای دارای محدودیت سنی) کلاینت‌های کوکی‌دار.
+    ترکیب چندکلاینته یوتیوب:
+    - اول بدون کوکی (android_vr+tv و ios) تا درگیر محدودیت SABR اکانت نشوند
+    - سپس کوکی‌دار سریع (web_safari با استریم HLS سریع و بدون تراتلینگ + default با Chunking 10MB)
     """
     base_no_cookie: List[Tuple[str, Dict[str, Any], bool]] = [
         (
-            "yt_nocookie_android_vr",
-            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+            "yt_nocookie_vr_tv",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}}},
             False,
         ),
         (
@@ -2223,17 +2224,12 @@ def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[st
             {"extractor_args": {"youtube": {"player_client": ["ios"]}}},
             False,
         ),
-        (
-            "yt_nocookie_tv",
-            {"extractor_args": {"youtube": {"player_client": ["tv"]}}},
-            False,
-        ),
     ]
     if has_cookies:
         return base_no_cookie + [
             (
-                "yt_cookie_web_safari",
-                {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+                "yt_cookie_safari_tv",
+                {"extractor_args": {"youtube": {"player_client": ["web_safari", "tv"]}}},
                 True,
             ),
             (
@@ -2747,6 +2743,9 @@ def _extract_ytdlp_sync(
         else [("default", {}, has_cookies)]
     )
 
+    best_low_fallback: Optional[ExtractionResult] = None
+    last_explicit_error: Optional[ExtractionResult] = None
+
     for profile_name, extra_opts, use_cookies in profiles:
         if job_id and job_registry.is_cancelled(job_id):
             raise DownloadCancelledError("CANCELLED_BY_USER")
@@ -2889,6 +2888,7 @@ def _extract_ytdlp_sync(
                     thumb_url=entry.get("thumbnail") or "",
                     headers=dict(sel.get("headers") or {}),
                     format_selector=str(sel.get("format_selector") or ""),
+                    source_profile=profile_name,
                     quality_height=cur_tier,
                     fps=float(sel.get("fps") or 0.0),
                     needs_mtproto=bool(sel.get("needs_mtproto")),
@@ -2897,7 +2897,7 @@ def _extract_ytdlp_sync(
 
         if not slides:
             if explicit_error:
-                return ExtractionResult(
+                last_explicit_error = ExtractionResult(
                     ok=False,
                     url=raw_url,
                     canonical_url=canonical,
@@ -2920,7 +2920,7 @@ def _extract_ytdlp_sync(
             else determine_music_button_mode(has_vid, music_title, max_dur)
         )
 
-        return ExtractionResult(
+        candidate = ExtractionResult(
             ok=True,
             url=raw_url,
             canonical_url=canonical,
@@ -2954,7 +2954,25 @@ def _extract_ytdlp_sync(
             is_slideshow=len(slides) > 1,
         )
 
-    return None
+        # اگر در یوتیوب پروفایل فعلی فقط <=360p برگرداند، متوقف نشو؛ به عنوان پشتیبان نگه دار و پروفایل بعدی را برای 480p+ چک کن
+        if platform == "youtube" and quality in ("standard", "480") and cur_height < 480:
+            log.info(
+                "yt-dlp [%s] only yielded %dp (max=%dp) for %s; trying next profile for >=480p",
+                profile_name,
+                cur_height,
+                best_max_h,
+                canonical,
+            )
+            if best_low_fallback is None or (cur_height, best_max_h) > (
+                best_low_fallback.current_height,
+                best_low_fallback.max_available_height,
+            ):
+                best_low_fallback = candidate
+            continue
+
+        return candidate
+
+    return best_low_fallback or last_explicit_error
 
 
 async def _extract_ytdlp(
@@ -3370,6 +3388,18 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 # ۱۲. دانلود فایل روی سرور اصلی (زیر ۵۰ مگابایت) + MP3 تطبیقی یوتیوب
 # =========================================================
 
+def _cleanup_temp_stem(output_template: str) -> None:
+    base_stem = Path(output_template).name.split(".", 1)[0]
+    if not base_stem:
+        return
+    for leftover in temp_store.base_dir.glob(f"{base_stem}*"):
+        try:
+            if leftover.is_file():
+                leftover.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def _ytdlp_download_file_sync(
     source_url: str,
     output_template: str,
@@ -3379,6 +3409,8 @@ def _ytdlp_download_file_sync(
     job_id: str = "",
     quality_label: str = "",
     max_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
+    preferred_profile: str = "",
+    target_min_height: int = 0,
 ) -> Optional[Path]:
     base_opts = _build_ytdlp_base_opts(platform)
     has_cookies = bool(base_opts.get("cookiefile"))
@@ -3388,28 +3420,40 @@ def _ytdlp_download_file_sync(
         else [("default", {}, has_cookies)]
     )
 
+    if preferred_profile:
+        profiles = sorted(profiles, key=lambda item: 0 if item[0] == preferred_profile else 1)
+
     q = (quality or "standard").strip().lower()
     if q == "1080":
-        generic_fmt = (
+        strict_fmt = (
             "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
         )
+        loose_fmt = f"{strict_fmt}/best"
     elif q == "720":
-        generic_fmt = (
+        strict_fmt = (
             "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+            "bestvideo[height<=720]+bestaudio/best[height<=720]"
         )
+        loose_fmt = f"{strict_fmt}/best"
     elif q == "hd":
-        generic_fmt = (
+        strict_fmt = (
             "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
         )
+        loose_fmt = f"{strict_fmt}/best"
     else:
-        generic_fmt = (
-            f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
+        strict_fmt = (
+            "bestvideo[height<=520][height>=400][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=520][height>=400]+bestaudio/"
+            "bestvideo[width<=900][width>=700][ext=mp4]+bestaudio[ext=m4a]/"
+            "best[height<=520][height>=400][ext=mp4]"
+        )
+        loose_fmt = (
+            f"{strict_fmt}/"
             f"best[height<=480][ext=mp4]/"
             f"best[ext=mp4][filesize<={max_bytes}]/"
             f"bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
@@ -3459,62 +3503,79 @@ def _ytdlp_download_file_sync(
         if job_id and d.get("status") == "started":
             job_registry.update(job_id, stage="merging", percent=95.0, speed_bps=0.0)
 
-    for prof_idx, (profile_name, extra_opts, use_cookies) in enumerate(profiles):
-        if job_id and job_registry.is_cancelled(job_id):
-            raise DownloadCancelledError("CANCELLED_BY_USER")
+    # پاس ۱: حفظ دقیق کیفیت هدف (بدون سقوط بی‌صدا به 360p وقتی 480p وجود دارد)
+    # پاس ۲: فقط اگر هیچ پروفایلی نتوانست نسخه سخت‌گیرانه را بگیرد، الگوی عمومی اجرا می‌شود
+    enforce_strict = bool(platform == "youtube" and q == "standard" and target_min_height >= 480)
+    passes = (True, False) if enforce_strict else (False,)
 
-        opts = dict(base_opts)
-        opts.update(extra_opts)
-        if not use_cookies:
-            opts.pop("cookiefile", None)
+    for strict_pass in passes:
+        for prof_idx, (profile_name, extra_opts, use_cookies) in enumerate(profiles):
+            if job_id and job_registry.is_cancelled(job_id):
+                raise DownloadCancelledError("CANCELLED_BY_USER")
 
-        active_fmt = (
-            f"{format_selector}/{generic_fmt}"
-            if (prof_idx == 0 and format_selector)
-            else generic_fmt
-        )
-        opts.update(
-            {
-                "skip_download": False,
-                "noplaylist": True,
-                "format": active_fmt,
-                "merge_output_format": "mp4",
-                "outtmpl": output_template,
-                "max_filesize": max_bytes,
-                "progress_hooks": [_progress_hook],
-                "postprocessor_hooks": [_pp_hook],
-            }
-        )
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(source_url, download=True)
-                if not info:
-                    continue
-                if expected_mp4.exists() and expected_mp4.stat().st_size > 1024:
-                    return expected_mp4
-                filename = ydl.prepare_filename(info)
-                p = Path(filename)
-                if p.exists() and p.stat().st_size > 1024:
-                    return p
-                mp4_p = p.with_suffix(".mp4")
-                if mp4_p.exists() and mp4_p.stat().st_size > 1024:
-                    return mp4_p
-        except DownloadCancelledError:
-            base_stem = Path(output_template).name.split(".", 1)[0]
-            for leftover in temp_store.base_dir.glob(f"{base_stem}*"):
-                try:
-                    leftover.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            raise
-        except Exception as exc:
-            log.warning(
-                "yt-dlp file download failed [%s] for %s: %s",
-                profile_name,
-                source_url,
-                str(exc).replace("\n", " ")[:240],
+            opts = dict(base_opts)
+            opts.update(extra_opts)
+            if not use_cookies:
+                opts.pop("cookiefile", None)
+
+            fallback_fmt = strict_fmt if strict_pass else loose_fmt
+            if (
+                strict_pass
+                and prof_idx == 0
+                and format_selector
+                and (not preferred_profile or profile_name == preferred_profile)
+            ):
+                active_fmt = f"{format_selector}/{strict_fmt}"
+            elif (
+                not strict_pass
+                and not enforce_strict
+                and prof_idx == 0
+                and format_selector
+            ):
+                active_fmt = f"{format_selector}/{loose_fmt}"
+            else:
+                active_fmt = fallback_fmt
+
+            opts.update(
+                {
+                    "skip_download": False,
+                    "noplaylist": True,
+                    "format": active_fmt,
+                    "merge_output_format": "mp4",
+                    "outtmpl": output_template,
+                    "max_filesize": max_bytes,
+                    "progress_hooks": [_progress_hook],
+                    "postprocessor_hooks": [_pp_hook],
+                }
             )
-            continue
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(source_url, download=True)
+                    if not info:
+                        _cleanup_temp_stem(output_template)
+                        continue
+                    if expected_mp4.exists() and expected_mp4.stat().st_size > 1024:
+                        return expected_mp4
+                    filename = ydl.prepare_filename(info)
+                    p = Path(filename)
+                    if p.exists() and p.stat().st_size > 1024:
+                        return p
+                    mp4_p = p.with_suffix(".mp4")
+                    if mp4_p.exists() and mp4_p.stat().st_size > 1024:
+                        return mp4_p
+            except DownloadCancelledError:
+                _cleanup_temp_stem(output_template)
+                raise
+            except Exception as exc:
+                _cleanup_temp_stem(output_template)
+                log.warning(
+                    "yt-dlp file download failed [%s|strict=%s] for %s: %s",
+                    profile_name,
+                    strict_pass,
+                    source_url,
+                    str(exc).replace("\n", " ")[:240],
+                )
+                continue
     return None
 
 
@@ -3620,6 +3681,8 @@ async def download_slide_to_temp(
                 job_id,
                 q_label,
                 max_allowed,
+                slide.source_profile,
+                int(slide.quality_height or slide.height or 0),
             )
             if yt_path and yt_path.exists():
                 if yt_path.stat().st_size > max_allowed:
@@ -3722,14 +3785,10 @@ def _ytdlp_download_audio_raw_sync(
                     duration = int(float(info.get("duration") or 0))
                     return filename, title, author, duration
         except DownloadCancelledError:
-            stem = Path(output_template).name.split(".", 1)[0]
-            for leftover in temp_store.base_dir.glob(f"{stem}*"):
-                try:
-                    leftover.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            _cleanup_temp_stem(output_template)
             raise
         except Exception as exc:
+            _cleanup_temp_stem(output_template)
             log.warning("yt-dlp audio download [%s] failed: %s", profile_name, str(exc)[:220])
             continue
     return None, "", "", 0
