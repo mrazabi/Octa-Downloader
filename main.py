@@ -5,6 +5,7 @@
 - سرو کردن فایل‌های موقت با لینک امضاشده (/temp/{file_name})
 - معماری درخواستی هوشمند موزیک (۳حالته) + کیفیت پیش‌فرض 480p و دکمه «کیفیت بالاتر» (1080p/720p)
 - کارت پیشرفت زنده (دانلود، ادغام، آپلود) همراه با دکمه «❌ لغو عملیات»
+- رفع قطعی خطاهای ارسال فایل‌های سنگین (HTTP/1.1 + حفظ فایل موقت و Fallback مستقیم پس از خطای کانال پل)
 """
 
 from __future__ import annotations
@@ -289,7 +290,7 @@ def _get_tg_http() -> httpx.AsyncClient:
     global _tg_http
     if _tg_http is None or _tg_http.is_closed:
         _tg_http = httpx.AsyncClient(
-            http2=True,
+            http2=False,
             timeout=httpx.Timeout(180.0, connect=15.0),
             limits=httpx.Limits(max_connections=40, max_keepalive_connections=15),
         )
@@ -796,11 +797,14 @@ async def _upload_slide_to_bridge(
             job_id=job_id,
             quality_label=q_label,
         )
-    finally:
+    except DownloadCancelledError:
         if temp_fid:
             temp_store.delete_file(temp_fid)
+        raise
 
     if ok and msg_id:
+        if temp_fid:
+            temp_store.delete_file(temp_fid)
         return {
             "channel_id": BRIDGE_CHANNEL_ID,
             "message_id": msg_id,
@@ -1061,7 +1065,11 @@ async def _handle_user_social_link(
 
     if cached_media:
         await redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
-        cached_h = int(cached_media.get("quality_height") or q_meta.get("hd_target_height" if is_hd else "current_height") or 0)
+        cached_h = int(
+            cached_media.get("quality_height")
+            or q_meta.get("hd_target_height" if is_hd else "current_height")
+            or 0
+        )
         footer_cached = _brand_footer(quality_height=cached_h, is_hd=is_hd)
         kb = build_post_keyboard(
             url_hash=url_hash,
@@ -1227,22 +1235,23 @@ async def _handle_user_social_link(
                     )
                     return
                 if rec and rec.path.exists():
-                    if s0.needs_bridge and BRIDGE_CHANNEL_ID:
-                        br = await _upload_slide_to_bridge(
-                            s0,
-                            result.canonical_url,
-                            result.platform,
-                            quality=quality,
-                            job_id=job.job_id,
-                        )
-                        if br:
-                            await redis_pool.save_bridge_cache(cache_hash, {"items": [br]})
-                            sent_ok, last_err = await _deliver_from_bridge(
-                                chat_id, [br], footer, kb, message_id
+                    try:
+                        if s0.needs_bridge and BRIDGE_CHANNEL_ID:
+                            br = await _upload_slide_to_bridge(
+                                s0,
+                                result.canonical_url,
+                                result.platform,
+                                quality=quality,
+                                job_id=job.job_id,
                             )
-                            saved_fid = str(br.get("dl_file_id") or "")
-                    else:
-                        try:
+                            if br:
+                                await redis_pool.save_bridge_cache(cache_hash, {"items": [br]})
+                                sent_ok, last_err = await _deliver_from_bridge(
+                                    chat_id, [br], footer, kb, message_id
+                                )
+                                saved_fid = str(br.get("dl_file_id") or "")
+
+                        if not sent_ok and rec.path.exists():
                             sent_ok, _, saved_fid, last_err = await _upload_local_file_to_chat(
                                 chat_id=chat_id,
                                 media_type=s0.media_type,
@@ -1256,8 +1265,8 @@ async def _handle_user_social_link(
                                 job_id=job.job_id,
                                 quality_label=q_lbl,
                             )
-                        finally:
-                            temp_store.delete_file(rec.file_id)
+                    finally:
+                        temp_store.delete_file(rec.file_id)
                 else:
                     last_err = last_err or "دانلود فایل روی سرور ناموفق بود."
 
@@ -1308,6 +1317,7 @@ async def _handle_user_social_link(
                 )
                 if not rec:
                     continue
+                used_bridge = False
                 if sl.needs_bridge and BRIDGE_CHANNEL_ID:
                     br = await _upload_slide_to_bridge(
                         sl,
@@ -1322,7 +1332,8 @@ async def _handle_user_social_link(
                             slide_items.append(
                                 {"media_type": sl.media_type, "value": str(br["dl_file_id"])}
                             )
-                elif rec.signed_url:
+                            used_bridge = True
+                if not used_bridge and rec.signed_url:
                     slide_items.append({"media_type": sl.media_type, "value": rec.signed_url})
             pct_sl = 20.0 + ((idx + 1) / max(1, len(valid_slides))) * 50.0
             job_registry.update(job.job_id, stage="downloading", percent=pct_sl)
