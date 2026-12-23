@@ -5,6 +5,7 @@
 - پنل شیشه‌ای تنظیمات زنده ادمین (/panel) + گزارش سهمیه کاربران (/credits)
 - مدل کردیت ثابت (480p رایگان | MP3 ≤ 20m رایگان | MP3 طولانی و 720p = 1 کردیت | 1080p = 2 کردیت)
 - کش کانال پل (با کسر کردیت ثابت و مصرف ۰ بایت ترافیک Railway) + کارت پیشرفت زنده و قانون ۲مرحله‌ای لغو
+- موتور آپلود سریع استریم غیرهمگام ۵۱۲ کیلوبایتی روی IPv4 به Telegram Bot API
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import aiofiles
 import httpx
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -36,7 +38,6 @@ from downloader import (
     DownloadCancelledError,
     ExtractionResult,
     MediaSlide,
-    ProgressFileReader,
     RecognizedTrack,
     close_downloader,
     delegate_to_mtproto_uploader,
@@ -493,10 +494,16 @@ def _build_cancel_keyboard(job_id: str) -> Dict[str, Any]:
 def _get_tg_http() -> httpx.AsyncClient:
     global _tg_http
     if _tg_http is None or _tg_http.is_closed:
+        limits = httpx.Limits(max_connections=40, max_keepalive_connections=15)
+        transport = httpx.AsyncHTTPTransport(
+            local_address="0.0.0.0",
+            limits=limits,
+            retries=1,
+        )
         _tg_http = httpx.AsyncClient(
             http2=False,
+            transport=transport,
             timeout=httpx.Timeout(180.0, connect=15.0),
-            limits=httpx.Limits(max_connections=40, max_keepalive_connections=15),
         )
     return _tg_http
 
@@ -736,7 +743,7 @@ async def _live_progress_watcher(
 
 
 # =========================================================
-# ۵. ارسال رسانه (تکی، اسلایدر بومی sendRichMessage، آلبوم و کانال پل)
+# ۵. ارسال رسانه (استریم ۵۱۲KB، اسلایدر بومی sendRichMessage، آلبوم و کانال پل)
 # =========================================================
 
 async def _upload_local_file_to_chat(
@@ -755,6 +762,8 @@ async def _upload_local_file_to_chat(
     job_id: str = "",
     quality_label: str = "",
 ) -> Tuple[bool, Optional[int], str, str]:
+    if not BOT_TOKEN:
+        return False, None, "", "DOWNLOADER_BOT_TOKEN is not configured"
     if not file_path.exists():
         return False, None, "", "فایل محلی پیدا نشد."
 
@@ -796,25 +805,104 @@ async def _upload_local_file_to_chat(
         if duration > 0:
             payload["duration"] = duration
 
+    boundary = f"----OctaUpload{uuid.uuid4().hex}"
+    prefix_parts: List[bytes] = []
+    for k, v in payload.items():
+        if v is None:
+            continue
+        if isinstance(v, (dict, list)):
+            val_str = json.dumps(v, ensure_ascii=False)
+        elif isinstance(v, bool):
+            val_str = "true" if v else "false"
+        else:
+            val_str = str(v)
+        prefix_parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{val_str}\r\n".encode("utf-8")
+        )
+
+    safe_fname = file_path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+    prefix_parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_fname}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+    )
+    prefix_bytes = b"".join(prefix_parts)
+    suffix_bytes = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    file_size = file_path.stat().st_size
+    total_len = len(prefix_bytes) + file_size + len(suffix_bytes)
+
+    if job_id:
+        job_registry.update(
+            job_id,
+            stage="uploading",
+            percent=2.0,
+            downloaded_bytes=0,
+            total_bytes=file_size,
+            speed_bps=0.0,
+            quality_label=quality_label or None,
+        )
+
+    async def _body_stream():
+        yield prefix_bytes
+        sent = 0
+        start_t = time.monotonic()
+        last_upd = 0.0
+        async with aiofiles.open(file_path, "rb") as af:
+            while True:
+                if job_id and job_registry.is_cancelled(job_id):
+                    raise DownloadCancelledError("CANCELLED_BY_USER")
+                chunk = await af.read(512 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+                sent += len(chunk)
+                if job_id:
+                    now = time.monotonic()
+                    if now - last_upd >= 0.3 or sent >= file_size:
+                        elapsed = max(0.05, now - start_t)
+                        pct = (sent / file_size * 100.0) if file_size > 0 else 50.0
+                        job_registry.update(
+                            job_id,
+                            stage="uploading",
+                            percent=min(99.0, pct),
+                            downloaded_bytes=sent,
+                            total_bytes=file_size,
+                            speed_bps=sent / elapsed,
+                        )
+                        last_upd = now
+        yield suffix_bytes
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(total_len),
+    }
+
     try:
-        with ProgressFileReader(file_path, job_id=job_id, quality_label=quality_label) as fh:
-            res = await tg_api(
-                method,
-                payload=payload,
-                files={field_name: (file_path.name, fh, mime)},
-                timeout=180.0,
-            )
+        resp = await _get_tg_http().post(
+            url,
+            content=_body_stream(),
+            headers=headers,
+            timeout=180.0,
+        )
+        try:
+            res = resp.json()
+        except Exception:
+            return False, None, "", f"Unexpected HTTP {resp.status_code}"
     except DownloadCancelledError:
         raise
     except Exception as exc:
+        log.warning("Telegram upload %s error: %s", method, exc)
         return False, None, "", str(exc)
 
-    if res.get("ok") and isinstance(res.get("result"), dict):
+    if isinstance(res, dict) and res.get("ok") and isinstance(res.get("result"), dict):
         msg_obj = res["result"]
         msg_id = int(msg_obj.get("message_id") or 0) or None
         _, fid = _extract_file_id_from_msg(msg_obj)
         return True, msg_id, fid, ""
-    return False, None, "", str(res.get("description") or "خطا در آپلود فایل به تلگرام")
+    return False, None, "", str((res or {}).get("description") or "خطا در آپلود فایل به تلگرام")
 
 
 async def _send_single_by_ref(
