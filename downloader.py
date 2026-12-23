@@ -10,7 +10,7 @@
 4. قطع خودکار پروفایل کند زیر 120KB/s و سوییچ فوری به پروفایل‌های جایگزین با حفظ دقیق کیفیت 480p
 5. پشتیبانی از ویدیوهای عریض (1920x800) و عمودی Shorts (480x854 / 720x1280 / 1080x1920)
 6. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
-7. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده و Cancel
+7. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده، Cancel و تایم‌اوت تراز‌شده (290s)
 """
 
 from __future__ import annotations
@@ -845,7 +845,7 @@ def _get_mtproto_http() -> httpx.AsyncClient:
     if _mtproto_http is None or _mtproto_http.is_closed or _mtproto_loop_id != loop_id:
         _mtproto_http = httpx.AsyncClient(
             http2=False,
-            timeout=httpx.Timeout(320.0, connect=15.0),
+            timeout=httpx.Timeout(300.0, connect=15.0),
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=6),
         )
         _mtproto_loop_id = loop_id
@@ -4357,6 +4357,7 @@ async def delegate_to_mtproto_uploader(
     ارسال کار دانلود و آپلود ویدیوی ۵۰ تا ۳۵۰ مگابایتی به سرویس رایگان کمکی MTProto.
     - دانلود مستقیم از یوتیوب داخل خود سرویس کمکی انجام می‌شود (صفر ترافیک دوبرابر).
     - در صورت خواب بودن سرویس روی Railway (502/503/504)، خودکار با /health بیدار و دوباره ارسال می‌شود.
+    - تایم‌اوت درخواست ۲۹۰ ثانیه (تراز‌شده با ۲۶۵ ثانیه در سرویس سوم و ۳۳۰ ثانیه در @AIOctabot).
     - پس از آپلود به BRIDGE_CHANNEL_ID، فقط message_id و حجم واقعی فایل برگردانده می‌شود.
     """
     base_url = _mtproto_url()
@@ -4403,7 +4404,7 @@ async def delegate_to_mtproto_uploader(
                     f"{base_url}/api/upload",
                     headers=headers,
                     json=payload,
-                    timeout=httpx.Timeout(310.0, connect=20.0),
+                    timeout=httpx.Timeout(290.0, connect=20.0),
                 )
                 if resp.status_code in (502, 503, 504) and attempt == 0:
                     log.info("MTProto uploader sleeping (HTTP %s); waking via /health...", resp.status_code)
