@@ -3,13 +3,13 @@
 انتخاب هوشمند کیفیت (480p پیش‌فرض + 720p + 1080p + MP3 تطبیقی یوتیوب)،
 اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص موزیک (On-Demand).
 
-نسخه کامل ارتقایافته (گام ۲ از ۵):
-1. رفع باگ تشخیص رزولوشن 1080p و 720p برای ویدیوهای سینمایی عریض (1920x800) و عمودی (1080x1920)
-2. اولویت‌دهی هوشمند به H.264 و 30fps (بهینه‌سازی ۴۰ تا ۶۰ درصدی ترافیک Railway)
-3. خواندن زنده تمام سقف‌های حجم و مدت‌زمان از credits_manager (پنل /panel)
-4. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
-5. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با همگام‌سازی پیشرفت زنده و Cancel
-6. ثبت reached_upload_stage برای اجرای دقیق قانون دو مرحله‌ای بازگشت کردیت هنگام لغو
+نسخه کامل بهینه‌شده (رفع کندی 24KB/s و خطای SABR/Format یوتیوب):
+1. دانلود تکه‌ای 10MB + هم‌زمانی 4 رشته + اجبار IPv4 برای دور زدن تراتلینگ یوتیوب
+2. اولویت کلاینت‌های بدون کوکی (android_vr -> ios -> tv) جهت دور زدن محدودیت SABR اکانت
+3. رفع باگ Requested format is not available با الگوی fallback فرمت بین پروفایل‌ها
+4. رفع باگ تشخیص رزولوشن 1080p و 720p برای ویدیوهای عریض (1920x800) و عمودی (1080x1920)
+5. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
+6. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده و Cancel
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ import aiofiles
 import httpx
 import yt_dlp
 
+import config as _cfg
 from config import (
     ACRCLOUD_ACCESS_KEY,
     ACRCLOUD_ACCESS_SECRET,
@@ -85,6 +86,8 @@ def _mtproto_secret() -> str:
 
 def _bridge_channel_id_env() -> int:
     raw = os.getenv("BRIDGE_CHANNEL_ID", "").strip()
+    if not raw:
+        raw = str(getattr(_cfg, "BRIDGE_CHANNEL_ID", "") or "").strip()
     try:
         return int(raw) if raw else 0
     except ValueError:
@@ -2145,7 +2148,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۱۰. لایه جامع yt-dlp (رفع باگ 1080p عریض/عمودی + 30fps + تفکیک 480/720/1080/MP3)
+# ۱۰. لایه جامع yt-dlp (رفع کندی/SABR + 1080p عریض/عمودی + 30fps + 480/720/1080/MP3)
 # =========================================================
 
 class _YtDlpLogger:
@@ -2175,10 +2178,14 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
         "cachedir": False,
         "noplaylist": (platform == "youtube"),
         "playlistend": MAX_SLIDES_PER_POST,
-        "socket_timeout": 15,
-        "retries": 2,
+        "socket_timeout": 25,
+        "retries": 3,
+        "fragment_retries": 3,
         "extractor_retries": 2,
         "geo_bypass": True,
+        "source_address": "0.0.0.0",
+        "http_chunk_size": 10 * 1024 * 1024,
+        "concurrent_fragment_downloads": 4,
     }
     if platform == "youtube":
         opts["js_runtimes"] = {"deno": {}, "node": {}}
@@ -2200,48 +2207,42 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
 
 
 def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
+    """
+    اولویت‌بندی کلاینت‌های یوتیوب:
+    ابتدا کلاینت‌های سریع بدون کوکی (android_vr -> ios -> tv) تا درگیر محدودیت SABR اکانت نشوند،
+    و سپس در صورت نیاز (مثل ویدیوهای دارای محدودیت سنی) کلاینت‌های کوکی‌دار.
+    """
+    base_no_cookie: List[Tuple[str, Dict[str, Any], bool]] = [
+        (
+            "yt_nocookie_android_vr",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+            False,
+        ),
+        (
+            "yt_nocookie_ios",
+            {"extractor_args": {"youtube": {"player_client": ["ios"]}}},
+            False,
+        ),
+        (
+            "yt_nocookie_tv",
+            {"extractor_args": {"youtube": {"player_client": ["tv"]}}},
+            False,
+        ),
+    ]
     if has_cookies:
-        return [
-            ("yt_cookie_default", {}, True),
+        return base_no_cookie + [
             (
                 "yt_cookie_web_safari",
                 {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
                 True,
             ),
             (
-                "yt_cookie_tv",
-                {"extractor_args": {"youtube": {"player_client": ["tv", "web"]}}},
+                "yt_cookie_default",
+                {},
                 True,
-            ),
-            (
-                "yt_cookie_mweb",
-                {"extractor_args": {"youtube": {"player_client": ["mweb"]}}},
-                True,
-            ),
-            (
-                "yt_nocookie_android_vr",
-                {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-                False,
             ),
         ]
-    return [
-        ("yt_default", {}, False),
-        (
-            "yt_android_vr",
-            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
-            False,
-        ),
-        (
-            "yt_ios_tv",
-            {"extractor_args": {"youtube": {"player_client": ["ios", "tv"]}}},
-            False,
-        ),
-        (
-            "yt_mweb",
-            {"extractor_args": {"youtube": {"player_client": ["mweb"]}}},
-            False,
-        ),
-    ]
+    return base_no_cookie + [("yt_default", {}, False)]
 
 
 def _classify_resolution_tier(width: int, height: int) -> int:
@@ -3388,28 +3389,26 @@ def _ytdlp_download_file_sync(
     )
 
     q = (quality or "standard").strip().lower()
-    if format_selector:
-        fmt_selector = format_selector
-    elif q == "1080":
-        fmt_selector = (
+    if q == "1080":
+        generic_fmt = (
             "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
         )
     elif q == "720":
-        fmt_selector = (
+        generic_fmt = (
             "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=720]+bestaudio/best[height<=720]"
+            "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
         )
     elif q == "hd":
-        fmt_selector = (
+        generic_fmt = (
             "bestvideo[height<=1080][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=720][fps<=32][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
         )
     else:
-        fmt_selector = (
+        generic_fmt = (
             f"bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/"
             f"best[height<=480][ext=mp4]/"
             f"best[ext=mp4][filesize<={max_bytes}]/"
@@ -3460,7 +3459,7 @@ def _ytdlp_download_file_sync(
         if job_id and d.get("status") == "started":
             job_registry.update(job_id, stage="merging", percent=95.0, speed_bps=0.0)
 
-    for profile_name, extra_opts, use_cookies in profiles:
+    for prof_idx, (profile_name, extra_opts, use_cookies) in enumerate(profiles):
         if job_id and job_registry.is_cancelled(job_id):
             raise DownloadCancelledError("CANCELLED_BY_USER")
 
@@ -3468,11 +3467,17 @@ def _ytdlp_download_file_sync(
         opts.update(extra_opts)
         if not use_cookies:
             opts.pop("cookiefile", None)
+
+        active_fmt = (
+            f"{format_selector}/{generic_fmt}"
+            if (prof_idx == 0 and format_selector)
+            else generic_fmt
+        )
         opts.update(
             {
                 "skip_download": False,
                 "noplaylist": True,
-                "format": fmt_selector,
+                "format": active_fmt,
                 "merge_output_format": "mp4",
                 "outtmpl": output_template,
                 "max_filesize": max_bytes,
