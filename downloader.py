@@ -3,13 +3,14 @@
 انتخاب هوشمند کیفیت (480p پیش‌فرض + 720p + 1080p + MP3 تطبیقی یوتیوب)،
 اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص موزیک (On-Demand).
 
-نسخه اصلاح‌شده (تضمین 480p + رفع کندی 24KB/s و دور زدن SABR):
-1. جلوگیری از توقف استخراج روی 360p: اگر پروفایلی فقط 360p داد، خودکار سراغ پروفایل بعدی برای 480p/720p/1080p می‌رود
-2. ذخیره source_profile روی اسلاید و قفل کردن دانلود روی همان پروفایل و رزولوشن 480p (بدون سقوط بی‌صدا به 360p)
-3. دانلود تکه‌ای 10MB + هم‌زمانی 4 رشته + اجبار IPv4 برای حفظ سرعت بالا و دور زدن تراتلینگ یوتیوب
-4. رفع باگ تشخیص رزولوشن 1080p و 720p برای ویدیوهای عریض (1920x800) و عمودی (1080x1920)
-5. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
-6. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده و Cancel
+نسخه کامل بهینه‌شده (رفع مکث 12% و 18% + حفظ دقیق 480p/720p/1080p + ضد-تراتلینگ):
+1. فعال‌سازی cachedir دیسک برای yt-dlp/Deno جهت حذف تأخیر تحلیل اولیه (12%)
+2. دانلود مستقیم و موازی لینک‌های رمزگشایی‌شده ویدیو و صدا در تکه‌های 9MB روی IPv4 + ادغام فوری ffmpeg (حذف مکث 18%)
+3. اولویت yt_cookie_default در استخراج برای دریافت کامل جدول فرمت‌ها (480p/720p/1080p و حجم دقیق)
+4. قطع خودکار پروفایل کند زیر 120KB/s و سوییچ فوری به پروفایل‌های جایگزین با حفظ دقیق کیفیت 480p
+5. پشتیبانی از ویدیوهای عریض (1920x800) و عمودی Shorts (480x854 / 720x1280 / 1080x1920)
+6. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
+7. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده و Cancel
 """
 
 from __future__ import annotations
@@ -102,11 +103,15 @@ def is_mtproto_ready(settings: Optional[CreditSettings] = None) -> bool:
 
 
 # =========================================================
-# ۲. استثنای لغو عملیات، مدیریت Jobهای زنده و کارت پیشرفت مدرن
+# ۲. استثناها، مدیریت Jobهای زنده و کارت پیشرفت مدرن
 # =========================================================
 
 class DownloadCancelledError(Exception):
     """پرتاب می‌شود زمانی که کاربر دکمه «لغو عملیات» را بزند."""
+
+
+class _ThrottledDownloadError(Exception):
+    """پرتاب می‌شود زمانی که سرعت دانلود یک پروفایل بیش از چند ثانیه زیر 120KB/s بماند."""
 
 
 @dataclass
@@ -526,6 +531,8 @@ class MediaSlide:
     local_path: str = ""
     format_selector: str = ""
     source_profile: str = ""
+    video_stream_url: str = ""
+    audio_stream_url: str = ""
     quality_height: int = 0
     fps: float = 0.0
 
@@ -2149,7 +2156,7 @@ async def _extract_cobalt(
 
 
 # =========================================================
-# ۱۰. لایه جامع yt-dlp (تضمین 480p + رفع کندی/SABR + 1080p عریض/عمودی)
+# ۱۰. لایه جامع yt-dlp (کش دیسک + استخراج دقیق + دانلود ضد-تراتلینگ)
 # =========================================================
 
 class _YtDlpLogger:
@@ -2176,7 +2183,7 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
         "no_warnings": False,
         "logger": _YtDlpLogger(),
         "skip_download": True,
-        "cachedir": False,
+        "cachedir": str(temp_store.base_dir / "ytdlp_cache"),
         "noplaylist": (platform == "youtube"),
         "playlistend": MAX_SLIDES_PER_POST,
         "socket_timeout": 25,
@@ -2187,6 +2194,7 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
         "source_address": "0.0.0.0",
         "http_chunk_size": 10 * 1024 * 1024,
         "concurrent_fragment_downloads": 4,
+        "throttledratelimit": 100 * 1024,
     }
     if platform == "youtube":
         opts["js_runtimes"] = {"deno": {}, "node": {}}
@@ -2209,14 +2217,34 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
 
 def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
     """
-    ترکیب چندکلاینته یوتیوب:
-    - اول بدون کوکی (android_vr+tv و ios) تا درگیر محدودیت SABR اکانت نشوند
-    - سپس کوکی‌دار سریع (web_safari با استریم HLS سریع و بدون تراتلینگ + default با Chunking 10MB)
+    اولویت دقیق کلاینت‌های یوتیوب:
+    - اول yt_cookie_default (کامل‌ترین لیست فرمت 480p/720p/1080p و حجم دقیق)
+    - پشتیبان سریع در صورت تراتل شدن دانلود: web_safari (HLS سریع) -> android_vr بدون کوکی -> ios بدون کوکی
     """
-    base_no_cookie: List[Tuple[str, Dict[str, Any], bool]] = [
+    if has_cookies:
+        return [
+            ("yt_cookie_default", {}, True),
+            (
+                "yt_cookie_web_safari",
+                {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+                True,
+            ),
+            (
+                "yt_nocookie_android_vr",
+                {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
+                False,
+            ),
+            (
+                "yt_nocookie_ios",
+                {"extractor_args": {"youtube": {"player_client": ["ios"]}}},
+                False,
+            ),
+        ]
+    return [
+        ("yt_default", {}, False),
         (
-            "yt_nocookie_vr_tv",
-            {"extractor_args": {"youtube": {"player_client": ["android_vr", "tv"]}}},
+            "yt_nocookie_android_vr",
+            {"extractor_args": {"youtube": {"player_client": ["android_vr"]}}},
             False,
         ),
         (
@@ -2225,20 +2253,6 @@ def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[st
             False,
         ),
     ]
-    if has_cookies:
-        return base_no_cookie + [
-            (
-                "yt_cookie_safari_tv",
-                {"extractor_args": {"youtube": {"player_client": ["web_safari", "tv"]}}},
-                True,
-            ),
-            (
-                "yt_cookie_default",
-                {},
-                True,
-            ),
-        ]
-    return base_no_cookie + [("yt_default", {}, False)]
 
 
 def _classify_resolution_tier(width: int, height: int) -> int:
@@ -2344,7 +2358,6 @@ def _pick_best_audio_stream(audio_only: List[Dict[str, Any]], duration_sec: floa
 
     def _score(f: Dict[str, Any]) -> Tuple[int, float]:
         abr = float(f.get("abr") or f.get("tbr") or 128.0)
-        # اولویت با بازه بهینه موبایل 96-135kbps برای صرفه‌جویی در ترافیک Railway
         in_sweet_spot = 1 if 88.0 <= abr <= 138.0 else 0
         return (in_sweet_spot, -abs(abr - 128.0))
 
@@ -2381,7 +2394,7 @@ def _select_ytdlp_quality(
         vcodec = f.get("vcodec") or "none"
         acodec = f.get("acodec") or "none"
         if vcodec != "none" and acodec != "none":
-            if proto not in ("m3u8", "m3u8_native", "http_dash_segments"):
+            if platform == "youtube" or proto not in ("m3u8", "m3u8_native", "http_dash_segments"):
                 muxed.append(f)
         elif vcodec != "none" and acodec == "none":
             video_only.append(f)
@@ -2422,9 +2435,11 @@ def _select_ytdlp_quality(
             sz = _estimate_format_bytes(f, float(duration_sec))
             if sz == 0 or sz <= byte_limit:
                 fps = float(f.get("fps") or 30.0)
+                proto = (f.get("protocol") or "").lower()
                 cands.append(
                     {
                         "kind": "muxed",
+                        "is_hls": proto in ("m3u8", "m3u8_native", "http_dash_segments"),
                         "v": f,
                         "a": None,
                         "tier": target_tier,
@@ -2449,9 +2464,11 @@ def _select_ytdlp_quality(
                 total_sz = (v_sz + audio_size) if (v_sz > 0 and audio_size > 0) else v_sz
                 if total_sz == 0 or total_sz <= byte_limit:
                     fps = float(f.get("fps") or 30.0)
+                    proto = (f.get("protocol") or "").lower()
                     cands.append(
                         {
                             "kind": "dash",
+                            "is_hls": proto in ("m3u8", "m3u8_native", "http_dash_segments"),
                             "v": f,
                             "a": best_audio,
                             "tier": target_tier,
@@ -2473,6 +2490,7 @@ def _select_ytdlp_quality(
         return max(
             cands,
             key=lambda c: (
+                0 if c.get("is_hls") else 1,
                 1 if c["h264"] else 0,
                 1 if c["is_30fps"] else 0,
                 1 if (c["size"] == 0 or c["size"] <= SAFE_VIDEO_BUDGET_BYTES) else 0,
@@ -2571,7 +2589,6 @@ def _select_ytdlp_quality(
 
     # ۵) حالت پیش‌فرض (standard / 480p)
     else:
-        # ویدیوهای یوتیوب طولانی‌تر از سقف 720p (پیش‌فرض ۲۵ دقیقه) -> کارت تمیز MP3 بدون دانلود ویدیوی حجیم
         if platform == "youtube" and duration_sec > int(settings.max_720_min) * 60:
             return {
                 "ok": True,
@@ -2591,7 +2608,6 @@ def _select_ytdlp_quality(
 
         chosen = best_480 or best_360 or best_720_light or best_1080_light
         if not chosen and platform == "youtube" and can_mp3:
-            # حتی 480p/360p هم بالای ۴۹ مگابایت شده -> ارسال کارت MP3 (+ دکمه 720p اگر با MTProto مجاز باشد)
             return {
                 "ok": True,
                 "audio_only_card": True,
@@ -2621,12 +2637,25 @@ def _select_ytdlp_quality(
         if v_fmt.get("http_headers"):
             best_headers.update(v_fmt["http_headers"])
 
-        if chosen["kind"] == "muxed":
+        a_proto = (a_fmt.get("protocol") or "").lower() if isinstance(a_fmt, dict) else ""
+        a_is_hls = a_proto in ("m3u8", "m3u8_native", "http_dash_segments")
+        can_direct_streams = (not chosen.get("is_hls")) and (not a_is_hls)
+
+        if chosen["kind"] == "muxed" and not chosen.get("is_hls") and platform != "youtube":
             direct_u = str(v_fmt.get("url") or "")
             fmt_sel = str(v_fmt.get("format_id") or "")
+            v_stream_u = ""
+            a_stream_u = ""
+        elif chosen["kind"] == "muxed":
+            direct_u = ""
+            fmt_sel = str(v_fmt.get("format_id") or "")
+            v_stream_u = str(v_fmt.get("url") or "") if can_direct_streams else ""
+            a_stream_u = ""
         else:
             direct_u = ""
             fmt_sel = f"{v_fmt.get('format_id')}+{a_fmt.get('format_id')}"
+            v_stream_u = str(v_fmt.get("url") or "") if can_direct_streams else ""
+            a_stream_u = str(a_fmt.get("url") or "") if (can_direct_streams and a_fmt) else ""
 
         show_720 = bool(best_720 and cur_tier < 720)
         show_1080 = bool(best_1080 and cur_tier < 1080)
@@ -2639,6 +2668,8 @@ def _select_ytdlp_quality(
             "media_type": "video",
             "direct_url": direct_u,
             "format_selector": fmt_sel,
+            "video_stream_url": v_stream_u,
+            "audio_stream_url": a_stream_u,
             "size_bytes": est_size,
             "width": cur_w,
             "height": cur_h,
@@ -2672,6 +2703,8 @@ def _select_ytdlp_quality(
                 "media_type": "photo" if is_photo else "video",
                 "direct_url": direct,
                 "format_selector": "",
+                "video_stream_url": "",
+                "audio_stream_url": "",
                 "size_bytes": size,
                 "width": int(entry.get("width") or 0),
                 "height": int(entry.get("height") or 0),
@@ -2702,6 +2735,8 @@ def _select_ytdlp_quality(
             "media_type": "photo",
             "direct_url": thumb,
             "format_selector": "",
+            "video_stream_url": "",
+            "audio_stream_url": "",
             "size_bytes": 0,
             "width": 0,
             "height": 0,
@@ -2743,8 +2778,16 @@ def _extract_ytdlp_sync(
         else [("default", {}, has_cookies)]
     )
 
-    best_low_fallback: Optional[ExtractionResult] = None
+    best_fallback: Optional[ExtractionResult] = None
     last_explicit_error: Optional[ExtractionResult] = None
+
+    def _cand_score(r: ExtractionResult) -> Tuple[int, int, int, int]:
+        return (
+            1 if r.current_height == 480 else 0,
+            1 if r.can_720 else 0,
+            1 if r.can_1080 else 0,
+            int(r.max_available_height or r.current_height or 0),
+        )
 
     for profile_name, extra_opts, use_cookies in profiles:
         if job_id and job_registry.is_cancelled(job_id):
@@ -2826,7 +2869,6 @@ def _extract_ytdlp_sync(
                 )
                 continue
 
-            # حالت کارت صوتی MP3 برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p>50MB)
             if sel.get("audio_only_card"):
                 vid_dur = int(float(entry.get("duration") or info.get("duration") or 0))
                 return ExtractionResult(
@@ -2889,6 +2931,8 @@ def _extract_ytdlp_sync(
                     headers=dict(sel.get("headers") or {}),
                     format_selector=str(sel.get("format_selector") or ""),
                     source_profile=profile_name,
+                    video_stream_url=str(sel.get("video_stream_url") or ""),
+                    audio_stream_url=str(sel.get("audio_stream_url") or ""),
                     quality_height=cur_tier,
                     fps=float(sel.get("fps") or 0.0),
                     needs_mtproto=bool(sel.get("needs_mtproto")),
@@ -2913,7 +2957,6 @@ def _extract_ytdlp_sync(
         has_music = bool(music_title)
         cur_height = max((int(s.quality_height or s.height or 0) for s in slides), default=0)
 
-        # در یوتیوب دکمه MP3 جایگزین دکمه تشخیص موزیک می‌شود تا کاربر گیج نشود
         music_btn_mode = (
             "none"
             if platform == "youtube"
@@ -2954,25 +2997,23 @@ def _extract_ytdlp_sync(
             is_slideshow=len(slides) > 1,
         )
 
-        # اگر در یوتیوب پروفایل فعلی فقط <=360p برگرداند، متوقف نشو؛ به عنوان پشتیبان نگه دار و پروفایل بعدی را برای 480p+ چک کن
-        if platform == "youtube" and quality in ("standard", "480") and cur_height < 480:
+        # اگر در یوتیوب حالت استاندارد دقیقاً 480p پیدا نشد (مثلاً فقط 360p یا فقط 720p داد)، پروفایل بعدی را هم بررسی کن
+        if platform == "youtube" and quality in ("standard", "480") and cur_height != 480:
             log.info(
-                "yt-dlp [%s] only yielded %dp (max=%dp) for %s; trying next profile for >=480p",
+                "yt-dlp [%s] yielded %dp (720=%s, max=%dp) for %s; checking next profile for 480p",
                 profile_name,
                 cur_height,
+                can_720,
                 best_max_h,
                 canonical,
             )
-            if best_low_fallback is None or (cur_height, best_max_h) > (
-                best_low_fallback.current_height,
-                best_low_fallback.max_available_height,
-            ):
-                best_low_fallback = candidate
+            if best_fallback is None or _cand_score(candidate) > _cand_score(best_fallback):
+                best_fallback = candidate
             continue
 
         return candidate
 
-    return best_low_fallback or last_explicit_error
+    return best_fallback or last_explicit_error
 
 
 async def _extract_ytdlp(
@@ -3199,7 +3240,6 @@ async def extract_social_media(
             tried_layers=tried,
         )
 
-    # محاسبه سقف مجاز حجم برای مرحله Probe بر اساس کیفیت درخواستی
     if q_norm == "1080":
         probe_max_bytes = (
             min(int(settings.max_1080_mb), 350) * 1024 * 1024
@@ -3385,7 +3425,7 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۱۲. دانلود فایل روی سرور اصلی (زیر ۵۰ مگابایت) + MP3 تطبیقی یوتیوب
+# ۱۲. دانلود فایل روی سرور اصلی (دانلود مستقیم موازی + yt-dlp پشتیبان + MP3)
 # =========================================================
 
 def _cleanup_temp_stem(output_template: str) -> None:
@@ -3449,8 +3489,11 @@ def _ytdlp_download_file_sync(
         strict_fmt = (
             "bestvideo[height<=520][height>=400][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=520][height>=400]+bestaudio/"
+            "bestvideo[width<=520][width>=400][height<=960][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[width<=520][width>=400][height<=960]+bestaudio/"
             "bestvideo[width<=900][width>=700][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=520][height>=400][ext=mp4]"
+            "best[height<=520][height>=400][ext=mp4]/"
+            "best[height<=520][height>=400]"
         )
         loose_fmt = (
             f"{strict_fmt}/"
@@ -3461,57 +3504,73 @@ def _ytdlp_download_file_sync(
         )
 
     expected_mp4 = Path(output_template.replace("%(ext)s", "mp4"))
-    last_hook_t = 0.0
-
-    def _progress_hook(d: Dict[str, Any]) -> None:
-        nonlocal last_hook_t
-        if job_id and job_registry.is_cancelled(job_id):
-            raise DownloadCancelledError("CANCELLED_BY_USER")
-        if not job_id:
-            return
-        status = d.get("status")
-        now = time.monotonic()
-        if status == "downloading":
-            if now - last_hook_t < 0.25:
-                return
-            last_hook_t = now
-            dl = int(d.get("downloaded_bytes") or 0)
-            tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
-            spd = float(d.get("speed") or 0.0)
-            pct = (dl / tot * 90.0) if tot > 0 else 35.0
-            job_registry.update(
-                job_id,
-                stage="downloading",
-                percent=max(5.0, min(90.0, pct)),
-                downloaded_bytes=dl,
-                total_bytes=tot,
-                speed_bps=spd,
-                quality_label=quality_label or None,
-            )
-        elif status == "finished":
-            job_registry.update(
-                job_id,
-                stage="merging",
-                percent=92.0,
-                speed_bps=0.0,
-                quality_label=quality_label or None,
-            )
-
-    def _pp_hook(d: Dict[str, Any]) -> None:
-        if job_id and job_registry.is_cancelled(job_id):
-            raise DownloadCancelledError("CANCELLED_BY_USER")
-        if job_id and d.get("status") == "started":
-            job_registry.update(job_id, stage="merging", percent=95.0, speed_bps=0.0)
-
-    # پاس ۱: حفظ دقیق کیفیت هدف (بدون سقوط بی‌صدا به 360p وقتی 480p وجود دارد)
-    # پاس ۲: فقط اگر هیچ پروفایلی نتوانست نسخه سخت‌گیرانه را بگیرد، الگوی عمومی اجرا می‌شود
     enforce_strict = bool(platform == "youtube" and q == "standard" and target_min_height >= 480)
     passes = (True, False) if enforce_strict else (False,)
 
-    for strict_pass in passes:
+    for pass_idx, strict_pass in enumerate(passes):
         for prof_idx, (profile_name, extra_opts, use_cookies) in enumerate(profiles):
             if job_id and job_registry.is_cancelled(job_id):
                 raise DownloadCancelledError("CANCELLED_BY_USER")
+
+            has_more_attempts = (prof_idx < len(profiles) - 1) or (pass_idx < len(passes) - 1)
+            last_hook_t = 0.0
+            slow_since = 0.0
+
+            def _progress_hook(d: Dict[str, Any]) -> None:
+                nonlocal last_hook_t, slow_since
+                if job_id and job_registry.is_cancelled(job_id):
+                    raise DownloadCancelledError("CANCELLED_BY_USER")
+                status = d.get("status")
+                now = time.monotonic()
+                if status == "downloading":
+                    dl = int(d.get("downloaded_bytes") or 0)
+                    tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                    spd = float(d.get("speed") or 0.0)
+
+                    # قطع فوری پروفایل تراتل‌شده زیر 120KB/s پس از ۸ ثانیه و سوییچ به پروفایل بعدی
+                    if (
+                        platform == "youtube"
+                        and has_more_attempts
+                        and spd > 0
+                        and spd < 120 * 1024
+                        and (tot == 0 or (tot - dl) > 2 * 1024 * 1024)
+                    ):
+                        if slow_since == 0.0:
+                            slow_since = now
+                        elif now - slow_since >= 8.0:
+                            raise _ThrottledDownloadError(f"THROTTLED:{int(spd / 1024)}KB/s")
+                    elif spd >= 120 * 1024:
+                        slow_since = 0.0
+
+                    if not job_id or (now - last_hook_t < 0.25):
+                        return
+                    last_hook_t = now
+                    pct = (dl / tot * 90.0) if tot > 0 else 35.0
+                    job_registry.update(
+                        job_id,
+                        stage="downloading",
+                        percent=max(5.0, min(90.0, pct)),
+                        downloaded_bytes=dl,
+                        total_bytes=tot,
+                        speed_bps=spd,
+                        quality_label=quality_label or None,
+                    )
+                elif status == "finished":
+                    slow_since = 0.0
+                    if job_id:
+                        job_registry.update(
+                            job_id,
+                            stage="merging",
+                            percent=92.0,
+                            speed_bps=0.0,
+                            quality_label=quality_label or None,
+                        )
+
+            def _pp_hook(d: Dict[str, Any]) -> None:
+                if job_id and job_registry.is_cancelled(job_id):
+                    raise DownloadCancelledError("CANCELLED_BY_USER")
+                if job_id and d.get("status") == "started":
+                    job_registry.update(job_id, stage="merging", percent=95.0, speed_bps=0.0)
 
             opts = dict(base_opts)
             opts.update(extra_opts)
@@ -3555,17 +3614,29 @@ def _ytdlp_download_file_sync(
                         _cleanup_temp_stem(output_template)
                         continue
                     if expected_mp4.exists() and expected_mp4.stat().st_size > 1024:
+                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return expected_mp4
                     filename = ydl.prepare_filename(info)
                     p = Path(filename)
                     if p.exists() and p.stat().st_size > 1024:
+                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return p
                     mp4_p = p.with_suffix(".mp4")
                     if mp4_p.exists() and mp4_p.stat().st_size > 1024:
+                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return mp4_p
             except DownloadCancelledError:
                 _cleanup_temp_stem(output_template)
                 raise
+            except _ThrottledDownloadError as th:
+                _cleanup_temp_stem(output_template)
+                log.warning(
+                    "yt-dlp slow profile aborted [%s|strict=%s] (%s); switching to next profile...",
+                    profile_name,
+                    strict_pass,
+                    th,
+                )
+                continue
             except Exception as exc:
                 _cleanup_temp_stem(output_template)
                 log.warning(
@@ -3577,6 +3648,182 @@ def _ytdlp_download_file_sync(
                 )
                 continue
     return None
+
+
+async def _download_youtube_direct_av(
+    slide: MediaSlide,
+    out_mp4: Path,
+    max_allowed: int,
+    job_id: str = "",
+    quality_label: str = "",
+) -> Optional[Path]:
+    """دانلود مستقیم و موازی لینک‌های رمزگشایی‌شده ویدیو و صدا (تکه‌های 9MB روی IPv4) + ادغام فوری ffmpeg."""
+    v_url = (slide.video_stream_url or "").strip()
+    a_url = (slide.audio_stream_url or "").strip()
+    if not v_url:
+        return None
+
+    base_headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
+    v_tmp = out_mp4.with_name(f"{out_mp4.stem}_v.tmp")
+    a_tmp = out_mp4.with_name(f"{out_mp4.stem}_a.tmp")
+
+    prog: Dict[str, Any] = {
+        "v_dl": 0,
+        "a_dl": 0,
+        "v_tot": 0,
+        "a_tot": 0,
+        "start": time.monotonic(),
+        "last_upd": 0.0,
+        "slow_since": 0.0,
+    }
+
+    async def _fetch_chunked(
+        client: httpx.AsyncClient, url: str, dest: Path, dl_key: str, tot_key: str
+    ) -> None:
+        chunk_size = 9 * 1024 * 1024
+        offset = 0
+        total_len = 0
+        async with aiofiles.open(dest, "wb") as f:
+            while True:
+                if job_id and job_registry.is_cancelled(job_id):
+                    raise DownloadCancelledError("CANCELLED_BY_USER")
+                end = offset + chunk_size - 1
+                if total_len > 0 and end >= total_len:
+                    end = total_len - 1
+                req_h = {**base_headers, "Range": f"bytes={offset}-{end}"}
+                async with client.stream("GET", url, headers=req_h, follow_redirects=True) as resp:
+                    if resp.status_code == 416:
+                        break
+                    if resp.status_code not in (200, 206):
+                        raise RuntimeError(f"HTTP_{resp.status_code}")
+                    if resp.status_code == 206 and total_len == 0:
+                        cr = resp.headers.get("content-range") or ""
+                        m = re.search(r"/(\d+)$", cr)
+                        if m:
+                            total_len = int(m.group(1))
+                            prog[tot_key] = total_len
+                    elif resp.status_code == 200 and total_len == 0:
+                        cl = resp.headers.get("content-length")
+                        if cl and cl.isdigit():
+                            total_len = int(cl)
+                            prog[tot_key] = total_len
+
+                    got_in_range = 0
+                    async for data in resp.aiter_bytes(chunk_size=131072):
+                        if job_id and job_registry.is_cancelled(job_id):
+                            raise DownloadCancelledError("CANCELLED_BY_USER")
+                        await f.write(data)
+                        n = len(data)
+                        got_in_range += n
+                        offset += n
+                        prog[dl_key] = offset
+
+                        cur_dl = prog["v_dl"] + prog["a_dl"]
+                        both_totals_known = prog["v_tot"] > 0 and (not a_url or prog["a_tot"] > 0)
+                        cur_tot = (
+                            (prog["v_tot"] + prog["a_tot"])
+                            if both_totals_known
+                            else max(int(slide.size_bytes or 0), prog["v_tot"] + prog["a_tot"])
+                        )
+                        if cur_dl > max_allowed:
+                            raise ValueError("FILE_TOO_LARGE")
+
+                        now = time.monotonic()
+                        elapsed = max(0.2, now - prog["start"])
+                        spd = cur_dl / elapsed
+
+                        if (
+                            elapsed >= 3.0
+                            and spd < 120 * 1024
+                            and (cur_tot == 0 or (cur_tot - cur_dl) > 2 * 1024 * 1024)
+                        ):
+                            if prog["slow_since"] == 0.0:
+                                prog["slow_since"] = now
+                            elif now - prog["slow_since"] >= 6.0:
+                                raise _ThrottledDownloadError(f"DIRECT_THROTTLED:{int(spd / 1024)}KB/s")
+                        elif spd >= 120 * 1024:
+                            prog["slow_since"] = 0.0
+
+                        if job_id and (now - prog["last_upd"] >= 0.25):
+                            prog["last_upd"] = now
+                            pct = (cur_dl / cur_tot * 90.0) if cur_tot > 0 else 45.0
+                            job_registry.update(
+                                job_id,
+                                stage="downloading",
+                                percent=max(18.0, min(90.0, pct)),
+                                downloaded_bytes=cur_dl,
+                                total_bytes=cur_tot,
+                                speed_bps=spd,
+                                quality_label=quality_label or None,
+                            )
+
+                    if resp.status_code == 200 or (total_len > 0 and offset >= total_len) or got_in_range == 0:
+                        break
+
+    transport_kwargs: Dict[str, Any] = {"local_address": "0.0.0.0"}
+    if EXTRACTOR_PROXY:
+        transport_kwargs["proxy"] = EXTRACTOR_PROXY
+
+    try:
+        async with httpx.AsyncClient(
+            http2=False,
+            transport=httpx.AsyncHTTPTransport(**transport_kwargs),
+            timeout=httpx.Timeout(45.0, connect=10.0),
+        ) as dl_client:
+            if a_url:
+                await asyncio.gather(
+                    _fetch_chunked(dl_client, v_url, v_tmp, "v_dl", "v_tot"),
+                    _fetch_chunked(dl_client, a_url, a_tmp, "a_dl", "a_tot"),
+                )
+            else:
+                await _fetch_chunked(dl_client, v_url, v_tmp, "v_dl", "v_tot")
+
+        if not v_tmp.exists() or v_tmp.stat().st_size < 1024:
+            return None
+
+        if not a_url:
+            shutil.move(str(v_tmp), str(out_mp4))
+            return out_mp4
+
+        if not a_tmp.exists() or a_tmp.stat().st_size < 512:
+            return None
+
+        if job_id:
+            job_registry.update(
+                job_id, stage="merging", percent=93.0, speed_bps=0.0, quality_label=quality_label or None
+            )
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(v_tmp), "-i", str(a_tmp),
+            "-c", "copy", "-movflags", "+faststart", str(out_mp4),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=45.0)
+        if proc.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 2048:
+            log.info(
+                "YouTube direct AV downloaded & merged [%s] (%.1fMB)",
+                quality_label,
+                out_mp4.stat().st_size / (1024 * 1024),
+            )
+            return out_mp4
+        return None
+    except DownloadCancelledError:
+        out_mp4.unlink(missing_ok=True)
+        raise
+    except ValueError as ve:
+        out_mp4.unlink(missing_ok=True)
+        if str(ve) == "FILE_TOO_LARGE":
+            slide.too_large = True
+        return None
+    except Exception as exc:
+        out_mp4.unlink(missing_ok=True)
+        log.warning("YouTube direct AV failed (%s); falling back to yt-dlp...", exc)
+        return None
+    finally:
+        v_tmp.unlink(missing_ok=True)
+        a_tmp.unlink(missing_ok=True)
 
 
 async def download_slide_to_temp(
@@ -3609,7 +3856,7 @@ async def download_slide_to_temp(
         fid, tmp_path = temp_store.allocate_path(default_ext)
         downloaded_ok = False
 
-        if slide.direct_url:
+        if slide.direct_url and platform != "youtube":
             client = _get_http_client()
             headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
             try:
@@ -3669,6 +3916,21 @@ async def download_slide_to_temp(
                 tmp_path.unlink(missing_ok=True)
                 log.debug("Direct stream download failed: %s", exc)
 
+        if not downloaded_ok and platform == "youtube" and slide.video_stream_url and slide.media_type == "video":
+            direct_mp4 = await _download_youtube_direct_av(
+                slide=slide,
+                out_mp4=tmp_path,
+                max_allowed=max_allowed,
+                job_id=job_id,
+                quality_label=q_label,
+            )
+            if slide.too_large:
+                tmp_path.unlink(missing_ok=True)
+                return None
+            if direct_mp4 and direct_mp4.exists():
+                tmp_path = direct_mp4
+                downloaded_ok = True
+
         if not downloaded_ok and fallback_page_url and slide.media_type == "video":
             tmpl = str(temp_store.base_dir / f"{fid}.%(ext)s")
             yt_path = await asyncio.to_thread(
@@ -3724,37 +3986,45 @@ def _ytdlp_download_audio_raw_sync(
     base_opts = _build_ytdlp_base_opts("youtube")
     has_cookies = bool(base_opts.get("cookiefile"))
     profiles = _build_youtube_client_profiles(has_cookies)
-    last_hook_t = 0.0
 
-    def _progress_hook(d: Dict[str, Any]) -> None:
-        nonlocal last_hook_t
+    for prof_idx, (profile_name, extra_opts, use_cookies) in enumerate(profiles):
         if job_id and job_registry.is_cancelled(job_id):
             raise DownloadCancelledError("CANCELLED_BY_USER")
-        if not job_id:
-            return
-        status = d.get("status")
-        now = time.monotonic()
-        if status == "downloading":
-            if now - last_hook_t < 0.25:
-                return
-            last_hook_t = now
-            dl = int(d.get("downloaded_bytes") or 0)
-            tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
-            spd = float(d.get("speed") or 0.0)
-            pct = 12.0 + ((dl / tot * 48.0) if tot > 0 else 25.0)
-            job_registry.update(
-                job_id,
-                stage="downloading",
-                percent=min(60.0, pct),
-                downloaded_bytes=dl,
-                total_bytes=tot,
-                speed_bps=spd,
-                quality_label="MP3",
-            )
 
-    for profile_name, extra_opts, use_cookies in profiles:
-        if job_id and job_registry.is_cancelled(job_id):
-            raise DownloadCancelledError("CANCELLED_BY_USER")
+        has_more = prof_idx < len(profiles) - 1
+        last_hook_t = 0.0
+        slow_since = 0.0
+
+        def _progress_hook(d: Dict[str, Any]) -> None:
+            nonlocal last_hook_t, slow_since
+            if job_id and job_registry.is_cancelled(job_id):
+                raise DownloadCancelledError("CANCELLED_BY_USER")
+            status = d.get("status")
+            now = time.monotonic()
+            if status == "downloading":
+                dl = int(d.get("downloaded_bytes") or 0)
+                tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                spd = float(d.get("speed") or 0.0)
+                if has_more and spd > 0 and spd < 100 * 1024 and (tot == 0 or (tot - dl) > 1024 * 1024):
+                    if slow_since == 0.0:
+                        slow_since = now
+                    elif now - slow_since >= 8.0:
+                        raise _ThrottledDownloadError(f"AUDIO_THROTTLED:{int(spd / 1024)}KB/s")
+                elif spd >= 100 * 1024:
+                    slow_since = 0.0
+                if not job_id or (now - last_hook_t < 0.25):
+                    return
+                last_hook_t = now
+                pct = 12.0 + ((dl / tot * 48.0) if tot > 0 else 25.0)
+                job_registry.update(
+                    job_id,
+                    stage="downloading",
+                    percent=min(60.0, pct),
+                    downloaded_bytes=dl,
+                    total_bytes=tot,
+                    speed_bps=spd,
+                    quality_label="MP3",
+                )
 
         opts = dict(base_opts)
         opts.update(extra_opts)
@@ -3787,6 +4057,10 @@ def _ytdlp_download_audio_raw_sync(
         except DownloadCancelledError:
             _cleanup_temp_stem(output_template)
             raise
+        except _ThrottledDownloadError as th:
+            _cleanup_temp_stem(output_template)
+            log.warning("yt-dlp audio slow [%s] (%s); switching profile...", profile_name, th)
+            continue
         except Exception as exc:
             _cleanup_temp_stem(output_template)
             log.warning("yt-dlp audio download [%s] failed: %s", profile_name, str(exc)[:220])
