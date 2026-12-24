@@ -2,11 +2,11 @@
 لایه مدیریت استخر چنداکانتی Upstash Redis (از طریق REST API) همراه با کش لایه اول در RAM.
 
 مسئولیت‌ها:
-1. یکسان‌سازی کامل لینک‌های سوشال (حذف قطعی تمام پارامترهای ردیابی اینستاگرام و ایکس برای جلوگیری از تکرار در کش).
-2. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core).
-3. پخش هوشمند کش‌های پرمصرف روی استخر اکانت‌های اضافه با SHA-256 Hash Sharding.
-4. جابه‌جایی خودکار (Auto-Failover) در صورت پر شدن سقف ۵۰۰ هزار دستور ماهانه یا خطای شبکه.
-5. جداسازی کامل file_id هر ربات (dl در برابر main) و اشتراک‌گذاری کپشن، متادیتا و کانال پل.
+1. یکسان‌سازی کامل لینک‌های سوشال و محاسبه هش یکتا.
+2. آرشیو دائمی دوکلیدی موزیک (بر اساس Shazam Track Key و Artist|Title) بدون انقضا و مشترک بین هر دو ربات.
+3. خواندن یکجای اطلاعات پست در یک Pipeline واحد جهت کاهش ۵ برابری تأخیر Upstash.
+4. مدیریت وضعیت تلاش مجدد ۳ مرحله‌ای دکمه «موزیک اشتباه بود؟» و ابطال کش اشتباه.
+5. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core) و Sharding هوشمند روی اکانت‌های اضافه.
 """
 
 from __future__ import annotations
@@ -40,10 +40,8 @@ from config import (
 
 log = logging.getLogger("octa.redis_pool")
 
-# ساعت رسمی ایران (+03:30) جهت صفر شدن دقیق سهمیه‌ها در نیمه‌شب تهران
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
-# کلیدواژه‌های خطای اتمام سقف Upstash یا محدودیت نرخ درخواست
 QUOTA_HINTS: Tuple[str, ...] = (
     "max requests",
     "limit exceeded",
@@ -57,7 +55,6 @@ QUOTA_HINTS: Tuple[str, ...] = (
     "readonly",
 )
 
-# پارامترهای ردیابی و تبلیغاتی برای سایر پلتفرم‌ها
 NOISE_QUERY_KEYS: Set[str] = {
     "fbclid", "gclid", "dclid", "msclkid", "igsh", "igshid", "fqnt",
     "avpt", "cnvx", "gwpx", "si", "feature", "ref", "ref_src", "ref_url",
@@ -66,7 +63,6 @@ NOISE_QUERY_KEYS: Set[str] = {
     "timestamp", "checksum",
 }
 
-# نقشه دامنه‌های معادل و میرورها برای تبدیل به دامنه مرجع واحد
 INSTAGRAM_ALIASES: Set[str] = {
     "instagram.com", "instagr.am",
     "ddinstagram.com", "d.ddinstagram.com",
@@ -75,7 +71,6 @@ INSTAGRAM_ALIASES: Set[str] = {
 }
 X_ALIASES: Set[str] = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"}
 
-# الگوهای یکسان‌سازی قطعی مسیر پست‌های اینستاگرام و ایکس
 _IG_MEDIA_PATH_RE = re.compile(
     r"^/(?:[^/]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]+)/?$",
     re.IGNORECASE,
@@ -85,11 +80,9 @@ _X_STATUS_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-# زمان‌های استراحت اکانت معیوب (ثانیه)
 COOLDOWN_QUOTA_SEC = 3600.0
 COOLDOWN_NET_MIN_SEC = 40.0
 COOLDOWN_NET_MAX_SEC = 600.0
-MAX_SEEN_USERS_RAM = 20000
 
 
 # =========================================================
@@ -116,12 +109,6 @@ def normalize_persian_text(raw: str) -> str:
 
 
 def normalize_social_url(raw_url: str) -> str:
-    """
-    پاک‌سازی کامل لینک شبکه اجتماعی تا تمام نسخه‌های یک پست واحد، هش کاملاً یکسانی بسازند:
-    - در اینستاگرام (/p/, /reel/, /tv/) تمام پارامترهای بعد از ? (مثل gwpx, avpt, cnvx, igsh و...) حذف می‌شوند
-      و نام کاربری احتمالی پیش از /p/ یا /reel/ نیز نرمال‌سازی می‌شود.
-    - در ایکس (/status/...) تمام پارامترهای ردیابی حذف می‌شوند.
-    """
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return ""
@@ -144,7 +131,6 @@ def normalize_social_url(raw_url: str) -> str:
             if kind == "reels":
                 kind = "reel"
             shortcode = m_ig.group(2)
-            # حذف قطعی تمام query parameters برای پست‌ها و ریلزهای اینستاگرام
             return f"https://instagram.com/{kind}/{shortcode}/"
         path = re.sub(r"^/reels/", "/reel/", path)
         if len(path) > 1 and not path.endswith("/"):
@@ -182,19 +168,16 @@ def normalize_social_url(raw_url: str) -> str:
 
 
 def compute_url_hash(raw_url: str) -> str:
-    """هش قطعی ۲۰ کاراکتری از لینک تمیزشده (مناسب کلید Redis و callback_data)."""
     canonical = normalize_social_url(raw_url)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
 
 
 def compute_track_hash(artist: str, title: str) -> str:
-    """هش قطعی ۱۶ کاراکتری از نام خواننده و آهنگ."""
     seed = f"{normalize_persian_text(artist)}|{normalize_persian_text(title)}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 def today_tehran_str() -> str:
-    """برگرداندن تاریخ جاری به وقت تهران (YYYY-MM-DD)."""
     return datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d")
 
 
@@ -203,7 +186,7 @@ def today_tehran_str() -> str:
 # =========================================================
 
 class MemoryCache:
-    """جلوگیری از ارسال درخواست‌های تکراری به Upstash جهت حفظ سهمیه ۵۰۰ هزار دستور ماهانه."""
+    """جلوگیری از ارسال درخواست‌های تکراری به Upstash جهت حفظ سرعت و سهمیه ۵۰۰ هزار دستور ماهانه."""
 
     def __init__(self, capacity: int) -> None:
         self._capacity = max(50, capacity)
@@ -341,6 +324,11 @@ class MultiAccountRedisPool:
     def is_configured(self) -> bool:
         return bool(self._core or self._pool)
 
+    @property
+    def is_single_node(self) -> bool:
+        total = (1 if self._core else 0) + len(self._pool)
+        return total == 1
+
     def _client(self) -> httpx.AsyncClient:
         current_loop = id(asyncio.get_running_loop())
         if self._http is None or self._http.is_closed or self._loop_id != current_loop:
@@ -369,7 +357,6 @@ class MultiAccountRedisPool:
         return any(hint in lower for hint in QUOTA_HINTS)
 
     def _select_nodes(self, route_key: str, prefer_core: bool) -> List[RedisNode]:
-        """انتخاب نود مقصد با SHA-256 ثابت و ساخت صف Failover از نودهای سالم."""
         ordered: List[RedisNode] = []
 
         if prefer_core:
@@ -558,6 +545,90 @@ class MultiAccountRedisPool:
         return await self.set_str(key, encoded, ttl=ttl, use_core=use_core, ram_ttl=ram_ttl)
 
     # ---------------------------------------------------------
+    # خواندن یکجا در یک Pipeline واحد (کاهش چشمگیر تأخیر Upstash)
+    # ---------------------------------------------------------
+
+    async def get_many_json(
+        self, keys: List[str], ram_ttl: float = 600.0
+    ) -> Dict[str, Optional[Dict[str, Any]]]:
+        """خواندن هم‌زمان چند کلید کش در یک درخواست Pipeline (در حالت تک‌اکانت) یا موازی (در حالت Sharding)."""
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
+        missing: List[str] = []
+
+        for k in keys:
+            hit = self._ram.read(k)
+            if hit is not None:
+                try:
+                    val = json.loads(hit)
+                    out[k] = val if isinstance(val, dict) else None
+                except Exception:
+                    out[k] = None
+            else:
+                missing.append(k)
+
+        if not missing:
+            return out
+
+        if self.is_single_node:
+            cmds = [["GET", k] for k in missing]
+            ok, results = await self.execute_pipeline(cmds, route_key=missing[0], use_core=False)
+            if ok and len(results) == len(missing):
+                for k, raw in zip(missing, results):
+                    if isinstance(raw, str) and raw.strip():
+                        if ram_ttl > 0:
+                            self._ram.write(k, raw, ttl_sec=ram_ttl)
+                        try:
+                            val = json.loads(raw)
+                            out[k] = val if isinstance(val, dict) else None
+                        except Exception:
+                            out[k] = None
+                    else:
+                        out[k] = None
+                return out
+
+        fetched = await asyncio.gather(
+            *(self.get_json(k, use_core=False, ram_ttl=ram_ttl) for k in missing),
+            return_exceptions=True,
+        )
+        for k, val in zip(missing, fetched):
+            out[k] = val if isinstance(val, dict) else None
+        return out
+
+    async def get_social_bundle(
+        self,
+        url_hash: str,
+        cache_hash: str,
+        bot_tag: Optional[str] = None,
+        include_variants: bool = True,
+    ) -> Dict[str, Any]:
+        """دریافت یکجای meta + media_cache + bridge_cache + پرچم‌های 720/1080/mp3 با کمترین درخواست."""
+        tag = (bot_tag or BOT_CACHE_TAG).lower()
+        k_meta = f"octa:socmeta:{url_hash}"
+        k_soc = f"octa:soc:{tag}:{cache_hash}"
+        k_br = f"octa:bridge:{cache_hash}"
+        keys = [k_meta, k_soc, k_br]
+
+        k_720 = f"octa:soc:{tag}:{url_hash}:720"
+        k_720_b = f"octa:bridge:{url_hash}:720"
+        k_1080 = f"octa:soc:{tag}:{url_hash}:1080"
+        k_1080_b = f"octa:bridge:{url_hash}:1080"
+        k_mp3 = f"octa:soc:{tag}:{url_hash}:mp3"
+        if include_variants:
+            keys.extend([k_720, k_720_b, k_1080, k_1080_b, k_mp3])
+
+        res = await self.get_many_json(keys, ram_ttl=600.0)
+        return {
+            "meta": res.get(k_meta) or {},
+            "cached_media": res.get(k_soc),
+            "bridge_cached": res.get(k_br),
+            "cached_flags": {
+                "has_720_cache": bool(res.get(k_720) or (res.get(k_720_b) or {}).get("items")),
+                "has_1080_cache": bool(res.get(k_1080) or (res.get(k_1080_b) or {}).get("items")),
+                "has_mp3_cache": bool(res.get(k_mp3)),
+            },
+        }
+
+    # ---------------------------------------------------------
     # کش‌های اختصاصی هر ربات + کش‌های مشترک دو ربات
     # ---------------------------------------------------------
 
@@ -597,6 +668,25 @@ class MultiAccountRedisPool:
         return await self.set_json(
             f"octa:socmeta:{url_hash}",
             merged,
+            ttl=SOCIAL_CACHE_TTL_SECONDS,
+            use_core=False,
+            ram_ttl=900.0,
+        )
+
+    async def invalidate_social_music_meta(self, url_hash: str) -> None:
+        """پاک کردن نام موزیک اشتباه کش‌شده برای یک پست تا تلاش مجدد نتیجه جدید بگیرد."""
+        current = await self.get_social_meta(url_hash)
+        if not isinstance(current, dict):
+            return
+        for k in ("music_artist", "music_title", "music_cover", "music_source", "shazam_key"):
+            current.pop(k, None)
+        current["has_music"] = False
+        if current.get("music_button_mode") == "official":
+            current["music_button_mode"] = "detect"
+        current["updated_at"] = int(time.time())
+        await self.set_json(
+            f"octa:socmeta:{url_hash}",
+            current,
             ttl=SOCIAL_CACHE_TTL_SECONDS,
             use_core=False,
             ram_ttl=900.0,
@@ -650,6 +740,95 @@ class MultiAccountRedisPool:
             ram_ttl=1200.0,
         )
 
+    # ---------------------------------------------------------
+    # آرشیو دائمی دوکلیدی موزیک (مشترک بین @AIOctabot و @octadownloaderbot)
+    # ---------------------------------------------------------
+
+    async def lookup_music_archive(
+        self, shazam_key: str = "", track_hash: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """
+        جستجوی فوری در آرشیو دائمی موزیک:
+        ۱) اول با Shazam Track Key (دقیق‌ترین تطابق، مستقل از املای فارسی/انگلیسی)
+        ۲) سپس با Track Hash متنی نرمال‌شده
+        """
+        clean_shz = str(shazam_key or "").strip()
+        clean_th = str(track_hash or "").strip()
+        keys: List[str] = []
+        if clean_shz:
+            keys.append(f"octa:m_arch:shz:{clean_shz}")
+        if clean_th:
+            keys.append(f"octa:m_arch:txt:{clean_th}")
+        if not keys:
+            return None
+
+        found_map = await self.get_many_json(keys, ram_ttl=3600.0)
+        for k in keys:
+            entry = found_map.get(k)
+            if isinstance(entry, dict) and entry.get("channel_id") and entry.get("message_id"):
+                return entry
+        return None
+
+    async def save_music_archive(
+        self,
+        channel_id: int,
+        message_id: int,
+        artist: str,
+        title: str,
+        shazam_key: str = "",
+        track_hash: str = "",
+        duration: int = 0,
+        cover_url: str = "",
+        source: str = "archive",
+    ) -> bool:
+        """ذخیره دائمی (بدون انقضا) شناسه پیام فایل MP3 در کانال آرشیو با هر دو کلید Shazam و متنی."""
+        if not channel_id or not message_id:
+            return False
+        th = (track_hash or "").strip() or compute_track_hash(artist, title)
+        shz = str(shazam_key or "").strip()
+        payload: Dict[str, Any] = {
+            "channel_id": int(channel_id),
+            "message_id": int(message_id),
+            "shazam_key": shz,
+            "track_hash": th,
+            "artist": (artist or "").strip(),
+            "title": (title or "").strip(),
+            "duration": int(duration or 0),
+            "cover_url": (cover_url or "").strip(),
+            "source": source,
+            "ts": int(time.time()),
+        }
+
+        tasks = [self.set_json(f"octa:m_arch:txt:{th}", payload, ttl=None, use_core=False, ram_ttl=3600.0)]
+        if shz:
+            tasks.append(
+                self.set_json(f"octa:m_arch:shz:{shz}", payload, ttl=None, use_core=False, ram_ttl=3600.0)
+            )
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        saved = any(r is True for r in results)
+        if saved:
+            await self.bump_stat("archive_indexed", 1)
+        return saved
+
+    # ---------------------------------------------------------
+    # وضعیت نشست تلاش مجدد ۳ مرحله‌ای «موزیک اشتباه بود؟»
+    # ---------------------------------------------------------
+
+    async def save_music_retry_state(
+        self, token: str, state: Dict[str, Any], ttl_seconds: int = 1800
+    ) -> bool:
+        return await self.set_json(
+            f"octa:mretry:{token}",
+            state,
+            ttl=ttl_seconds,
+            use_core=False,
+            ram_ttl=1800.0,
+        )
+
+    async def get_music_retry_state(self, token: str) -> Optional[Dict[str, Any]]:
+        data = await self.get_json(f"octa:mretry:{token}", use_core=False, ram_ttl=1800.0)
+        return data if isinstance(data, dict) else None
+
     async def save_callback_ref(
         self, token: str, payload: Dict[str, Any], ttl_seconds: int = 7 * 86400
     ) -> bool:
@@ -683,8 +862,6 @@ class MultiAccountRedisPool:
             return False
         if user_id in self._seen_users:
             return True
-        if len(self._seen_users) >= MAX_SEEN_USERS_RAM:
-            self._seen_users.clear()
         self._seen_users.add(user_id)
         ok, _ = await self.execute(
             ["SADD", "octa:dl:users", str(user_id)],
@@ -694,7 +871,6 @@ class MultiAccountRedisPool:
         return ok
 
     async def remove_user(self, user_id: int) -> bool:
-        """حذف کاربری که ربات را بلاک کرده از لیست ارسال همگانی."""
         if not user_id or user_id <= 0:
             return False
         self._seen_users.discard(user_id)
@@ -842,7 +1018,6 @@ class MultiAccountRedisPool:
         }
 
 
-# نمونه سراسری قابل ایمپورت در فایل‌های downloader.py، music_engine.py و main.py
 redis_pool = MultiAccountRedisPool(
     core_account=CORE_REDIS_ACCOUNT,
     extra_accounts=EXTRA_REDIS_ACCOUNTS,
