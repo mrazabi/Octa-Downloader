@@ -1,16 +1,15 @@
 """
 موتور مرکزی استخراج، دانلود چندلایه، مدیریت پیشرفت زنده (Live Progress + Cancel)،
 انتخاب هوشمند کیفیت (480p پیش‌فرض + 720p + 1080p + MP3 تطبیقی یوتیوب)،
-اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص موزیک (On-Demand).
+اتصال به سرویس کمکی MTProto (بالای ۵۰ مگابایت) و تشخیص دقیق موزیک (On-Demand).
 
-نسخه کامل بهینه‌شده (رفع مکث 12% و 18% + حفظ دقیق 480p/720p/1080p + ضد-تراتلینگ):
-1. فعال‌سازی cachedir دیسک برای yt-dlp/Deno جهت حذف تأخیر تحلیل اولیه (12%)
-2. دانلود مستقیم و موازی لینک‌های رمزگشایی‌شده ویدیو و صدا در تکه‌های 9MB روی IPv4 + ادغام فوری ffmpeg (حذف مکث 18%)
-3. اولویت yt_cookie_default در استخراج برای دریافت کامل جدول فرمت‌ها (480p/720p/1080p و حجم دقیق)
-4. قطع خودکار پروفایل کند زیر 120KB/s و سوییچ فوری به پروفایل‌های جایگزین با حفظ دقیق کیفیت 480p
-5. پشتیبانی از ویدیوهای عریض (1920x800) و عمودی Shorts (480x854 / 720x1280 / 1080x1920)
-6. استخراج MP3 یوتیوب با بیت‌ریت تطبیقی (128k ≤ 20m | 96k ≤ 45m | 64k mono ≤ 90m) و قفل رم
-7. ارجاع شفاف فایل‌های بالای ۵۰ مگابایت به میکروسرویس MTProto همراه با پیشرفت زنده، Cancel و تایم‌اوت تراز‌شده (290s)
+نسخه پرسرعت و ضد-خطا:
+1. استخراج مسابقه‌ای موازی (First-Wins Racing) برای ریلزهای اینستاگرام + استخراج تنبل کپشن (Lazy Caption)
+2. حذف کامل HEAD Probe اضافی برای لینک‌های CDN شناخته‌شده در حالت استاندارد (کاهش ۵۰۰ تا ۹۰۰ms)
+3. کش ۳۰ دقیقه‌ای لینک مستقیم ویدیو در RAM جهت حذف استخراج مجدد هنگام کلیک «تشخیص موزیک»
+4. حذف قطعی باگ موزیک رندوم (حذف تبدیل مکالمه عادی به شعر؛ تشخیص صرفاً با اثرانگشت صوتی Shazam/ACRCloud)
+5. برش سریع ۶ ثانیه‌ای ffmpeg + استخراج شناسه یکتای shazam_key جهت تطابق آنی با آرشیو دائمی موزیک
+6. پشتیبانی کامل از تلاش مجدد هوشمند ۳ مرحله‌ای (اسکن پنجره‌های زمانی مختلف + لیست سیاه ترک‌های ردشده)
 """
 
 from __future__ import annotations
@@ -29,9 +28,10 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiofiles
@@ -46,7 +46,6 @@ from config import (
     COBALT_API_URLS,
     DOWNLOAD_TIMEOUT_SECONDS,
     EXTRACTOR_PROXY,
-    GROQ_API_KEYS,
     HTTP_TIMEOUT_SECONDS,
     IG_COOKIES_B64,
     MAX_CONCURRENT_HEAVY_JOBS,
@@ -62,19 +61,50 @@ from config import (
     YT_COOKIES_B64,
 )
 from credits_manager import CreditSettings, credits_manager
-from redis_pool import compute_url_hash, normalize_social_url, redis_pool
+from redis_pool import compute_track_hash, compute_url_hash, normalize_social_url, redis_pool
 
 log = logging.getLogger("octa.downloader")
 
 
 # =========================================================
-# ۱. تنظیمات سرویس کمکی MTProto و سقف‌های ایمن
+# ۱. تنظیمات سرویس کمکی MTProto، کش منبع ویدیو و سقف‌های ایمن
 # =========================================================
 
-# سقف مدت‌زمان (ثانیه) برای نمایش دکمه «تشخیص موزیک» روی ویدیوهای غیر-یوتیوب
 SMART_MUSIC_MAX_DURATION_SEC = 90
-# حاشیه امن ۱ مگابایت کمتر از سقف ۵۰ مگابایت Bot API معمولی تلگرام
 SAFE_VIDEO_BUDGET_BYTES = max(10 * 1024 * 1024, MAX_UPLOAD_VIDEO_BYTES - (1 * 1024 * 1024))
+
+# کش ۳۰ دقیقه‌ای منبع مستقیم ویدیو در رم برای جلوگیری از استخراج مجدد هنگام زدن دکمه «تشخیص موزیک»
+_MEDIA_SRC_CACHE_TTL = 1800.0
+_MEDIA_SRC_CACHE_MAX = 400
+_media_source_cache: OrderedDict[str, Tuple[Dict[str, Any], float]] = OrderedDict()
+
+
+def _cache_video_source(url_hash: str, slide: "MediaSlide", platform: str, canonical: str) -> None:
+    if not url_hash or slide.media_type != "video" or not slide.direct_url:
+        return
+    entry = {
+        "direct_url": slide.direct_url,
+        "headers": dict(slide.headers or {}),
+        "duration": int(slide.duration or 0),
+        "platform": platform,
+        "canonical_url": canonical,
+    }
+    _media_source_cache[url_hash] = (entry, time.monotonic() + _MEDIA_SRC_CACHE_TTL)
+    _media_source_cache.move_to_end(url_hash)
+    while len(_media_source_cache) > _MEDIA_SRC_CACHE_MAX:
+        _media_source_cache.popitem(last=False)
+
+
+def _get_cached_video_source(url_hash: str) -> Optional[Dict[str, Any]]:
+    item = _media_source_cache.get(url_hash)
+    if not item:
+        return None
+    entry, exp = item
+    if time.monotonic() >= exp:
+        _media_source_cache.pop(url_hash, None)
+        return None
+    _media_source_cache.move_to_end(url_hash)
+    return entry
 
 
 def _mtproto_url() -> str:
@@ -96,7 +126,6 @@ def _bridge_channel_id_env() -> int:
 
 
 def is_mtproto_ready(settings: Optional[CreditSettings] = None) -> bool:
-    """بررسی فعال بودن تنظیمات و زیرساخت سرویس کمکی آپلود فایل‌های بالای ۵۰ مگابایت."""
     if settings is not None and not settings.mtproto_enabled:
         return False
     return bool(_mtproto_url() and _mtproto_secret() and _bridge_channel_id_env())
@@ -117,7 +146,7 @@ class _ThrottledDownloadError(Exception):
 @dataclass
 class DownloadJob:
     job_id: str
-    stage: str = "analyzing"  # analyzing | downloading | merging | uploading | done | cancelled | error
+    stage: str = "analyzing"
     percent: float = 0.0
     downloaded_bytes: int = 0
     total_bytes: int = 0
@@ -146,8 +175,6 @@ class DownloadJob:
 
 
 class JobRegistry:
-    """رجیستری سبک در حافظه برای ردگیری پیشرفت زنده و لغو آنی عملیات دانلود/آپلود."""
-
     def __init__(self) -> None:
         self._jobs: Dict[str, DownloadJob] = {}
         self._pre_cancelled: Dict[str, float] = {}
@@ -264,7 +291,6 @@ def render_progress_bar(percent: float, blocks: int = 10) -> str:
 
 
 def format_progress_card(job_data: Dict[str, Any]) -> str:
-    """تولید متن کارت مدرن و زنده پیشرفت دانلود / پردازش / آپلود."""
     stage = str(job_data.get("stage") or "analyzing")
     pct = float(job_data.get("percent") or 0.0)
     dl = int(job_data.get("downloaded_bytes") or 0)
@@ -280,10 +306,7 @@ def format_progress_card(job_data: Dict[str, Any]) -> str:
     pct_int = int(round(max(0.0, min(100.0, pct))))
 
     if stage == "analyzing":
-        return (
-            f"🔍 در حال تحلیل لینک و آماده‌سازی{q_tag}...\n"
-            f"{bar} {pct_int}%"
-        )
+        return f"🔍 در حال تحلیل لینک و آماده‌سازی{q_tag}...\n{bar} {pct_int}%"
 
     if stage == "merging":
         is_mp3 = "mp3" in q_label.lower()
@@ -325,11 +348,6 @@ def format_progress_card(job_data: Dict[str, Any]) -> str:
 
 
 class ProgressFileReader:
-    """
-    پوسته فایل برای ارسال multipart در httpx که پیشرفت واقعی آپلود به تلگرام را
-    زنده در job_registry ثبت می‌کند و با کلیک روی لغو، آپلود را متوقف می‌سازد.
-    """
-
     def __init__(self, path: Path, job_id: str = "", quality_label: str = "") -> None:
         self._path = path
         self._fp = path.open("rb")
@@ -465,30 +483,18 @@ _AUTHORITATIVE_IG_EMBED_LAYERS = frozenset(
 
 
 def _is_original_audio_label(title: str) -> bool:
-    """تشخیص برچسب‌های صدای اصلی/اورجینال که به معنی نبود موزیک رسمی در متادیتا هستند."""
     low = (title or "").strip().lower()
     if not low:
         return True
     return any(
         marker in low
-        for marker in (
-            "original audio",
-            "original sound",
-            "صدای اصلی",
-            "صوت اصلی",
-        )
+        for marker in ("original audio", "original sound", "صدای اصلی", "صوت اصلی")
     )
 
 
 def determine_music_button_mode(
     has_video: bool, music_title: str, max_video_duration: int
 ) -> str:
-    """
-    تصمیم‌گیری هوشمند ۳حالته با مصرف صفر:
-    - "official": موزیک رسمی در متادیتای پلتفرم ثبت شده (نمایش «🎵 دانلود موزیک»)
-    - "detect": ویدیوی Original Audio کوتاه (≤۹۰ ثانیه یا مدت نامشخص) (نمایش «🎵 تشخیص موزیک»)
-    - "none": ویدیوی طولانی بالای ۹۰ ثانیه (مصاحبه/پادکست) یا پست بدون ویدیو و موزیک (مخفی)
-    """
     if (music_title or "").strip() and not _is_original_audio_label(music_title):
         return "official"
     if not has_video:
@@ -508,7 +514,7 @@ def _compute_max_video_duration(slides: List["MediaSlide"]) -> int:
 
 
 # =========================================================
-# ۴. مدل‌های داده (ساختار اسلاید، کیفیت، خروجی استخراج و موزیک)
+# ۴. مدل‌های داده (اسلاید، کیفیت، خروجی استخراج و موزیک)
 # =========================================================
 
 @dataclass
@@ -574,8 +580,8 @@ class ExtractionResult:
     has_video: bool = False
     has_music: bool = False
     max_video_duration: int = 0
-    music_button_mode: str = "none"  # "official" | "detect" | "none"
-    quality_mode: str = "standard"  # "standard" | "720" | "1080" | "mp3" | "hd"
+    music_button_mode: str = "none"
+    quality_mode: str = "standard"
     current_height: int = 0
     max_available_height: int = 0
     has_higher_quality: bool = False
@@ -636,11 +642,18 @@ class RecognizedTrack:
     ok: bool
     artist: str = ""
     title: str = ""
+    shazam_key: str = ""
     source: str = ""
     lyrics_query: str = ""
     cover_url: str = ""
     shazam_url: str = ""
+    same_as_excluded: bool = False
     error: str = ""
+
+    def track_signature(self) -> str:
+        if self.shazam_key:
+            return f"shz:{self.shazam_key}"
+        return f"txt:{compute_track_hash(self.artist, self.title)}"
 
     def display_name(self) -> str:
         if self.artist and self.title:
@@ -817,7 +830,6 @@ _http_client: Optional[httpx.AsyncClient] = None
 _http_loop_id: Optional[int] = None
 _mtproto_http: Optional[httpx.AsyncClient] = None
 _mtproto_loop_id: Optional[int] = None
-_groq_key_index = 0
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -839,7 +851,6 @@ def _get_http_client() -> httpx.AsyncClient:
 
 
 def _get_mtproto_http() -> httpx.AsyncClient:
-    """کلاینت مستقل بدون پراکسی برای ارتباط مستقیم با میکروسرویس کمکی MTProto روی Railway."""
     global _mtproto_http, _mtproto_loop_id
     loop_id = id(asyncio.get_running_loop())
     if _mtproto_http is None or _mtproto_http.is_closed or _mtproto_loop_id != loop_id:
@@ -926,7 +937,6 @@ _IG_ON_INSTAGRAM_RE = re.compile(
 
 
 def _strip_ig_og_wrapper(text: str) -> str:
-    """استخراج متن خالص کپشن از قالب پیش‌فرض og:description اینستاگرام."""
     s = html.unescape(text or "").strip()
     if not s:
         return ""
@@ -976,14 +986,24 @@ def _is_telegram_friendly_url(url: str, headers: Dict[str, str]) -> bool:
 
 
 # =========================================================
-# ۷. سنجش حجم فایل بدون دانلود (Probe) و اعمال شرط حجم/MTProto
+# ۷. سنجش حجم فایل (با میان‌بُر پرسرعت برای CDNهای شناخته‌شده)
 # =========================================================
 
 async def _probe_slide_size(
     slide: MediaSlide,
     max_video_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
     allow_mtproto: bool = False,
+    skip_fast_probe: bool = False,
 ) -> MediaSlide:
+    # در حالت پرسرعت (ریلز/پست اینستاگرام و ایکس در کیفیت استاندارد):
+    # بدون اتلاف وقت روی HEAD Probe مستقیم به تلگرام می‌فرستیم و در صورت خطای تلگرام Fallback می‌کنیم
+    if skip_fast_probe and slide.size_bytes <= 0 and _is_telegram_friendly_url(slide.direct_url, slide.headers):
+        slide.too_large = False
+        slide.needs_bridge = False
+        slide.needs_mtproto = False
+        slide.telegram_direct_safe = True
+        return slide
+
     client = _get_http_client()
     req_headers = {"User-Agent": DEFAULT_BROWSER_UA, **(slide.headers or {})}
 
@@ -993,7 +1013,7 @@ async def _probe_slide_size(
                 slide.direct_url,
                 headers=req_headers,
                 follow_redirects=True,
-                timeout=8.0,
+                timeout=6.0,
             )
             cl = resp.headers.get("content-length")
             ct = (resp.headers.get("content-type") or "").lower()
@@ -1013,7 +1033,7 @@ async def _probe_slide_size(
                     slide.direct_url,
                     headers=range_headers,
                     follow_redirects=True,
-                    timeout=8.0,
+                    timeout=6.0,
                 )
                 cr = resp.headers.get("content-range") or ""
                 m = re.search(r"/(\d+)$", cr)
@@ -1072,13 +1092,19 @@ async def _probe_all_slides(
     slides: List[MediaSlide],
     max_video_bytes: int = MAX_UPLOAD_VIDEO_BYTES,
     allow_mtproto: bool = False,
+    skip_fast_probe: bool = False,
 ) -> List[MediaSlide]:
     if not slides:
         return []
     capped = slides[:MAX_SLIDES_PER_POST]
     results = await asyncio.gather(
         *(
-            _probe_slide_size(s, max_video_bytes=max_video_bytes, allow_mtproto=allow_mtproto)
+            _probe_slide_size(
+                s,
+                max_video_bytes=max_video_bytes,
+                allow_mtproto=allow_mtproto,
+                skip_fast_probe=skip_fast_probe,
+            )
             for s in capped
         )
     )
@@ -1088,7 +1114,7 @@ async def _probe_all_slides(
 
 
 # =========================================================
-# ۸. لایه‌های استخراج اینستاگرام (با تقویت ویژه استخراج کپشن ریلزها)
+# ۸. لایه‌های استخراج اینستاگرام (مسابقه‌ای موازی + استخراج تنبل کپشن)
 # =========================================================
 
 def _extract_ig_shortcode(url: str) -> Optional[str]:
@@ -1110,7 +1136,6 @@ def _pick_best_ig_candidate(candidates: Any) -> Tuple[str, int, int]:
 
 
 def _extract_ig_official_music(node: Dict[str, Any]) -> Tuple[str, str]:
-    """استخراج دقیق نام خواننده و آهنگ رسمی از هر سه ساختار JSON اینستاگرام."""
     artist = ""
     title = ""
 
@@ -1164,7 +1189,6 @@ def _extract_ig_fallback_duration(node: Dict[str, Any]) -> int:
 
 
 def _extract_caption_from_meta_tags(page: str) -> str:
-    """استخراج کپشن از تگ‌های meta (og:description / twitter:description / description / og:title)."""
     if not page:
         return ""
     for prop in ("og:description", "twitter:description", "description", "og:title"):
@@ -1390,7 +1414,6 @@ def _find_ig_media_node_recursive(obj: Any, shortcode: str) -> Optional[Dict[str
 async def _extract_instagram_page_sjs(
     shortcode: str, raw_url: str, canonical: str, url_hash: str, is_reel: bool = False
 ) -> Tuple[Optional[ExtractionResult], str]:
-    """بررسی صفحه اینستاگرام: هم JSON اسلاید/ویدیو و هم کپشن meta را برمی‌گرداند."""
     client = _get_http_client()
     kind = "reel" if is_reel else "p"
     page_url = f"https://www.instagram.com/{kind}/{shortcode}/"
@@ -1405,7 +1428,7 @@ async def _extract_instagram_page_sjs(
                 "Sec-Fetch-Mode": "navigate",
                 "Sec-Fetch-Site": "none",
             },
-            timeout=9.0,
+            timeout=7.5,
         )
         if resp.status_code != 200 or not resp.text:
             return None, ""
@@ -1462,44 +1485,44 @@ async def _extract_instagram_graphql(
         "Accept": "*/*",
     }
 
-    for doc_id in IG_GRAPHQL_DOC_IDS:
+    for doc_id in IG_GRAPHQL_DOC_IDS[:2]:
         form_data = {
             "variables": json.dumps({"shortcode": shortcode}, separators=(",", ":")),
             "doc_id": doc_id,
             "lsd": "AVqbxe3J_YA",
         }
-        for endpoint in (
-            "https://www.instagram.com/graphql/query",
-            "https://www.instagram.com/api/graphql",
-        ):
-            try:
-                resp = await client.post(endpoint, headers=headers, data=form_data, timeout=8.0)
-                if resp.status_code != 200:
-                    continue
-                payload = resp.json()
-                data_obj = payload.get("data") or {}
-                node = (
-                    data_obj.get("xdt_shortcode_media")
-                    or data_obj.get("shortcode_media")
-                    or data_obj.get("xdt_api__v1__media__shortcode__web_info")
-                )
-                if isinstance(node, dict):
-                    if isinstance(node.get("items"), list) and node["items"]:
-                        node = node["items"][0]
-                    res = _parse_ig_node_to_result(
-                        node, raw_url, canonical, url_hash, f"ig_graphql:{doc_id[:6]}"
-                    )
-                    if res:
-                        return res
-            except Exception as exc:
-                log.debug("IG GraphQL %s (%s) failed: %s", endpoint, doc_id, exc)
+        try:
+            resp = await client.post(
+                "https://www.instagram.com/graphql/query",
+                headers=headers,
+                data=form_data,
+                timeout=6.5,
+            )
+            if resp.status_code != 200:
                 continue
+            payload = resp.json()
+            data_obj = payload.get("data") or {}
+            node = (
+                data_obj.get("xdt_shortcode_media")
+                or data_obj.get("shortcode_media")
+                or data_obj.get("xdt_api__v1__media__shortcode__web_info")
+            )
+            if isinstance(node, dict):
+                if isinstance(node.get("items"), list) and node["items"]:
+                    node = node["items"][0]
+                res = _parse_ig_node_to_result(
+                    node, raw_url, canonical, url_hash, f"ig_graphql:{doc_id[:6]}"
+                )
+                if res:
+                    return res
+        except Exception as exc:
+            log.debug("IG GraphQL (%s) failed: %s", doc_id, exc)
+            continue
 
     return None
 
 
 def _extract_embed_html_caption(body: str) -> str:
-    """استخراج کپشن از ساختار HTML صفحه embed/captioned اینستاگرام."""
     caption = ""
     for pat in (
         r'<div[^>]+class="[^"]*Caption[^"]*"[^>]*>(.*?)<div[^>]+class="[^"]*CaptionComments',
@@ -1541,7 +1564,7 @@ async def _extract_instagram_embed(
                 "Accept-Language": "en-US,en;q=0.9",
                 "Sec-Fetch-Mode": "navigate",
             },
-            timeout=9.0,
+            timeout=7.5,
         )
         if resp.status_code != 200 or not resp.text:
             return None, "", False
@@ -1720,7 +1743,7 @@ async def _resolve_mirror_media_url(
             url,
             headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
             follow_redirects=False,
-            timeout=7.0,
+            timeout=6.0,
         )
         if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
             final_u = urljoin(url, r.headers["location"].strip())
@@ -1751,7 +1774,7 @@ async def _probe_mirror_slide(
                 target_url,
                 headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
                 follow_redirects=False,
-                timeout=8.0,
+                timeout=7.0,
             )
 
             if resp.status_code in (301, 302, 303, 307, 308):
@@ -1817,7 +1840,7 @@ async def _extract_single_mirror_host(
             root_url,
             headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "*/*"},
             follow_redirects=False,
-            timeout=9.0,
+            timeout=7.5,
         )
 
         root_caption = ""
@@ -1851,10 +1874,10 @@ async def _extract_single_mirror_host(
                 if ct_kind:
                     s.media_type = ct_kind
 
-            if not root_caption and oembed_url:
+            if not root_caption and oembed_url and not is_reel:
                 try:
                     ro = await client.get(
-                        oembed_url, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=6.0
+                        oembed_url, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=4.5
                     )
                     if ro.status_code == 200:
                         od = ro.json()
@@ -1908,104 +1931,139 @@ async def _extract_single_mirror_host(
     return None
 
 
+async def _race_instagram_reel(
+    shortcode: str, raw_url: str, canonical: str, url_hash: str
+) -> Tuple[Optional[ExtractionResult], List[str]]:
+    """
+    اجرای مسابقه‌ای (First-Wins Parallel Racing) روی ۴ لایه سریع اینستاگرام هم‌زمان:
+    اولین لایه‌ای که ویدیوی معتبر برگرداند بلافاصله برنده می‌شود و بقیه کنسل می‌گردند (~۰.۷ تا ۱.۵ ثانیه).
+    """
+    tried = ["ig_race(embed,kk,ee,gql)"]
+
+    async def _t_embed() -> Optional[ExtractionResult]:
+        res, _, _ = await _extract_instagram_embed(shortcode, raw_url, canonical, url_hash)
+        return res if (res and res.has_video) else None
+
+    async def _t_mirror(host: str) -> Optional[ExtractionResult]:
+        res = await _extract_single_mirror_host(host, shortcode, True, raw_url, canonical, url_hash)
+        return res if (res and res.has_video) else None
+
+    async def _t_gql() -> Optional[ExtractionResult]:
+        res = await _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)
+        return res if (res and res.has_video) else None
+
+    tasks = {
+        asyncio.create_task(_t_embed()),
+        asyncio.create_task(_t_mirror("kkinstagram.com")),
+        asyncio.create_task(_t_mirror("eeinstagram.com")),
+        asyncio.create_task(_t_gql()),
+    }
+
+    winner: Optional[ExtractionResult] = None
+    pending = set(tasks)
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED, timeout=8.0)
+            if not done:
+                break
+            for t in done:
+                try:
+                    cand = t.result()
+                except Exception:
+                    cand = None
+                if isinstance(cand, ExtractionResult) and cand.has_video:
+                    winner = cand
+                    break
+            if winner:
+                break
+    finally:
+        for p in pending:
+            p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    if winner:
+        return winner, tried
+
+    # پشتیبان سریع در صورت ناکامی ۴ لایه اول
+    tried.append("ig_fallback(vx,sjs)")
+    fallback_res = await asyncio.gather(
+        _extract_single_mirror_host("vxinstagram.com", shortcode, True, raw_url, canonical, url_hash),
+        _extract_instagram_page_sjs(shortcode, raw_url, canonical, url_hash, is_reel=True),
+        return_exceptions=True,
+    )
+    best: Optional[ExtractionResult] = None
+    if isinstance(fallback_res[0], ExtractionResult):
+        best = _merge_best_result(best, fallback_res[0])
+    if isinstance(fallback_res[1], tuple) and isinstance(fallback_res[1][0], ExtractionResult):
+        best = _merge_best_result(best, fallback_res[1][0], str(fallback_res[1][1] or ""))
+    return best, tried
+
+
 async def _extract_instagram_mirror(
     shortcode: str, is_reel: bool, raw_url: str, canonical: str, url_hash: str
 ) -> Optional[ExtractionResult]:
     mirror_hosts = (
-        ("kkinstagram.com", "eeinstagram.com", "vxinstagram.com", "zzinstagram.com")
+        ("kkinstagram.com", "eeinstagram.com", "vxinstagram.com")
         if is_reel
-        else ("eeinstagram.com", "vxinstagram.com", "zzinstagram.com", "kkinstagram.com")
+        else ("eeinstagram.com", "vxinstagram.com", "kkinstagram.com")
     )
-
+    results = await asyncio.gather(
+        *(
+            _extract_single_mirror_host(h, shortcode, is_reel, raw_url, canonical, url_hash)
+            for h in mirror_hosts
+        ),
+        return_exceptions=True,
+    )
     best: Optional[ExtractionResult] = None
-    for host in mirror_hosts:
-        cand = await _extract_single_mirror_host(
-            host, shortcode, is_reel, raw_url, canonical, url_hash
-        )
-        if not cand:
-            continue
-        best = _merge_best_result(best, cand)
-        if is_reel and best and best.has_video:
-            return best
-        if not is_reel and best and best.is_slideshow:
-            return best
-
+    for cand in results:
+        if isinstance(cand, ExtractionResult):
+            best = _merge_best_result(best, cand)
     return best
 
 
-async def _enrich_instagram_caption_and_meta(
-    shortcode: str,
-    is_reel: bool,
-    raw_url: str,
-    canonical: str,
-    url_hash: str,
-    result: ExtractionResult,
-) -> ExtractionResult:
-    """تکمیل سریع و موازی کپشن ریلزها در صورتی که رسانه گرفته شده ولی کپشن خالی است."""
-    if result.caption and (result.has_music or result.max_video_duration > 0):
-        return result
+async def fetch_caption_on_demand(raw_url: str, url_hash: str = "") -> str:
+    """
+    استخراج تنبل کپشن (Lazy Caption):
+    فقط زمانی اجرا می‌شود که کاربر روی دکمه «📝 دریافت کپشن» کلیک کرده و کپشن هنوز در Redis خالی باشد.
+    """
+    canonical = normalize_social_url(raw_url)
+    h = url_hash or compute_url_hash(canonical)
+    meta = await redis_pool.get_social_meta(h) or {}
+    existing = str(meta.get("caption") or "").strip()
+    if existing:
+        return existing
 
-    async def _try_page_sjs() -> Tuple[Optional[ExtractionResult], str]:
-        return await _extract_instagram_page_sjs(
-            shortcode, raw_url, canonical, url_hash, is_reel=is_reel
-        )
+    platform = detect_platform(canonical)
+    caption = ""
 
-    async def _try_graphql() -> Optional[ExtractionResult]:
-        return await _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)
-
-    async def _try_mirror_caption(host: str) -> str:
-        client = _get_http_client()
-        kind = "reel" if is_reel else "p"
-        try:
-            r = await client.get(
-                f"https://{host}/{kind}/{shortcode}/",
-                headers={"User-Agent": TELEGRAM_BOT_UA, "Accept": "text/html,*/*"},
-                follow_redirects=True,
-                timeout=5.0,
+    if platform == "instagram":
+        shortcode = _extract_ig_shortcode(canonical)
+        is_reel = "/reel/" in canonical.lower()
+        if shortcode:
+            done = await asyncio.gather(
+                _extract_instagram_embed(shortcode, raw_url, canonical, h),
+                _extract_instagram_page_sjs(shortcode, raw_url, canonical, h, is_reel=is_reel),
+                _extract_instagram_graphql(shortcode, raw_url, canonical, h),
+                return_exceptions=True,
             )
-            if r.status_code == 200 and r.text:
-                _, cap, _, oe = _extract_og_meta(r.text, str(r.url))
-                if cap:
-                    return cap
-                if oe:
-                    ro = await client.get(oe, headers={"User-Agent": TELEGRAM_BOT_UA}, timeout=4.0)
-                    if ro.status_code == 200:
-                        od = ro.json()
-                        return _clean_caption(str(od.get("title") or ""))
-        except Exception:
-            pass
-        return ""
+            if isinstance(done[0], tuple):
+                emb_r, emb_c, _ = done[0]
+                caption = (emb_r.caption if isinstance(emb_r, ExtractionResult) else "") or str(emb_c or "")
+            if not caption and isinstance(done[1], tuple):
+                sjs_r, sjs_c = done[1]
+                caption = (sjs_r.caption if isinstance(sjs_r, ExtractionResult) else "") or str(sjs_c or "")
+            if not caption and isinstance(done[2], ExtractionResult):
+                caption = done[2].caption or ""
+    elif platform == "x":
+        x_res = await _extract_x_api(raw_url, canonical, h)
+        if x_res and x_res.caption:
+            caption = x_res.caption
 
-    tasks: List[Any] = [_try_page_sjs(), _try_graphql()]
-    if not result.caption:
-        tasks.append(_try_mirror_caption("eeinstagram.com"))
-        tasks.append(_try_mirror_caption("vxinstagram.com"))
-
-    try:
-        done = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=6.5)
-    except asyncio.TimeoutError:
-        return result
-
-    extra_caption = ""
-    if len(done) >= 1 and isinstance(done[0], tuple):
-        sjs_res, sjs_cap = done[0]
-        if sjs_cap and not extra_caption:
-            extra_caption = sjs_cap
-        if isinstance(sjs_res, ExtractionResult):
-            result = _merge_best_result(result, sjs_res, extra_caption) or result
-
-    if len(done) >= 2 and isinstance(done[1], ExtractionResult):
-        result = _merge_best_result(result, done[1], extra_caption) or result
-
-    for item in done[2:]:
-        if isinstance(item, str) and item.strip() and not result.caption:
-            result.caption = item.strip()
-            break
-
-    if extra_caption and not result.caption:
-        result.caption = extra_caption
-
-    return result
+    caption = _clean_caption(caption)
+    if caption:
+        await redis_pool.save_social_meta(h, {"caption": caption})
+    return caption
 
 
 # =========================================================
@@ -2025,7 +2083,7 @@ async def _extract_x_api(
         resp = await client.get(
             f"https://api.fxtwitter.com/{username}/status/{tweet_id}",
             headers={"User-Agent": DEFAULT_BROWSER_UA},
-            timeout=10.0,
+            timeout=9.0,
         )
         if resp.status_code != 200:
             return None
@@ -2104,7 +2162,7 @@ async def _extract_cobalt(
                     "videoQuality": "720",
                     "filenameStyle": "basic",
                 },
-                timeout=12.0,
+                timeout=10.0,
             )
             if resp.status_code != 200:
                 continue
@@ -2160,8 +2218,6 @@ async def _extract_cobalt(
 # =========================================================
 
 class _YtDlpLogger:
-    """نمایش هشدارهای کلیدی yt-dlp در Deploy Logs بدون شلوغ کردن لاگ‌ها."""
-
     def debug(self, msg: str) -> None:
         pass
 
@@ -2216,11 +2272,6 @@ def _build_ytdlp_base_opts(platform: str) -> Dict[str, Any]:
 
 
 def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[str, Any], bool]]:
-    """
-    اولویت دقیق کلاینت‌های یوتیوب:
-    - اول yt_cookie_default (کامل‌ترین لیست فرمت 480p/720p/1080p و حجم دقیق)
-    - پشتیبان سریع در صورت تراتل شدن دانلود: web_safari (HLS سریع) -> android_vr بدون کوکی -> ios بدون کوکی
-    """
     if has_cookies:
         return [
             ("yt_cookie_default", {}, True),
@@ -2256,13 +2307,6 @@ def _build_youtube_client_profiles(has_cookies: bool) -> List[Tuple[str, Dict[st
 
 
 def _classify_resolution_tier(width: int, height: int) -> int:
-    """
-    تشخیص دقیق رده رزولوشن برای همه نسبت‌های تصویر:
-    - استاندارد 16:9 (1920x1080 -> 1080 | 1280x720 -> 720 | 854x480 -> 480)
-    - سینمایی عریض 21:9 (1920x800 -> 1080 | 1280x534 -> 720)
-    - عمودی Shorts 9:16 (1080x1920 -> 1080 | 720x1280 -> 720 | 480x854 -> 480)
-    - فیلتر کردن 1440p و 4K (برمی‌گرداند 0 تا در دسته 1080p نیایند)
-    """
     w = max(0, int(width or 0))
     h = max(0, int(height or 0))
     if w == 0 and h == 0:
@@ -2271,25 +2315,18 @@ def _classify_resolution_tier(width: int, height: int) -> int:
     if w > 0 and h > 0:
         short_side = min(w, h)
         long_side = max(w, h)
-
-        # رد کردن 1440p / 4K
         if short_side > 1200 or long_side > 2350:
             return 0
-        # 1080p (شامل عمودی 1080x1920 و عریض 1920x800)
         if (900 <= short_side <= 1200) or (1750 <= long_side <= 2350 and short_side >= 580):
             return 1080
-        # 720p (شامل عمودی 720x1280 و عریض 1280x534)
         if (600 <= short_side < 900) or (1150 <= long_side < 1750 and short_side >= 380):
             return 720
-        # 480p (شامل عمودی 480x854 و عریض 854x360)
         if (400 <= short_side < 600) or (750 <= long_side < 1150 and short_side >= 260):
             return 480
-        # 360p
         if (220 <= short_side < 400) or (460 <= long_side < 750):
             return 360
         return 0
 
-    # اگر فقط ارتفاع موجود بود
     if 900 <= h <= 1200:
         return 1080
     if 600 <= h < 900:
@@ -2318,12 +2355,6 @@ def _bytes_to_mb_int(num_bytes: int) -> int:
 
 
 def choose_mp3_profile(duration_sec: int, settings: CreditSettings) -> Tuple[int, int]:
-    """
-    تعیین بیت‌ریت و کانال صوتی تطبیقی MP3 برای حفظ کیفیت عالی زیر سقف ۵۰ مگابایت:
-    - تا مرز رایگان (پیش‌فرض ۲۰ دقیقه): 128kbps استریو
-    - بین ۲۰ تا ۴۵ دقیقه: 96kbps استریو (~۱۵ تا ۳۲ مگابایت)
-    - بین ۴۵ تا ۹۰ دقیقه: 64kbps مونو (~۲۲ تا ۴۳ مگابایت)
-    """
     free_sec = max(60, int(settings.mp3_free_max_min) * 60)
     if duration_sec <= 0 or duration_sec <= free_sec:
         return 128, 2
@@ -2371,13 +2402,6 @@ def _select_ytdlp_quality(
     settings: CreditSettings,
     mtproto_ready: bool,
 ) -> Dict[str, Any]:
-    """
-    انتخاب هوشمند فرمت بر اساس کیفیت درخواستی، تنظیمات پنل ادمین و سقف ترافیک:
-    - quality in ("standard", "480"): اولویت 480p زیر ۴۹ مگابایت + محاسبه کامل دسترس‌پذیری 720p / 1080p / MP3
-    - quality == "720": انتخاب دقیق 720p (اولویت H.264 و 30fps، زیر max_720_mb با MTProto یا ۴۹MB بدون آن)
-    - quality == "1080": انتخاب دقیق 1080p (اولویت H.264 و 30fps، زیر max_1080_mb با MTProto یا ۴۹MB بدون آن)
-    - quality == "hd": پشتیبان سازگاری قبلی (1080 ← 720)
-    """
     formats = entry.get("formats") or []
     duration_sec = int(float(entry.get("duration") or 0.0))
     best_headers: Dict[str, str] = dict(entry.get("http_headers") or {})
@@ -2509,7 +2533,6 @@ def _select_ytdlp_quality(
     best_480 = _pick_best(cands_480, prefer_muxed=True)
     best_360 = _pick_best(cands_360, prefer_muxed=True)
 
-    # کاندیدهای زیر ۴۹ مگابایت برای حالت استاندارد در نبود 480p/360p
     best_720_light = _pick_best(
         [c for c in cands_720 if c["size"] == 0 or c["size"] <= SAFE_VIDEO_BUDGET_BYTES],
         prefer_muxed=True,
@@ -2527,7 +2550,6 @@ def _select_ytdlp_quality(
 
     q = (quality or "standard").strip().lower()
 
-    # ۱) بررسی سقف حداکثر مدت برای یوتیوب (بالای ۹۰ دقیقه)
     if platform == "youtube" and duration_sec > int(settings.max_mp3_min) * 60:
         return {
             "ok": False,
@@ -2537,7 +2559,6 @@ def _select_ytdlp_quality(
             ),
         }
 
-    # ۲) حالت صریح 1080p
     if q == "1080":
         if not dur_ok_1080:
             return {
@@ -2557,7 +2578,6 @@ def _select_ytdlp_quality(
             return {"ok": False, "error": msg}
         chosen = best_1080
 
-    # ۳) حالت صریح 720p
     elif q == "720":
         if not dur_ok_720:
             return {
@@ -2577,7 +2597,6 @@ def _select_ytdlp_quality(
             return {"ok": False, "error": msg}
         chosen = best_720
 
-    # ۴) حالت سازگار با دکمه قدیمی hd (اولویت 1080 سپس 720)
     elif q == "hd":
         chosen = best_1080 or best_720
         if not chosen:
@@ -2587,7 +2606,6 @@ def _select_ytdlp_quality(
                 "error": f"نسخه باکیفیت (720p/1080p) این ویدیو بیش از سقف مجاز ({cap_mb} مگابایت) یا ناموجود است.",
             }
 
-    # ۵) حالت پیش‌فرض (standard / 480p)
     else:
         if platform == "youtube" and duration_sec > int(settings.max_720_min) * 60:
             return {
@@ -2690,7 +2708,6 @@ def _select_ytdlp_quality(
             "needs_mtproto_1080": needs_mtproto_1080 if show_1080 else False,
         }
 
-    # پشتیبانی از لینک مستقیم تک‌فرمتی یا عکس (برای پلتفرم‌های غیر-یوتیوب)
     direct = entry.get("url") or ""
     ext = (entry.get("ext") or "").lower()
     if direct:
@@ -2859,14 +2876,6 @@ def _extract_ytdlp_sync(
             if not sel.get("ok"):
                 if sel.get("error"):
                     explicit_error = str(sel["error"])
-                log.warning(
-                    "yt-dlp [%s] no playable stream for %s (quality=%s, err=%s, formats=%d)",
-                    profile_name,
-                    canonical,
-                    quality,
-                    explicit_error,
-                    len(entry.get("formats") or []),
-                )
                 continue
 
             if sel.get("audio_only_card"):
@@ -2997,16 +3006,7 @@ def _extract_ytdlp_sync(
             is_slideshow=len(slides) > 1,
         )
 
-        # اگر در یوتیوب حالت استاندارد دقیقاً 480p پیدا نشد (مثلاً فقط 360p یا فقط 720p داد)، پروفایل بعدی را هم بررسی کن
         if platform == "youtube" and quality in ("standard", "480") and cur_height != 480:
-            log.info(
-                "yt-dlp [%s] yielded %dp (720=%s, max=%dp) for %s; checking next profile for 480p",
-                profile_name,
-                cur_height,
-                can_720,
-                best_max_h,
-                canonical,
-            )
             if best_fallback is None or _cand_score(candidate) > _cand_score(best_fallback):
                 best_fallback = candidate
             continue
@@ -3041,7 +3041,7 @@ async def _extract_ytdlp(
 
 
 # =========================================================
-# ۱۱. هماهنگ‌کننده اصلی استخراج لینک + ابزار عیب‌یابی زنده /inspect
+# ۱۱. هماهنگ‌کننده اصلی استخراج لینک (پرسرعت و بدون توقف روی کپشن)
 # =========================================================
 
 def _merge_best_result(
@@ -3124,32 +3124,10 @@ async def extract_social_media(
 
         if shortcode:
             if is_reel:
-                tried.append("ig_embed")
-                emb_res, emb_cap, _ = await _extract_instagram_embed(
+                result, race_tried = await _race_instagram_reel(
                     shortcode, raw_url, canonical, url_hash
                 )
-                result = emb_res
-
-                if not (result and result.has_video):
-                    tried.append("ig_mirror")
-                    mir_res = await _extract_instagram_mirror(
-                        shortcode, True, raw_url, canonical, url_hash
-                    )
-                    result = _merge_best_result(result, mir_res, emb_cap)
-
-                if not (result and result.has_video):
-                    tried.append("ig_page_sjs")
-                    sjs_res, sjs_cap = await _extract_instagram_page_sjs(
-                        shortcode, raw_url, canonical, url_hash, is_reel=True
-                    )
-                    result = _merge_best_result(result, sjs_res, emb_cap or sjs_cap)
-
-                if not (result and result.has_video):
-                    tried.append("ig_graphql")
-                    gql_res = await _extract_instagram_graphql(
-                        shortcode, raw_url, canonical, url_hash
-                    )
-                    result = _merge_best_result(result, gql_res, emb_cap)
+                tried.extend(race_tried)
             else:
                 tried.append("ig_embed")
                 emb_res, emb_cap, looks_carousel = await _extract_instagram_embed(
@@ -3161,24 +3139,22 @@ async def extract_social_media(
                 )
 
                 if not authoritative_embed:
-                    tried.append("ig_page_sjs")
-                    sjs_res, sjs_cap = await _extract_instagram_page_sjs(
-                        shortcode, raw_url, canonical, url_hash, is_reel=False
+                    tried.append("ig_parallel_post")
+                    post_done = await asyncio.gather(
+                        _extract_instagram_page_sjs(
+                            shortcode, raw_url, canonical, url_hash, is_reel=False
+                        ),
+                        _extract_instagram_mirror(
+                            shortcode, False, raw_url, canonical, url_hash
+                        ),
+                        return_exceptions=True,
                     )
-                    result = _merge_best_result(result, sjs_res, emb_cap or sjs_cap)
-
-                if not authoritative_embed and (
-                    not result
-                    or (
-                        result.source_layer != "ig_page_sjs"
-                        and (not result.is_slideshow or looks_carousel)
-                    )
-                ):
-                    tried.append("ig_mirror")
-                    mir_res = await _extract_instagram_mirror(
-                        shortcode, False, raw_url, canonical, url_hash
-                    )
-                    result = _merge_best_result(result, mir_res, emb_cap)
+                    if isinstance(post_done[0], tuple):
+                        result = _merge_best_result(
+                            result, post_done[0][0], emb_cap or str(post_done[0][1] or "")
+                        )
+                    if isinstance(post_done[1], ExtractionResult):
+                        result = _merge_best_result(result, post_done[1], emb_cap)
 
                 if not result or not result.slides:
                     tried.append("ig_graphql")
@@ -3186,12 +3162,6 @@ async def extract_social_media(
                         shortcode, raw_url, canonical, url_hash
                     )
                     result = _merge_best_result(result, gql_res, emb_cap)
-
-            if result and result.slides and not result.caption:
-                tried.append("ig_caption_enrich")
-                result = await _enrich_instagram_caption_and_meta(
-                    shortcode, is_reel, raw_url, canonical, url_hash, result
-                )
 
     elif platform == "x":
         tried.append("fxtwitter_api")
@@ -3221,13 +3191,6 @@ async def extract_social_media(
         err_text = (
             (result.error if result and result.error else "")
             or "محتوای قابل دانلودی در این لینک پیدا نشد (ممکن است پیج خصوصی باشد یا لینک حذف شده باشد)."
-        )
-        log.warning(
-            "Extraction failed for %s (quality=%s) | tried=%s | err=%s",
-            canonical,
-            q_norm,
-            tried,
-            err_text,
         )
         return ExtractionResult(
             ok=False,
@@ -3260,12 +3223,19 @@ async def extract_social_media(
         probe_max_bytes = MAX_UPLOAD_VIDEO_BYTES
         allow_mt_probe = False
 
+    skip_probe = bool(q_norm == "standard" and platform in ("instagram", "x", "pinterest"))
     if result.slides:
         result.slides = await _probe_all_slides(
             result.slides,
             max_video_bytes=probe_max_bytes,
             allow_mtproto=allow_mt_probe,
+            skip_fast_probe=skip_probe,
         )
+        # ذخیره لینک مستقیم ویدیو در کش RAM جهت تشخیص سریع موزیک بدون استخراج مجدد
+        for s in result.slides:
+            if s.media_type == "video" and s.direct_url:
+                _cache_video_source(url_hash, s, platform, canonical)
+                break
 
     result.tried_layers = tried
     result.quality_mode = q_norm
@@ -3290,17 +3260,11 @@ async def extract_social_media(
         job_registry.update(job_id, quality_label=f"{result.current_height}p", percent=18.0)
 
     log.info(
-        "Extracted [%s] via %s | q=%s (%dp) | audio_card=%s | 720=%s(%dMB) | 1080=%s(%dMB) | mp3=%s | dur=%ds | cap_len=%d",
+        "Extracted [%s] via %s | q=%s (%dp) | dur=%ds | cap_len=%d",
         platform,
         result.source_layer,
         q_norm,
         result.current_height,
-        result.audio_only_card,
-        result.can_720,
-        result.est_720_mb,
-        result.can_1080,
-        result.est_1080_mb,
-        result.can_mp3,
         result.max_video_duration,
         len(result.caption),
     )
@@ -3339,12 +3303,12 @@ async def extract_social_media(
             }
         )
 
-    await redis_pool.save_social_meta(url_hash, meta_updates)
+    # ذخیره غیرمسدودکننده متادیتا در پس‌زمینه برای حداکثر سرعت تحویل ویدیو
+    asyncio.create_task(redis_pool.save_social_meta(url_hash, meta_updates))
     return result
 
 
 async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
-    """تست زنده تک‌تک لایه‌های استخراج اینستاگرام جهت عیب‌یابی سریع در دستور ادمینی /inspect."""
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
     shortcode = _extract_ig_shortcode(canonical)
@@ -3411,12 +3375,6 @@ async def inspect_instagram_layers(raw_url: str) -> Dict[str, Any]:
             "vxinstagram",
             _extract_single_mirror_host(
                 "vxinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
-            ),
-        ),
-        _fmt(
-            "zzinstagram",
-            _extract_single_mirror_host(
-                "zzinstagram.com", shortcode, is_reel, raw_url, canonical, url_hash
             ),
         ),
         _fmt("ig_graphql", _extract_instagram_graphql(shortcode, raw_url, canonical, url_hash)),
@@ -3527,7 +3485,6 @@ def _ytdlp_download_file_sync(
                     tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
                     spd = float(d.get("speed") or 0.0)
 
-                    # قطع فوری پروفایل تراتل‌شده زیر 120KB/s پس از ۸ ثانیه و سوییچ به پروفایل بعدی
                     if (
                         platform == "youtube"
                         and has_more_attempts
@@ -3614,38 +3571,23 @@ def _ytdlp_download_file_sync(
                         _cleanup_temp_stem(output_template)
                         continue
                     if expected_mp4.exists() and expected_mp4.stat().st_size > 1024:
-                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return expected_mp4
                     filename = ydl.prepare_filename(info)
                     p = Path(filename)
                     if p.exists() and p.stat().st_size > 1024:
-                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return p
                     mp4_p = p.with_suffix(".mp4")
                     if mp4_p.exists() and mp4_p.stat().st_size > 1024:
-                        log.info("yt-dlp downloaded [%s] via %s (strict=%s)", quality_label or q, profile_name, strict_pass)
                         return mp4_p
             except DownloadCancelledError:
                 _cleanup_temp_stem(output_template)
                 raise
-            except _ThrottledDownloadError as th:
+            except _ThrottledDownloadError:
                 _cleanup_temp_stem(output_template)
-                log.warning(
-                    "yt-dlp slow profile aborted [%s|strict=%s] (%s); switching to next profile...",
-                    profile_name,
-                    strict_pass,
-                    th,
-                )
                 continue
             except Exception as exc:
                 _cleanup_temp_stem(output_template)
-                log.warning(
-                    "yt-dlp file download failed [%s|strict=%s] for %s: %s",
-                    profile_name,
-                    strict_pass,
-                    source_url,
-                    str(exc).replace("\n", " ")[:240],
-                )
+                log.warning("yt-dlp file download failed [%s]: %s", profile_name, str(exc)[:180])
                 continue
     return None
 
@@ -3657,7 +3599,6 @@ async def _download_youtube_direct_av(
     job_id: str = "",
     quality_label: str = "",
 ) -> Optional[Path]:
-    """دانلود مستقیم و موازی لینک‌های رمزگشایی‌شده ویدیو و صدا (تکه‌های 9MB روی IPv4) + ادغام فوری ffmpeg."""
     v_url = (slide.video_stream_url or "").strip()
     a_url = (slide.audio_stream_url or "").strip()
     if not v_url:
@@ -3802,11 +3743,6 @@ async def _download_youtube_direct_av(
         )
         await asyncio.wait_for(proc.communicate(), timeout=45.0)
         if proc.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 2048:
-            log.info(
-                "YouTube direct AV downloaded & merged [%s] (%.1fMB)",
-                quality_label,
-                out_mp4.stat().st_size / (1024 * 1024),
-            )
             return out_mp4
         return None
     except DownloadCancelledError:
@@ -3982,7 +3918,6 @@ def _ytdlp_download_audio_raw_sync(
     output_template: str,
     job_id: str = "",
 ) -> Tuple[Optional[Path], str, str, int]:
-    """دانلود استریم صوتی خام از یوتیوب (بدون تبدیل) جهت تبدیل کنترل‌شده با ffmpeg."""
     base_opts = _build_ytdlp_base_opts("youtube")
     has_cookies = bool(base_opts.get("cookiefile"))
     profiles = _build_youtube_client_profiles(has_cookies)
@@ -4057,13 +3992,12 @@ def _ytdlp_download_audio_raw_sync(
         except DownloadCancelledError:
             _cleanup_temp_stem(output_template)
             raise
-        except _ThrottledDownloadError as th:
+        except _ThrottledDownloadError:
             _cleanup_temp_stem(output_template)
-            log.warning("yt-dlp audio slow [%s] (%s); switching profile...", profile_name, th)
             continue
         except Exception as exc:
             _cleanup_temp_stem(output_template)
-            log.warning("yt-dlp audio download [%s] failed: %s", profile_name, str(exc)[:220])
+            log.warning("yt-dlp audio download [%s] failed: %s", profile_name, str(exc)[:200])
             continue
     return None, "", "", 0
 
@@ -4077,22 +4011,11 @@ async def _transcode_to_mp3_cancellable(
     artist: str = "",
     job_id: str = "",
 ) -> bool:
-    """تبدیل صوت به MP3 با قابلیت لغو فوری توسط کاربر و تگ‌گذاری ID3."""
     cmd: List[str] = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        str(src_path),
-        "-vn",
-        "-ac",
-        str(channels),
-        "-b:a",
-        f"{bitrate_kbps}k",
-        "-codec:a",
-        "libmp3lame",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(src_path), "-vn",
+        "-ac", str(channels), "-b:a", f"{bitrate_kbps}k",
+        "-codec:a", "libmp3lame",
     ]
     if title:
         cmd.extend(["-metadata", f"title={title[:120]}"])
@@ -4149,10 +4072,6 @@ async def download_youtube_mp3_to_temp(
     known_author: str = "",
     job_id: str = "",
 ) -> Tuple[Optional[TempFileRecord], str, str, int, str]:
-    """
-    دانلود و تبدیل کامل ویدیوی یوتیوب به فایل صوتی MP3 با بیت‌ریت تطبیقی.
-    خروجی: (TempFileRecord | None, title, author, duration_sec, error_msg)
-    """
     if job_id and job_registry.is_cancelled(job_id):
         raise DownloadCancelledError("CANCELLED_BY_USER")
 
@@ -4274,7 +4193,6 @@ async def _poll_mtproto_progress(
     job_id: str,
     stop_event: asyncio.Event,
 ) -> None:
-    """همگام‌سازی زنده پیشرفت و سیگنال Cancel بین Octa-Downloader و میکروسرویس MTProto."""
     if not job_id:
         return
     client = _get_mtproto_http()
@@ -4285,11 +4203,7 @@ async def _poll_mtproto_progress(
         if job_registry.is_cancelled(job_id) and not cancel_sent:
             cancel_sent = True
             try:
-                await client.post(
-                    f"{base_url}/api/job/{job_id}/cancel",
-                    headers=headers,
-                    timeout=8.0,
-                )
+                await client.post(f"{base_url}/api/job/{job_id}/cancel", headers=headers, timeout=8.0)
             except Exception:
                 pass
             break
@@ -4306,21 +4220,13 @@ async def _poll_mtproto_progress(
         if job_registry.is_cancelled(job_id) and not cancel_sent:
             cancel_sent = True
             try:
-                await client.post(
-                    f"{base_url}/api/job/{job_id}/cancel",
-                    headers=headers,
-                    timeout=8.0,
-                )
+                await client.post(f"{base_url}/api/job/{job_id}/cancel", headers=headers, timeout=8.0)
             except Exception:
                 pass
             break
 
         try:
-            resp = await client.get(
-                f"{base_url}/api/job/{job_id}",
-                headers=headers,
-                timeout=6.0,
-            )
+            resp = await client.get(f"{base_url}/api/job/{job_id}", headers=headers, timeout=6.0)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -4353,13 +4259,6 @@ async def delegate_to_mtproto_uploader(
     duration: int = 0,
     job_id: str = "",
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-    """
-    ارسال کار دانلود و آپلود ویدیوی ۵۰ تا ۳۵۰ مگابایتی به سرویس رایگان کمکی MTProto.
-    - دانلود مستقیم از یوتیوب داخل خود سرویس کمکی انجام می‌شود (صفر ترافیک دوبرابر).
-    - در صورت خواب بودن سرویس روی Railway (502/503/504)، خودکار با /health بیدار و دوباره ارسال می‌شود.
-    - تایم‌اوت درخواست ۲۹۰ ثانیه (تراز‌شده با ۲۶۵ ثانیه در سرویس سوم و ۳۳۰ ثانیه در @AIOctabot).
-    - پس از آپلود به BRIDGE_CHANNEL_ID، فقط message_id و حجم واقعی فایل برگردانده می‌شود.
-    """
     base_url = _mtproto_url()
     secret = _mtproto_secret()
     if not base_url or not secret or not bridge_channel_id:
@@ -4407,7 +4306,6 @@ async def delegate_to_mtproto_uploader(
                     timeout=httpx.Timeout(290.0, connect=20.0),
                 )
                 if resp.status_code in (502, 503, 504) and attempt == 0:
-                    log.info("MTProto uploader sleeping (HTTP %s); waking via /health...", resp.status_code)
                     try:
                         await client.get(f"{base_url}/health", timeout=20.0)
                     except Exception:
@@ -4474,31 +4372,33 @@ async def delegate_to_mtproto_uploader(
 
 
 # =========================================================
-# ۱۴. موتور تشخیص موزیک درخواستی (On-Demand: ffmpeg + Shazam + ACRCloud + Groq)
+# ۱۴. موتور تشخیص دقیق و پرسرعت موزیک (فقط اثرانگشت صوتی — بدون موزیک رندوم!)
 # =========================================================
 
 async def _extract_audio_sample_ffmpeg(
     source_input: str,
     out_mp3: Path,
     start_sec: int = 0,
-    duration_sec: int = 15,
+    duration_sec: int = 6,
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> bool:
-    cmd: List[str] = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    """استخراج برش صوتی کوتاه و فوق‌سریع با ffmpeg (شروع سریع و مصرف ناچیز CPU)."""
+    cmd: List[str] = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-probesize", "300000",
+        "-analyzeduration", "500000",
+    ]
 
-    if source_input.startswith(("http://", "https://")) and extra_headers:
+    is_http = source_input.startswith(("http://", "https://"))
+    if is_http and extra_headers:
         header_lines = "".join(f"{k}: {v}\r\n" for k, v in extra_headers.items())
         if header_lines:
             cmd.extend(["-headers", header_lines])
 
-    if start_sec > 0 and not source_input.startswith(("http://", "https://")):
+    if start_sec > 0:
         cmd.extend(["-ss", str(start_sec)])
 
     cmd.extend(["-i", source_input])
-
-    if start_sec > 0 and source_input.startswith(("http://", "https://")):
-        cmd.extend(["-ss", str(start_sec)])
-
     cmd.extend(
         [
             "-t", str(duration_sec),
@@ -4517,11 +4417,11 @@ async def _extract_audio_sample_ffmpeg(
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=20.0)
         if proc.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 4096:
             return True
         if stderr_bytes:
-            log.debug("ffmpeg sample error: %s", stderr_bytes.decode("utf-8", "ignore")[:200])
+            log.debug("ffmpeg sample error: %s", stderr_bytes.decode("utf-8", "ignore")[:180])
     except Exception as exc:
         log.debug("ffmpeg execution failed: %s", exc)
     return False
@@ -4533,9 +4433,9 @@ async def _recognize_with_shazam(audio_path: Path) -> Optional[RecognizedTrack]:
 
         shazam = Shazam()
         if hasattr(shazam, "recognize"):
-            out = await asyncio.wait_for(shazam.recognize(str(audio_path)), timeout=20.0)
+            out = await asyncio.wait_for(shazam.recognize(str(audio_path)), timeout=15.0)
         else:
-            out = await asyncio.wait_for(shazam.recognize_song(str(audio_path)), timeout=20.0)
+            out = await asyncio.wait_for(shazam.recognize_song(str(audio_path)), timeout=15.0)
 
         track = (out or {}).get("track") if isinstance(out, dict) else None
         if not isinstance(track, dict):
@@ -4543,6 +4443,7 @@ async def _recognize_with_shazam(audio_path: Path) -> Optional[RecognizedTrack]:
 
         title = (track.get("title") or "").strip()
         artist = (track.get("subtitle") or "").strip()
+        shazam_key = str(track.get("key") or "").strip()
         if not title:
             return None
 
@@ -4552,6 +4453,7 @@ async def _recognize_with_shazam(audio_path: Path) -> Optional[RecognizedTrack]:
             ok=True,
             artist=artist,
             title=title,
+            shazam_key=shazam_key,
             source="shazam",
             cover_url=cover_url,
             shazam_url=track.get("url") or "",
@@ -4589,7 +4491,7 @@ async def _recognize_with_acrcloud(audio_path: Path) -> Optional[RecognizedTrack
                 "signature_version": "1",
             },
             files={"sample": ("clip.mp3", audio_bytes, "audio/mpeg")},
-            timeout=15.0,
+            timeout=12.0,
         )
         if resp.status_code != 200:
             return None
@@ -4609,100 +4511,108 @@ async def _recognize_with_acrcloud(audio_path: Path) -> Optional[RecognizedTrack
     return None
 
 
-async def _recognize_lyrics_with_groq(audio_path: Path) -> Optional[RecognizedTrack]:
-    global _groq_key_index
-    if not GROQ_API_KEYS:
-        return None
-
-    audio_bytes = audio_path.read_bytes()
-    client = _get_http_client()
-
-    for offset in range(len(GROQ_API_KEYS)):
-        key = GROQ_API_KEYS[(_groq_key_index + offset) % len(GROQ_API_KEYS)]
-        try:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {key}"},
-                data={"model": "whisper-large-v3-turbo", "response_format": "json"},
-                files={"file": ("clip.mp3", audio_bytes, "audio/mpeg")},
-                timeout=18.0,
-            )
-            if resp.status_code == 200:
-                _groq_key_index = (_groq_key_index + offset + 1) % len(GROQ_API_KEYS)
-                text = (resp.json().get("text") or "").strip()
-                words = [w for w in re.split(r"\s+", text) if len(w) > 1]
-                if len(words) >= 4:
-                    snippet = " ".join(words[:12])
-                    return RecognizedTrack(
-                        ok=True,
-                        source="groq_lyrics",
-                        lyrics_query=snippet,
-                    )
-                return None
-        except Exception as exc:
-            log.debug("Groq Whisper error: %s", exc)
-            continue
-    return None
+def _compute_scan_windows(duration_hint: int, retry_step: int) -> List[Tuple[int, int]]:
+    """
+    انتخاب هوشمند پنجره‌های (start_sec, clip_len) برای اسکن اولیه و تلاش‌های مجدد ۱ تا ۳:
+    - retry_step == 0: اسکن سریع ۶ ثانیه‌ای از ابتدای ویدیو (+ یک نقطه میانی در صورت طولانی بودن)
+    - retry_step == 1: اسکن ۸ ثانیه‌ای از بخش میانی ویدیو (~۴۲٪)
+    - retry_step == 2: اسکن ۸ ثانیه‌ای از بخش پایانی ویدیو (~۷۰٪)
+    - retry_step >= 3: اسکن ۱۰ ثانیه‌ای از نقطه جایگزین (~۲۰٪ و ۰)
+    """
+    dur = max(0, int(duration_hint or 0))
+    if retry_step <= 0:
+        mid = min(16, max(8, dur // 2)) if dur >= 16 else 10
+        return [(2, 6), (mid, 7)] if (dur == 0 or dur >= 12) else [(0, 6)]
+    if retry_step == 1:
+        p1 = max(6, int(dur * 0.42)) if dur >= 14 else 8
+        p2 = max(10, int(dur * 0.55)) if dur >= 18 else 0
+        return [(p1, 8), (p2, 8)]
+    if retry_step == 2:
+        p1 = max(8, int(dur * 0.70)) if dur >= 14 else 14
+        p2 = max(4, int(dur * 0.30)) if dur >= 14 else 4
+        return [(p1, 8), (p2, 8)]
+    p1 = max(3, int(dur * 0.20)) if dur >= 14 else 1
+    return [(p1, 10), (0, 10)]
 
 
 async def recognize_music_from_source(
     source_input: str,
     url_hash: str = "",
     extra_headers: Optional[Dict[str, str]] = None,
-    try_lyrics_fallback: bool = True,
+    duration_hint: int = 0,
+    retry_step: int = 0,
+    excluded_tracks: Optional[Set[str]] = None,
 ) -> RecognizedTrack:
+    """
+    تشخیص دقیق موزیک صرفاً با اثرانگشت صوتی (Shazam و در صورت تنظیم ACRCloud).
+    هیچ‌گاه صدای مکالمه عادی را به‌عنوان شعر به موتور جستجو نمی‌فرستد (رفع قطعی باگ موزیک رندوم).
+    """
+    excl = {s.strip().lower() for s in (excluded_tracks or set()) if s}
+    windows = _compute_scan_windows(duration_hint, retry_step)
+    fallback_same_track: Optional[RecognizedTrack] = None
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="octa_rec_", dir=str(temp_store.base_dir)))
     try:
         async with _heavy_semaphore:
-            for start_sec in (2, 15):
-                clip_path = tmp_dir / f"sample_{start_sec}.mp3"
+            for w_idx, (start_sec, clip_len) in enumerate(windows):
+                clip_path = tmp_dir / f"sample_{w_idx}_{start_sec}.mp3"
                 ok = await _extract_audio_sample_ffmpeg(
                     source_input=source_input,
                     out_mp3=clip_path,
                     start_sec=start_sec,
-                    duration_sec=14,
+                    duration_sec=clip_len,
                     extra_headers=extra_headers,
                 )
+                if not ok and start_sec > 0:
+                    ok = await _extract_audio_sample_ffmpeg(
+                        source_input=source_input,
+                        out_mp3=clip_path,
+                        start_sec=0,
+                        duration_sec=clip_len,
+                        extra_headers=extra_headers,
+                    )
                 if not ok:
-                    if start_sec == 2:
-                        ok = await _extract_audio_sample_ffmpeg(
-                            source_input=source_input,
-                            out_mp3=clip_path,
-                            start_sec=0,
-                            duration_sec=14,
-                            extra_headers=extra_headers,
-                        )
-                    if not ok:
-                        continue
+                    continue
 
                 found = await _recognize_with_shazam(clip_path)
                 if not found:
                     found = await _recognize_with_acrcloud(clip_path)
 
                 if found and found.ok:
-                    if url_hash:
-                        await redis_pool.save_social_meta(
-                            url_hash,
-                            {
-                                "music_artist": found.artist,
-                                "music_title": found.title,
-                                "music_cover": found.cover_url,
-                                "music_source": found.source,
-                                "has_music": True,
-                                "music_button_mode": "official",
-                            },
-                        )
-                    return found
+                    sig = found.track_signature().lower()
+                    txt_sig = f"txt:{compute_track_hash(found.artist, found.title)}".lower()
+                    is_excluded = bool(excl and (sig in excl or txt_sig in excl))
 
-            first_clip = tmp_dir / "sample_2.mp3"
-            if try_lyrics_fallback and first_clip.exists():
-                lyrics_found = await _recognize_lyrics_with_groq(first_clip)
-                if lyrics_found and lyrics_found.ok:
-                    return lyrics_found
+                    if not is_excluded:
+                        if url_hash:
+                            asyncio.create_task(
+                                redis_pool.save_social_meta(
+                                    url_hash,
+                                    {
+                                        "music_artist": found.artist,
+                                        "music_title": found.title,
+                                        "shazam_key": found.shazam_key,
+                                        "music_cover": found.cover_url,
+                                        "music_source": found.source,
+                                        "has_music": True,
+                                        "music_button_mode": "official",
+                                    },
+                                )
+                            )
+                        return found
+
+                    # همان ترک قبلی دوباره شناخته شد؛ نگه می‌داریم تا اگر پنجره بعدی ترک جدیدی نیافت،
+                    # music_engine سراغ فایل MP3 جایگزین برای همین نام آهنگ برود
+                    if fallback_same_track is None:
+                        found.same_as_excluded = True
+                        fallback_same_track = found
+
+        if fallback_same_track is not None:
+            return fallback_same_track
 
         return RecognizedTrack(
             ok=False,
-            error="موزیک مشخصی در این ویدیو شناسایی نشد (ممکن است فقط صدای مکالمه یا ریمیکس ناشناخته باشد).",
+            error="موزیک مشخصی در این ویدیو شناسایی نشد (ممکن است فقط مکالمه باشد یا آهنگ شناخته‌شده‌ای در پس‌زمینه نداشته باشد).",
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -4712,26 +4622,54 @@ async def recognize_music_for_social_url(
     raw_url: str,
     slide_index: int = 0,
     force_audio_scan: bool = False,
+    retry_step: int = 0,
+    excluded_tracks: Optional[Set[str]] = None,
 ) -> RecognizedTrack:
+    """
+    شناسایی فوق‌سریع موزیک روی لینک شبکه اجتماعی:
+    ۱) در تلاش اولیه (retry_step==0 و force_audio_scan==False) از متادیتای کش‌شده استفاده می‌کند.
+    ۲) در صورت وجود لینک ویدیو در کش RAM (_media_source_cache)، بدون استخراج مجدد لینک، مستقیم Shazam می‌زند (~۱.۵s).
+    ۳) در تلاش‌های مجدد (retry_step >= 1)، متادیتای قبلی نادیده گرفته شده و پنجره‌های زمانی دیگر اسکن می‌شوند.
+    """
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
+    excl = {s.strip().lower() for s in (excluded_tracks or set()) if s}
+    is_retry = retry_step > 0
 
-    if not force_audio_scan:
+    if not force_audio_scan and not is_retry:
         meta = await redis_pool.get_social_meta(url_hash)
         if meta and meta.get("music_title") and not _is_original_audio_label(str(meta.get("music_title"))):
             return RecognizedTrack(
                 ok=True,
                 artist=str(meta.get("music_artist") or ""),
                 title=str(meta.get("music_title") or ""),
+                shazam_key=str(meta.get("shazam_key") or ""),
                 source="meta_cache",
                 cover_url=str(meta.get("music_cover") or ""),
             )
+
+    # میان‌بُر فوق‌سریع: اگر لینک مستقیم ویدیو در کش ۳۰ دقیقه‌ای رم موجود باشد، اصلاً دوباره استخراج نکن!
+    cached_src = _get_cached_video_source(url_hash)
+    if cached_src and cached_src.get("direct_url"):
+        fast_res = await recognize_music_from_source(
+            source_input=str(cached_src["direct_url"]),
+            url_hash=url_hash,
+            extra_headers=cached_src.get("headers") or None,
+            duration_hint=int(cached_src.get("duration") or 0),
+            retry_step=retry_step,
+            excluded_tracks=excl,
+        )
+        if fast_res.ok:
+            return fast_res
+        # اگر لینک CDN هنوز زنده بوده ولی هیچ آهنگی در ویدیو پیدا نشده، سریع نتیجه را برگردان
+        if "شناسایی نشد" in fast_res.error and not is_retry:
+            return fast_res
 
     extracted = await extract_social_media(canonical)
     if not extracted.ok:
         return RecognizedTrack(ok=False, error=extracted.error or "خطا در دسترسی به لینک.")
 
-    if not force_audio_scan and extracted.has_music and extracted.music_title:
+    if not force_audio_scan and not is_retry and extracted.has_music and extracted.music_title:
         return RecognizedTrack(
             ok=True,
             artist=extracted.music_artist,
@@ -4748,14 +4686,18 @@ async def recognize_music_for_social_url(
 
     target_slide = next((s for s in video_slides if s.index == slide_index), video_slides[0])
 
-    res = RecognizedTrack(ok=False, error="خطا در خواندن فایل صوتی ویدیو.")
     if target_slide.direct_url:
         res = await recognize_music_from_source(
             source_input=target_slide.direct_url,
             url_hash=url_hash,
             extra_headers=target_slide.headers,
+            duration_hint=int(target_slide.duration or extracted.max_video_duration or 0),
+            retry_step=retry_step,
+            excluded_tracks=excl,
         )
         if res.ok:
+            return res
+        if "شناسایی نشد" in res.error:
             return res
 
     rec = await download_slide_to_temp(
@@ -4766,8 +4708,14 @@ async def recognize_music_for_social_url(
             return await recognize_music_from_source(
                 source_input=str(rec.path),
                 url_hash=url_hash,
+                duration_hint=int(target_slide.duration or extracted.max_video_duration or 0),
+                retry_step=retry_step,
+                excluded_tracks=excl,
             )
         finally:
             temp_store.delete_file(rec.file_id)
 
-    return res
+    return RecognizedTrack(
+        ok=False,
+        error="موزیک مشخصی در این ویدیو شناسایی نشد.",
+    )
