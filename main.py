@@ -1,12 +1,12 @@
 """
 سرویس مرکزی Octa-Downloader (FastAPI):
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot)
-- Worker API امن و متمرکز برای @AIOctabot (با مدیریت یکپارچه کردیت، قفل فردی HD و رایگان، Cooldown، MP3 و MTProto)
-- اندپوینت‌های همگام‌سازی کش چنداکانتی Redis (/api/meta, /api/cache/social, /api/cache/music) و پاک‌سازی آنی /tmp (/api/temp/delete)
-- پنل شیشه‌ای تنظیمات زنده ادمین (/panel) + گزارش سهمیه کاربران (/credits) + ارسال همگانی حرفه‌ای (/broadcast)
-- مدل کردیت ثابت (480p رایگان | MP3 ≤ 20m رایگان | MP3 طولانی و 720p = 1 کردیت | 1080p = 2 کردیت)
-- کش کانال پل (با کسر کردیت ثابت و مصرف ۰ بایت ترافیک Railway) + کارت پیشرفت زنده و قانون ۲مرحله‌ای لغو
-- موتور آپلود سریع استریم غیرهمگام ۵۱۲ کیلوبایتی روی IPv4 به Telegram Bot API
+- لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + Fallback بومی مسابقه‌ای
+- آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
+- دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
+- پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلید زنده Userbot
+- Worker API امن و کامل برای @AIOctabot (شامل /api/download، /api/recognize، /api/music_retry و Lazy Caption)
+- استخراج تنبل کپشن (Lazy Caption)، Pipeline یکجای Redis و آپلود استریم ۵۱۲KB روی IPv4
 """
 
 from __future__ import annotations
@@ -42,11 +42,13 @@ from downloader import (
     RecognizedTrack,
     close_downloader,
     delegate_to_mtproto_uploader,
+    detect_platform,
     determine_music_button_mode,
     download_slide_to_temp,
     download_youtube_mp3_to_temp,
     extract_social_media,
     extract_social_url,
+    fetch_caption_on_demand,
     format_progress_card,
     inspect_instagram_layers,
     is_mtproto_ready,
@@ -54,7 +56,8 @@ from downloader import (
     recognize_music_for_social_url,
     temp_store,
 )
-from redis_pool import compute_url_hash, normalize_social_url, redis_pool
+from redis_pool import compute_track_hash, compute_url_hash, normalize_social_url, redis_pool
+from userbot_pool import userbot_pool
 
 
 # =========================================================
@@ -67,6 +70,7 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telethon").setLevel(logging.WARNING)
 log = logging.getLogger("octa.main")
 
 
@@ -119,12 +123,21 @@ PUBLIC_BASE_URL: str = str(getattr(cfg, "PUBLIC_BASE_URL", "") or "").strip().rs
 WORKER_API_SECRET: str = str(getattr(cfg, "WORKER_API_SECRET", "") or "").strip()
 WEBHOOK_SECRET_TOKEN: str = str(getattr(cfg, "WEBHOOK_SECRET_TOKEN", "") or "").strip()
 BRIDGE_CHANNEL_ID: int = _to_int(getattr(cfg, "BRIDGE_CHANNEL_ID", 0), 0)
+MUSIC_ARCHIVE_CHANNEL_ID: int = _to_int(
+    getattr(cfg, "MUSIC_ARCHIVE_CHANNEL_ID", BRIDGE_CHANNEL_ID), BRIDGE_CHANNEL_ID
+)
 FORCE_SUB_CHANNEL_ID: str = os.getenv("FORCE_SUB_CHANNEL_ID", "").strip()
 FORCE_SUB_CHANNEL_URL: str = os.getenv("FORCE_SUB_CHANNEL_URL", "").strip()
 ADMIN_IDS: Set[int] = _parse_admin_ids()
 MAX_SLIDES_PER_POST: int = _to_int(getattr(cfg, "MAX_SLIDES_PER_POST", 20), 20)
 CALLBACK_REF_TTL: int = 7 * 86400
 BOT_TAG = "dl"
+MAX_MUSIC_RETRIES = 3
+
+MUSIC_EXHAUSTED_MESSAGE = (
+    "نتونستم موزیک دقیق این ویدیو رو پیدا کنم 🎧\n"
+    "لطفاً یک تیکه ۵ تا ۱۰ ثانیه‌ای واضح از خود آهنگ بفرست یا چند کلمه از شعرش رو بنویس تا دقیق‌تر برات پیداش کنم."
+)
 
 START_TIME = time.time()
 
@@ -138,6 +151,13 @@ _tg_http: Optional[httpx.AsyncClient] = None
 _cleanup_task: Optional[asyncio.Task] = None
 _active_tasks: Set[asyncio.Task] = set()
 _broadcast_running: bool = False
+
+
+def _spawn_bg(coro: Any) -> None:
+    """اجرای ایمن تسک پس‌زمینه بدون ایجاد تأخیر در پاسخ کاربر."""
+    task = asyncio.create_task(coro)
+    _active_tasks.add(task)
+    task.add_done_callback(_active_tasks.discard)
 
 
 def _normalize_quality(quality: str) -> str:
@@ -213,6 +233,47 @@ async def _maybe_await(val: Any) -> Any:
     if inspect.isawaitable(val):
         return await val
     return val
+
+
+def _should_show_caption_button(meta_or_res: Any, platform: str = "") -> bool:
+    """نمایش دکمه کپشن اگر کپشن موجود باشد یا پلتفرم از استخراج تنبل (Lazy Caption) پشتیبانی کند."""
+    if isinstance(meta_or_res, dict):
+        if str(meta_or_res.get("caption") or "").strip():
+            return True
+        plat = str(meta_or_res.get("platform") or platform or "").lower()
+    else:
+        if str(getattr(meta_or_res, "caption", "") or "").strip():
+            return True
+        plat = str(getattr(meta_or_res, "platform", "") or platform or "").lower()
+    return plat in ("instagram", "x", "threads")
+
+
+def _can_use_userbot_for_media(
+    settings: CreditSettings, platform: str, quality: str
+) -> bool:
+    return bool(
+        settings.userbot_enabled
+        and userbot_pool.is_configured
+        and quality == "standard"
+        and platform in ("instagram", "tiktok")
+    )
+
+
+def _build_music_retry_keyboard(
+    retry_token: str, step: int, prefix: str = "mretry"
+) -> Optional[Dict[str, Any]]:
+    """ساخت دکمه شیشه‌ای ۳ مرحله‌ای «موزیک اشتباه بود؟» زیر موزیک ارسالی."""
+    if not retry_token or step > MAX_MUSIC_RETRIES:
+        return None
+    if step < MAX_MUSIC_RETRIES:
+        label = f"❌ موزیک اشتباه بود؟ (تلاش مجدد {step + 1} از {MAX_MUSIC_RETRIES})"
+    else:
+        label = "❌ این هم اشتباه بود"
+    return {
+        "inline_keyboard": [
+            [{"text": label, "callback_data": f"{prefix}:{retry_token}"}]
+        ]
+    }
 
 
 # =========================================================
@@ -322,37 +383,6 @@ def extract_quality_meta_fields(source: Any, quality: str = "standard") -> Dict[
     }
 
 
-async def _get_cached_variant_flags(url_hash: str, bot_tag: str = BOT_TAG) -> Dict[str, bool]:
-    """بررسی سریع وجود نسخه‌های کش‌شده (720p / 1080p / MP3) برای نمایش نشان سرعت ⚡ روی دکمه."""
-    if not url_hash:
-        return {"has_720_cache": False, "has_1080_cache": False, "has_mp3_cache": False}
-
-    async def _exists_variant(suffix: str) -> bool:
-        k = f"{url_hash}:{suffix}"
-        try:
-            c1 = await redis_pool.get_social_media_cache(k, bot_tag=bot_tag)
-            if c1:
-                return True
-            if suffix in ("720", "1080"):
-                c2 = await redis_pool.get_bridge_cache(k)
-                if c2 and c2.get("items"):
-                    return True
-        except Exception:
-            pass
-        return False
-
-    c720, c1080, cmp3 = await asyncio.gather(
-        _exists_variant("720"),
-        _exists_variant("1080"),
-        _exists_variant("mp3"),
-    )
-    return {
-        "has_720_cache": bool(c720),
-        "has_1080_cache": bool(c1080),
-        "has_mp3_cache": bool(cmp3),
-    }
-
-
 def _cost_tag_fa(cost: int) -> str:
     return "رایگان" if cost <= 0 else f"{cost} کردیت"
 
@@ -371,12 +401,6 @@ def build_post_keyboard(
     audio_only_card: bool = False,
     cached_flags: Optional[Dict[str, bool]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """
-    ساخت کیبورد شیشه‌ای منظم بر اساس مدل کردیت ثابت:
-    - در کارت ویدیوهای طولانی (audio_only_card): دکمه تمام‌عرض MP3 در ردیف ۱ + دکمه‌های 720p/1080p + کپشن
-    - در ویدیوهای یوتیوب عادی: ردیف ۱ (۵۰/۵۰): MP3 | کپشن  —  ردیف ۲ (۵۰/۵۰): 720p | 1080p
-    - در سایر شبکه‌ها (اینستاگرام و...): ردیف ۱ (۵۰/۵۰): موزیک | کپشن
-    """
     q_cur = _normalize_quality(current_quality)
     c_flags = cached_flags or {}
     rows: List[List[Dict[str, str]]] = []
@@ -551,7 +575,6 @@ async def tg_api(
 async def _check_force_sub_for_1080(
     user_id: int, settings: CreditSettings, is_admin: bool = False
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-    """بررسی قفل عضویت کانال صرفاً برای کیفیت 1080p (در صورت روشن بودن در پنل و تنظیم FORCE_SUB_CHANNEL_ID)."""
     if is_admin or not settings.force_sub_1080 or not FORCE_SUB_CHANNEL_ID or not user_id:
         return True, "", None
 
@@ -690,6 +713,16 @@ async def _tg_edit_text(
     await tg_api("editMessageText", payload, timeout=25.0)
 
 
+async def _tg_clear_markup(chat_id: int, message_id: Optional[int]) -> None:
+    if not message_id:
+        return
+    await tg_api(
+        "editMessageReplyMarkup",
+        {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
+        timeout=15.0,
+    )
+
+
 async def _tg_delete_msg(chat_id: int, message_id: Optional[int]) -> None:
     if not message_id:
         return
@@ -707,7 +740,6 @@ async def _live_progress_watcher(
     stop_event: asyncio.Event,
     initial_text: str = "",
 ) -> None:
-    """به‌روزرسانی زنده کارت پیشرفت دانلود/ادغام/آپلود در تلگرام همراه با دکمه لغو عملیات."""
     if not status_msg_id or not job_id:
         return
 
@@ -743,7 +775,7 @@ async def _live_progress_watcher(
 
 
 # =========================================================
-# ۵. ارسال رسانه (استریم ۵۱۲KB، اسلایدر بومی sendRichMessage، آلبوم و کانال پل)
+# ۵. ارسال رسانه (استریم ۵۱۲KB، اسلایدر، آلبوم، کانال پل و بایگانی موزیک)
 # =========================================================
 
 async def _upload_local_file_to_chat(
@@ -905,6 +937,101 @@ async def _upload_local_file_to_chat(
     return False, None, "", str((res or {}).get("description") or "خطا در آپلود فایل به تلگرام")
 
 
+async def _archive_music_from_chat_bg(
+    src_chat_id: int,
+    src_msg_id: int,
+    music_res: music_engine.MusicResult,
+) -> None:
+    """روش ۱ پیش‌گرم ارگانیک: کپی سمت سرور فایل MP3 ارسالی به کانال آرشیو و ایندکس دوکلیدی در Redis."""
+    if not MUSIC_ARCHIVE_CHANNEL_ID or not src_chat_id or not src_msg_id:
+        return
+    try:
+        arch_cap = f"🎵 {music_res.display_name()}"
+        res = await tg_api(
+            "copyMessage",
+            {
+                "chat_id": MUSIC_ARCHIVE_CHANNEL_ID,
+                "from_chat_id": src_chat_id,
+                "message_id": src_msg_id,
+                "caption": arch_cap[:1024],
+                "reply_markup": {"inline_keyboard": []},
+            },
+            timeout=30.0,
+        )
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            arch_mid = int(res["result"].get("message_id") or 0)
+            if arch_mid:
+                await redis_pool.save_music_archive(
+                    channel_id=MUSIC_ARCHIVE_CHANNEL_ID,
+                    message_id=arch_mid,
+                    artist=music_res.artist,
+                    title=music_res.title,
+                    shazam_key=music_res.shazam_key,
+                    track_hash=music_res.track_hash,
+                    duration=music_res.duration,
+                    cover_url=music_res.cover_url,
+                    source=music_res.source or "organic_dl",
+                )
+    except Exception as exc:
+        log.debug("Background organic archive failed: %s", exc)
+
+
+async def _upload_music_to_archive_channel(
+    music_res: music_engine.MusicResult,
+) -> bool:
+    """آپلود یک‌باره MP3 جدید به کانال آرشیو برای تحویل آنی به @AIOctabot و ذخیره دائمی دوکلیدی."""
+    if not MUSIC_ARCHIVE_CHANNEL_ID or not music_res.local_path:
+        return False
+    p = Path(music_res.local_path)
+    if not p.exists():
+        return False
+
+    ok, arch_mid, dl_fid, _ = await _upload_local_file_to_chat(
+        chat_id=MUSIC_ARCHIVE_CHANNEL_ID,
+        media_type="audio",
+        file_path=p,
+        caption=f"🎵 {music_res.display_name()}",
+        duration=int(music_res.duration or 0),
+        title=music_res.title or music_res.display_name(),
+        performer=music_res.artist or BOT_USERNAME,
+    )
+    if not ok or not arch_mid:
+        return False
+
+    music_res.archive_channel_id = MUSIC_ARCHIVE_CHANNEL_ID
+    music_res.archive_message_id = arch_mid
+    await redis_pool.save_music_archive(
+        channel_id=MUSIC_ARCHIVE_CHANNEL_ID,
+        message_id=arch_mid,
+        artist=music_res.artist,
+        title=music_res.title,
+        shazam_key=music_res.shazam_key,
+        track_hash=music_res.track_hash,
+        duration=music_res.duration,
+        cover_url=music_res.cover_url,
+        source=music_res.source or "organic_worker",
+    )
+    if dl_fid and music_res.track_hash:
+        _spawn_bg(
+            redis_pool.save_music_file_cache(
+                music_res.track_hash,
+                {
+                    "file_id": dl_fid,
+                    "artist": music_res.artist,
+                    "title": music_res.title,
+                    "duration": int(music_res.duration or 0),
+                    "cover_url": music_res.cover_url,
+                },
+                bot_tag=BOT_TAG,
+            )
+        )
+    if music_res.temp_file_id:
+        temp_store.delete_file(music_res.temp_file_id)
+        music_res.temp_file_id = ""
+        music_res.temp_url = ""
+    return True
+
+
 async def _send_single_by_ref(
     chat_id: int,
     media_type: str,
@@ -1006,7 +1133,6 @@ async def _send_rich_slideshow(
         fids = _extract_slides_from_rich_result(res["result"])
         return True, fids, ""
     err = str(res.get("description") or "sendRichMessage rejected")
-    log.info("sendRichMessage rejected (%s); falling back to sendMediaGroup", err)
     return False, [], err
 
 
@@ -1161,9 +1287,10 @@ async def _deliver_from_bridge(
     caption: str,
     reply_markup: Optional[Dict[str, Any]] = None,
     reply_to_id: Optional[int] = None,
-) -> Tuple[bool, str]:
+    parse_mode: Optional[str] = None,
+) -> Tuple[bool, Optional[int], str]:
     if not bridge_items:
-        return False, "اطلاعات کانال پل خالی است."
+        return False, None, "اطلاعات کانال پل خالی است."
 
     if len(bridge_items) == 1:
         item = bridge_items[0]
@@ -1173,6 +1300,8 @@ async def _deliver_from_bridge(
             "message_id": int(item["message_id"]),
             "caption": caption[:1024],
         }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         if reply_markup:
             payload["reply_markup"] = reply_markup
         if reply_to_id:
@@ -1182,10 +1311,12 @@ async def _deliver_from_bridge(
             }
         res = await tg_api("copyMessage", payload, timeout=40.0)
         if res.get("ok"):
-            return True, ""
-        return False, str(res.get("description") or "خطا در کپی از کانال پل")
+            mid = int((res.get("result") or {}).get("message_id") or 0) or None
+            return True, mid, ""
+        return False, None, str(res.get("description") or "خطا در کپی از کانال پل")
 
     sent_any = False
+    first_mid: Optional[int] = None
     for idx, item in enumerate(bridge_items):
         payload = {
             "chat_id": chat_id,
@@ -1193,6 +1324,8 @@ async def _deliver_from_bridge(
             "message_id": int(item["message_id"]),
             "caption": caption[:1024] if idx == 0 else "",
         }
+        if idx == 0 and parse_mode:
+            payload["parse_mode"] = parse_mode
         if idx == 0 and reply_to_id:
             payload["reply_parameters"] = {
                 "message_id": reply_to_id,
@@ -1201,16 +1334,122 @@ async def _deliver_from_bridge(
         res = await tg_api("copyMessage", payload, timeout=40.0)
         if res.get("ok"):
             sent_any = True
+            if first_mid is None:
+                first_mid = int((res.get("result") or {}).get("message_id") or 0) or None
 
     if sent_any and reply_markup:
         await _tg_send_text(chat_id, "⬇️ گزینه‌های این پست:", reply_markup=reply_markup)
 
-    return sent_any, "" if sent_any else "خطا در ارسال اسلایدها از کانال پل"
+    return sent_any, first_mid, "" if sent_any else "خطا در ارسال اسلایدها از کانال پل"
 
 
 # =========================================================
-# ۶. جریان تشخیص موزیک و جریان دانلود فایل صوتی MP3 یوتیوب
+# ۶. هسته یکپارچه تشخیص موزیک + دکمه ۳ مرحله‌ای «موزیک اشتباه بود؟» + MP3 یوتیوب
 # =========================================================
+
+async def _execute_music_recognize_core(
+    raw_url: str,
+    bot_tag: str,
+    brand_tag: str,
+    slide_index: int = 0,
+    force_audio_scan: bool = False,
+    retry_step: int = 0,
+    excluded_tracks: Optional[List[str]] = None,
+    excluded_urls: Optional[List[str]] = None,
+    allow_userbot: bool = True,
+    upload_to_archive_for_worker: bool = False,
+) -> Tuple[Optional[RecognizedTrack], Optional[music_engine.MusicResult], str]:
+    """
+    هسته مشترک تشخیص و دریافت موزیک (برای هر دو ربات و تلاش مجدد ۳ مرحله‌ای):
+    - در تلاش اولیه (retry_step == 0): ابتدا استخر فوق‌سریع Userbot (اگر فعال باشد) را امتحان می‌کند (~۱.۵s).
+    - در صورت نبود/خطای Userbot یا در تلاش‌های مجدد (retry_step >= 1): اسکن دقیق Shazam روی پنجره زمانی مربوطه + آرشیو دوکلیدی + موتور موازی موزیک.
+    """
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+    settings = await credits_manager.get_settings()
+    excl_t = {s.strip().lower() for s in (excluded_tracks or []) if s}
+    excl_u = {s.strip().lower() for s in (excluded_urls or []) if s}
+
+    # لایه ۰: در تلاش اولیه، استفاده از استخر Userbot (@VoiceShazamBot) برای سرعت ۱ تا ۲ ثانیه‌ای
+    if (
+        allow_userbot
+        and retry_step == 0
+        and settings.userbot_enabled
+        and userbot_pool.is_configured
+    ):
+        ub_mus = await userbot_pool.fetch_music(
+            url=canonical,
+            url_hash=url_hash,
+            archive_channel_id=MUSIC_ARCHIVE_CHANNEL_ID,
+        )
+        if ub_mus.ok and ub_mus.channel_id and ub_mus.message_id:
+            th = compute_track_hash(ub_mus.artist, ub_mus.title or url_hash)
+            rec_obj = RecognizedTrack(
+                ok=True,
+                artist=ub_mus.artist,
+                title=ub_mus.title or "Music",
+                source="userbot_shazam",
+            )
+            mus_obj = music_engine.MusicResult(
+                ok=True,
+                artist=ub_mus.artist,
+                title=ub_mus.title or "Music",
+                track_hash=th,
+                duration=ub_mus.duration,
+                source="userbot_archive",
+                source_url=f"archive:{ub_mus.channel_id}:{ub_mus.message_id}",
+                archive_channel_id=ub_mus.channel_id,
+                archive_message_id=ub_mus.message_id,
+            )
+            # پیش‌گرم ارگانیک: ثبت در آرشیو دائمی Redis
+            if ub_mus.title:
+                _spawn_bg(
+                    redis_pool.save_music_archive(
+                        channel_id=ub_mus.channel_id,
+                        message_id=ub_mus.message_id,
+                        artist=ub_mus.artist,
+                        title=ub_mus.title,
+                        track_hash=th,
+                        duration=ub_mus.duration,
+                        source="userbot_organic",
+                    )
+                )
+            return rec_obj, mus_obj, ""
+
+        if ub_mus.not_found:
+            # حتی اگر ربات مقصد گفت پیدا نشد، روی ویدیوهای کوتاه یک شانس سریع به Shazam بومی می‌دهیم
+            log.debug("Userbot reported not_found for %s; falling back to native Shazam", url_hash[:10])
+
+    # لایه ۱: موتور بومی پرسرعت (Shazam ۶ ثانیه‌ای بدون موزیک رندوم + اسکن چندپنجره‌ای در Retry)
+    recognized: RecognizedTrack = await recognize_music_for_social_url(
+        raw_url=canonical,
+        slide_index=slide_index,
+        force_audio_scan=(force_audio_scan or retry_step > 0),
+        retry_step=retry_step,
+        excluded_tracks=excl_t,
+    )
+    if not recognized.ok:
+        return recognized, None, recognized.error or "موزیک مشخصی در این ویدیو شناسایی نشد."
+
+    music_res = await music_engine.download_from_recognized_track(
+        recognized=recognized,
+        bot_tag=bot_tag,
+        brand_tag=brand_tag,
+        retry_step=retry_step,
+        excluded_urls=excl_u,
+    )
+
+    if (
+        upload_to_archive_for_worker
+        and music_res.ok
+        and not music_res.archive_channel_id
+        and not music_res.cached_file_id
+        and music_res.local_path
+    ):
+        await _upload_music_to_archive_channel(music_res)
+
+    return recognized, music_res, ("" if music_res.ok else (music_res.error or ""))
+
 
 async def _run_dl_music_flow(
     chat_id: int,
@@ -1218,9 +1457,18 @@ async def _run_dl_music_flow(
     raw_url: str,
     reply_to_id: Optional[int] = None,
     force_audio_scan: bool = False,
+    retry_token: str = "",
+    retry_step: int = 0,
+    excluded_tracks: Optional[List[str]] = None,
+    excluded_urls: Optional[List[str]] = None,
 ) -> None:
     is_adm = _is_admin(user_id)
-    if not is_adm:
+    is_retry = retry_step > 0
+    canonical = normalize_social_url(raw_url)
+    url_hash = compute_url_hash(canonical)
+
+    # سهمیه روزانه فقط روی درخواست اولیه کسر می‌شود (تلاش‌های مجدد رایگان هستند)
+    if not is_adm and not is_retry:
         allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
         if not allowed:
             await _tg_send_text(
@@ -1234,81 +1482,164 @@ async def _run_dl_music_flow(
         user_id, f"rec_{uuid.uuid4().hex[:8]}", is_admin=is_adm
     )
     if not gen_lock_ok:
-        if not is_adm:
+        if not is_adm and not is_retry:
             await redis_pool.refund_quota(user_id, action="rec")
         await _tg_send_text(chat_id, gen_lock_err, reply_to_id=reply_to_id)
         return
 
     try:
         await _tg_chat_action(chat_id, "upload_voice")
-        status_id = await _tg_send_text(
-            chat_id,
-            "🎵 در حال تحلیل صدا و دریافت موزیک...",
-            reply_to_id=reply_to_id,
+        status_txt = (
+            f"🔄 در حال بررسی مجدد ویدیو (تلاش {retry_step} از {MAX_MUSIC_RETRIES})..."
+            if is_retry
+            else "🎵 در حال شناسایی و دریافت موزیک..."
         )
+        status_id = await _tg_send_text(chat_id, status_txt, reply_to_id=reply_to_id)
 
-        recognized: RecognizedTrack = await recognize_music_for_social_url(
-            raw_url, force_audio_scan=force_audio_scan
-        )
-        if not recognized.ok:
-            if not is_adm:
-                await redis_pool.refund_quota(user_id, action="rec")
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                f"❌ {recognized.error or 'موزیک مشخصی در این محتوا شناسایی نشد.'}",
-            )
-            return
-
-        music_res = await music_engine.download_from_recognized_track(
-            recognized=recognized,
+        recognized, music_res, err_msg = await _execute_music_recognize_core(
+            raw_url=canonical,
             bot_tag=BOT_TAG,
             brand_tag=BOT_USERNAME,
+            force_audio_scan=force_audio_scan,
+            retry_step=retry_step,
+            excluded_tracks=excluded_tracks,
+            excluded_urls=excluded_urls,
+            allow_userbot=(not is_retry),
+            upload_to_archive_for_worker=False,
         )
+
+        if not recognized or not recognized.ok:
+            if not is_adm and not is_retry:
+                await redis_pool.refund_quota(user_id, action="rec")
+            if is_retry and retry_step < MAX_MUSIC_RETRIES and retry_token:
+                # فرصت بررسی بخش بعدی ویدیو در مرحله بعدی
+                next_state = {
+                    "url": canonical,
+                    "url_hash": url_hash,
+                    "step": retry_step,
+                    "excluded_tracks": list(excluded_tracks or []),
+                    "excluded_urls": list(excluded_urls or []),
+                    "user_id": user_id,
+                }
+                await redis_pool.save_music_retry_state(retry_token, next_state)
+                await _tg_edit_text(
+                    chat_id,
+                    status_id,
+                    f"⚠️ در این بخش از ویدیو موزیک جدیدی پیدا نشد (تلاش {retry_step} از {MAX_MUSIC_RETRIES}).",
+                    reply_markup={
+                        "inline_keyboard": [
+                            [
+                                {
+                                    "text": f"🔄 بررسی بخش دیگر ویدیو ({retry_step + 1} از {MAX_MUSIC_RETRIES})",
+                                    "callback_data": f"mretry:{retry_token}",
+                                }
+                            ]
+                        ]
+                    },
+                )
+            elif is_retry:
+                await _tg_edit_text(chat_id, status_id, MUSIC_EXHAUSTED_MESSAGE)
+            else:
+                await _tg_edit_text(
+                    chat_id,
+                    status_id,
+                    f"❌ {err_msg or 'موزیک مشخصی در این ویدیو شناسایی نشد.'}",
+                )
+            return
+
         display = (
             music_res.display_name()
-            if hasattr(music_res, "display_name") and music_res.display_name()
+            if (music_res and music_res.display_name())
             else recognized.display_name()
         )
 
-        if not music_res.ok:
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                f"🎵 نام آهنگ شناسایی‌شده:\n<b>{html.escape(display)}</b>\n\n⚠️ فایل کامل MP3 در منابع پیدا نشد.",
-                parse_mode="HTML",
-            )
+        # ساخت/به‌روزرسانی توکن تلاش مجدد ۳ مرحله‌ای
+        active_token = retry_token or uuid.uuid4().hex[:12]
+        new_excl_tracks = list(excluded_tracks or [])
+        new_excl_urls = list(excluded_urls or [])
+        sig = recognized.track_signature().lower()
+        if sig and sig not in new_excl_tracks:
+            new_excl_tracks.append(sig)
+        if music_res and music_res.source_url:
+            su = music_res.source_url.strip().lower()
+            if su not in new_excl_urls:
+                new_excl_urls.append(su)
+
+        await redis_pool.save_music_retry_state(
+            active_token,
+            {
+                "url": canonical,
+                "url_hash": url_hash,
+                "step": retry_step,
+                "excluded_tracks": new_excl_tracks,
+                "excluded_urls": new_excl_urls,
+                "user_id": user_id,
+            },
+        )
+        retry_kb = _build_music_retry_keyboard(active_token, step=retry_step, prefix="mretry")
+
+        if not music_res or not music_res.ok:
+            if is_retry and retry_step >= MAX_MUSIC_RETRIES:
+                await _tg_edit_text(chat_id, status_id, MUSIC_EXHAUSTED_MESSAGE)
+            else:
+                await _tg_edit_text(
+                    chat_id,
+                    status_id,
+                    f"🎵 نام آهنگ شناسایی‌شده:\n<b>{html.escape(display)}</b>\n\n⚠️ فایل کامل MP3 در منابع پیدا نشد.",
+                    parse_mode="HTML",
+                    reply_markup=retry_kb,
+                )
             return
 
         caption_audio = f"🎵 <b>{html.escape(display)}</b>\n{_brand_footer()}"
         sent_ok = False
+        sent_msg_id: Optional[int] = None
         new_fid = ""
+        from_archive = False
 
-        if music_res.cached_file_id:
-            res = await tg_api(
-                "sendAudio",
-                {
-                    "chat_id": chat_id,
-                    "audio": music_res.cached_file_id,
-                    "caption": caption_audio,
-                    "parse_mode": "HTML",
-                    "reply_parameters": (
-                        {"message_id": reply_to_id, "allow_sending_without_reply": True}
-                        if reply_to_id
-                        else None
-                    ),
-                },
-                timeout=60.0,
+        # ۱) ارسال آنی از کانال آرشیو دائمی موزیک (۰ بایت ترافیک Railway)
+        if music_res.archive_channel_id and music_res.archive_message_id:
+            ok_ar, mid_ar, _ = await _deliver_from_bridge(
+                chat_id=chat_id,
+                bridge_items=[
+                    {
+                        "channel_id": music_res.archive_channel_id,
+                        "message_id": music_res.archive_message_id,
+                    }
+                ],
+                caption=caption_audio,
+                reply_markup=retry_kb,
+                reply_to_id=reply_to_id,
+                parse_mode="HTML",
             )
-            if res.get("ok"):
+            if ok_ar:
                 sent_ok = True
+                sent_msg_id = mid_ar
+                from_archive = True
 
+        # ۲) ارسال آنی از کش file_id
+        if not sent_ok and music_res.cached_file_id:
+            ok_c, mid_c, _, _ = await _send_single_by_ref(
+                chat_id=chat_id,
+                media_type="audio",
+                media_ref=music_res.cached_file_id,
+                caption=caption_audio,
+                reply_markup=retry_kb,
+                reply_to_id=reply_to_id,
+                parse_mode="HTML",
+            )
+            if ok_c:
+                sent_ok = True
+                sent_msg_id = mid_c
+
+        # ۳) آپلود مستقیم فایل MP3 تازه‌ساخته‌شده
         if not sent_ok and music_res.local_path and Path(music_res.local_path).exists():
-            ok_up, _, fid_up, _ = await _upload_local_file_to_chat(
+            ok_up, mid_up, fid_up, _ = await _upload_local_file_to_chat(
                 chat_id=chat_id,
                 media_type="audio",
                 file_path=Path(music_res.local_path),
                 caption=caption_audio,
+                reply_markup=retry_kb,
                 reply_to_id=reply_to_id,
                 duration=int(music_res.duration or 0),
                 title=music_res.title or display,
@@ -1317,49 +1648,32 @@ async def _run_dl_music_flow(
             )
             if ok_up:
                 sent_ok = True
+                sent_msg_id = mid_up
                 new_fid = fid_up
-            if music_res.temp_file_id:
-                temp_store.delete_file(music_res.temp_file_id)
-
-        if not sent_ok and music_res.temp_url:
-            res = await tg_api(
-                "sendAudio",
-                {
-                    "chat_id": chat_id,
-                    "audio": music_res.temp_url,
-                    "caption": caption_audio,
-                    "parse_mode": "HTML",
-                    "title": music_res.title or display,
-                    "performer": music_res.artist or BOT_USERNAME,
-                    "duration": int(music_res.duration or 0) or None,
-                    "reply_parameters": (
-                        {"message_id": reply_to_id, "allow_sending_without_reply": True}
-                        if reply_to_id
-                        else None
-                    ),
-                },
-                timeout=90.0,
-            )
-            if res.get("ok") and isinstance(res.get("result"), dict):
-                sent_ok = True
-                _, new_fid = _extract_file_id_from_msg(res["result"])
             if music_res.temp_file_id:
                 temp_store.delete_file(music_res.temp_file_id)
 
         if sent_ok:
             await _tg_delete_msg(chat_id, status_id)
-            await redis_pool.bump_stat("music_recognized", 1)
+            _spawn_bg(redis_pool.bump_stat("music_recognized", 1))
+
+            # روش ۱ پیش‌گرم ارگانیک: بایگانی سمت سرور در کانال آرشیو بدون تأخیر برای کاربر
+            if not from_archive and sent_msg_id and MUSIC_ARCHIVE_CHANNEL_ID:
+                _spawn_bg(_archive_music_from_chat_bg(chat_id, sent_msg_id, music_res))
+
             if new_fid and music_res.track_hash:
-                await redis_pool.save_music_file_cache(
-                    music_res.track_hash,
-                    {
-                        "file_id": new_fid,
-                        "artist": music_res.artist,
-                        "title": music_res.title,
-                        "duration": int(music_res.duration or 0),
-                        "cover_url": music_res.cover_url,
-                    },
-                    bot_tag=BOT_TAG,
+                _spawn_bg(
+                    redis_pool.save_music_file_cache(
+                        music_res.track_hash,
+                        {
+                            "file_id": new_fid,
+                            "artist": music_res.artist,
+                            "title": music_res.title,
+                            "duration": int(music_res.duration or 0),
+                            "cover_url": music_res.cover_url,
+                        },
+                        bot_tag=BOT_TAG,
+                    )
                 )
         else:
             await _tg_edit_text(
@@ -1367,6 +1681,7 @@ async def _run_dl_music_flow(
                 status_id,
                 f"🎵 <b>{html.escape(display)}</b>\n❌ خطا در ارسال فایل صوتی.",
                 parse_mode="HTML",
+                reply_markup=retry_kb,
             )
     finally:
         await credits_manager.release_general_lock(user_id, is_admin=is_adm)
@@ -1378,14 +1693,16 @@ async def _handle_user_youtube_mp3(
     message_id: Optional[int],
     raw_url: str,
 ) -> None:
-    """دانلود و ارسال فایل صوتی MP3 یوتیوب در @octadownloaderbot (≤20m رایگان | >20m = 1 کردیت)."""
     is_adm = _is_admin(user_id)
     settings = await credits_manager.get_settings()
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
     cache_hash = _cache_key_for_quality(url_hash, "mp3")
 
-    meta = await redis_pool.get_social_meta(url_hash) or {}
+    bundle = await redis_pool.get_social_bundle(
+        url_hash=url_hash, cache_hash=cache_hash, bot_tag=BOT_TAG, include_variants=False
+    )
+    meta = bundle["meta"]
     known_dur = int(meta.get("max_video_duration") or 0)
     known_title = str(meta.get("title") or "")
     known_author = str(meta.get("author") or "")
@@ -1407,8 +1724,7 @@ async def _handle_user_youtube_mp3(
 
     cost = credits_manager.compute_action_cost(settings, "mp3", duration_sec=known_dur)
 
-    # ۱) بررسی کش MP3 (با کسر کردیت ثابت در صورت بالای ۲۰ دقیقه بودن)
-    cached_mp3 = await redis_pool.get_social_media_cache(cache_hash, bot_tag=BOT_TAG)
+    cached_mp3 = bundle["cached_media"]
     if cached_mp3 and cached_mp3.get("file_id"):
         reservation_c: Optional[CreditReservation] = None
         if cost > 0:
@@ -1428,12 +1744,11 @@ async def _handle_user_youtube_mp3(
             parse_mode="HTML",
         )
         if ok_c:
-            await redis_pool.bump_stat("cache_hits", 1)
+            _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
             return
         if reservation_c:
             await credits_manager.refund_credits(reservation_c)
 
-    # ۲) محافظ‌های سرور برای تبدیل جدید (Cooldown + قفل فردی HD/رایگان + رزرو اتمیک)
     if cost > 0:
         cd_ok, cd_rem = await credits_manager.check_cooldown(user_id, is_admin=is_adm)
         if not cd_ok:
@@ -1531,21 +1846,23 @@ async def _handle_user_youtube_mp3(
         if ok_up:
             job_registry.finish(job.job_id, "done")
             await _tg_delete_msg(chat_id, status_id)
-            await redis_pool.bump_stat("downloads", 1)
+            _spawn_bg(redis_pool.bump_stat("downloads", 1))
             if cost > 0:
                 await credits_manager.set_cooldown(user_id, is_admin=is_adm)
             if saved_fid:
-                await redis_pool.save_social_media_cache(
-                    cache_hash,
-                    {
-                        "is_slideshow": False,
-                        "media_type": "audio",
-                        "file_id": saved_fid,
-                        "title": title,
-                        "author": author,
-                        "duration": dur_sec,
-                    },
-                    bot_tag=BOT_TAG,
+                _spawn_bg(
+                    redis_pool.save_social_media_cache(
+                        cache_hash,
+                        {
+                            "is_slideshow": False,
+                            "media_type": "audio",
+                            "file_id": saved_fid,
+                            "title": title,
+                            "author": author,
+                            "duration": dur_sec,
+                        },
+                        bot_tag=BOT_TAG,
+                    )
                 )
         else:
             job_registry.finish(job.job_id, "error")
@@ -1589,7 +1906,7 @@ async def _handle_user_youtube_mp3(
 
 
 # =========================================================
-# ۷. پردازش لینک ارسالی کاربران در @octadownloaderbot (480p / 720p / 1080p)
+# ۷. پردازش لینک ارسالی کاربران در @octadownloaderbot (لایه ۰ Userbot + بومی)
 # =========================================================
 
 async def _handle_user_social_link(
@@ -1626,7 +1943,6 @@ async def _handle_user_social_link(
     is_hd_tier = q in ("720", "1080", "hd")
     credit_cost = credits_manager.compute_action_cost(settings, q)
 
-    # ۱) محدودیت‌های اختصاصی 1080p (فقط چت خصوصی + قفل عضویت کانال در صورت فعال بودن)
     if q == "1080" and not is_adm:
         if settings.private_only_1080 and chat_type != "private":
             await _tg_send_text(
@@ -1643,7 +1959,6 @@ async def _handle_user_social_link(
             )
             return
 
-    # ۲) بررسی سهمیه دانلود عادی روزانه (فقط برای دانلود استاندارد 480p)
     if not is_hd_tier and not is_adm:
         allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="dl")
         if not allowed:
@@ -1656,14 +1971,22 @@ async def _handle_user_social_link(
 
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
+    platform = detect_platform(canonical)
     cache_hash = _cache_key_for_quality(url_hash, q)
 
-    meta = await redis_pool.get_social_meta(url_hash) or {}
+    # خواندن یکجای کش و متادیتا در یک Pipeline واحد
+    bundle = await redis_pool.get_social_bundle(
+        url_hash=url_hash,
+        cache_hash=cache_hash,
+        bot_tag=BOT_TAG,
+        include_variants=(platform == "youtube"),
+    )
+    meta = bundle["meta"]
     q_meta = extract_quality_meta_fields(meta, quality=q)
-    cached_flags = await _get_cached_variant_flags(url_hash, bot_tag=BOT_TAG)
+    cached_flags = bundle["cached_flags"]
 
-    # ۳) بررسی کش فوری Redis (مجزا برای standard / 720 / 1080) — کش نیز کردیت ثابت را کسر می‌کند!
-    cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=BOT_TAG)
+    # ۱) کش فوری Redis
+    cached_media = bundle["cached_media"]
     if cached_media:
         reservation_c: Optional[CreditReservation] = None
         if credit_cost > 0:
@@ -1674,7 +1997,7 @@ async def _handle_user_social_link(
                 await _tg_send_text(chat_id, reservation_c.error, reply_to_id=message_id)
                 return
 
-        await redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
+        _spawn_bg(redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL))
         cached_h = int(cached_media.get("quality_height") or q_meta.get("current_height") or 0)
         footer_cached = _brand_footer(
             quality=q, quality_height=cached_h, reservation=reservation_c
@@ -1682,7 +2005,7 @@ async def _handle_user_social_link(
         kb = build_post_keyboard(
             url_hash=url_hash,
             settings=settings,
-            has_caption=bool(meta.get("caption")),
+            has_caption=_should_show_caption_button(meta, platform),
             music_button_mode=resolve_music_button_mode(meta),
             current_quality=q,
             duration_sec=int(meta.get("max_video_duration") or 0),
@@ -1713,13 +2036,13 @@ async def _handle_user_social_link(
             )
 
         if sent_cached:
-            await redis_pool.bump_stat("cache_hits", 1)
+            _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
             return
         if reservation_c:
             await credits_manager.refund_credits(reservation_c)
 
-    # ۴) بررسی کش کانال پل (آنی با ۰ بایت ترافیک Railway، اما با کسر کردیت ثابت)
-    bridge_cached = await redis_pool.get_bridge_cache(cache_hash)
+    # ۲) کش فوری کانال پل (۰ بایت ترافیک Railway)
+    bridge_cached = bundle["bridge_cached"]
     if bridge_cached and bridge_cached.get("items"):
         reservation_b: Optional[CreditReservation] = None
         if credit_cost > 0:
@@ -1730,13 +2053,13 @@ async def _handle_user_social_link(
                 await _tg_send_text(chat_id, reservation_b.error, reply_to_id=message_id)
                 return
 
-        await redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
+        _spawn_bg(redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL))
         br_h = int((bridge_cached["items"][0] or {}).get("quality_height") or 0)
         footer_br = _brand_footer(quality=q, quality_height=br_h, reservation=reservation_b)
         kb = build_post_keyboard(
             url_hash=url_hash,
             settings=settings,
-            has_caption=bool(meta.get("caption")),
+            has_caption=_should_show_caption_button(meta, platform),
             music_button_mode=resolve_music_button_mode(meta),
             current_quality=q,
             duration_sec=int(meta.get("max_video_duration") or 0),
@@ -1745,16 +2068,16 @@ async def _handle_user_social_link(
             can_mp3=bool(q_meta.get("can_mp3")),
             cached_flags=cached_flags,
         )
-        ok_br, _ = await _deliver_from_bridge(
+        ok_br, _, _ = await _deliver_from_bridge(
             chat_id, bridge_cached["items"], footer_br, kb, message_id
         )
         if ok_br:
-            await redis_pool.bump_stat("cache_hits", 1)
+            _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
             return
         if reservation_b:
             await credits_manager.refund_credits(reservation_b)
 
-    # ۵) محافظ‌های سرور برای دانلود جدید (قفل فردی هم برای HD و هم برای دانلود رایگان)
+    # ۳) محافظ‌های سرور برای پردازش جدید
     q_label_init = "1080p" if q == "1080" else ("720p" if q == "720" else ("کیفیت بالا" if q == "hd" else ""))
     job = job_registry.create(quality_label=q_label_init)
     hd_lock_acquired = False
@@ -1798,29 +2121,99 @@ async def _handle_user_social_link(
             return
         gen_lock_acquired = True
 
-    # ۶) استخراج و دانلود زنده با کارت پیشرفت گرافیکی + دکمه لغو عملیات
-    await _tg_chat_action(chat_id, "upload_video")
-    initial_card = format_progress_card(job.to_dict())
-    status_id = await _tg_send_text(
-        chat_id,
-        initial_card,
-        reply_to_id=message_id,
-        reply_markup=_build_cancel_keyboard(job.job_id),
-    )
+    _spawn_bg(_tg_chat_action(chat_id, "upload_video"))
 
+    # ۴) لایه ۰ فوق‌سریع (استخر Userbot): بدون ارسال پیام وضعیت اضافی، تحویل زیر ۲ ثانیه
+    if _can_use_userbot_for_media(settings, platform, q):
+        try:
+            ub_res = await userbot_pool.fetch_media(
+                url=canonical, url_hash=url_hash, bridge_channel_id=BRIDGE_CHANNEL_ID
+            )
+            if ub_res.ok and ub_res.bridge_items:
+                music_mode = (
+                    "detect"
+                    if (ub_res.has_video and (ub_res.has_music_button or ub_res.max_duration <= 90))
+                    else "none"
+                )
+                kb_ub = build_post_keyboard(
+                    url_hash=url_hash,
+                    settings=settings,
+                    has_caption=(platform in ("instagram", "x", "threads")),
+                    music_button_mode=music_mode,
+                    current_quality="standard",
+                    duration_sec=ub_res.max_duration,
+                )
+                ok_ub_send, _, _ = await _deliver_from_bridge(
+                    chat_id,
+                    ub_res.bridge_items,
+                    _brand_footer(quality="standard"),
+                    kb_ub,
+                    message_id,
+                )
+                if ok_ub_send:
+                    job_registry.finish(job.job_id, "done")
+                    _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": ub_res.bridge_items}))
+                    _spawn_bg(
+                        redis_pool.save_callback_ref(
+                            url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
+                        )
+                    )
+                    _spawn_bg(
+                        redis_pool.save_social_meta(
+                            url_hash,
+                            {
+                                "canonical_url": canonical,
+                                "platform": platform,
+                                "has_video": ub_res.has_video,
+                                "max_video_duration": ub_res.max_duration,
+                                "music_button_mode": music_mode,
+                                "is_slideshow": ub_res.is_slideshow,
+                                "slides_count": len(ub_res.bridge_items),
+                            },
+                        )
+                    )
+                    _spawn_bg(redis_pool.bump_stat("downloads", 1))
+                    _spawn_bg(redis_pool.bump_stat("userbot_hits", 1))
+                    if hd_lock_acquired:
+                        await credits_manager.release_user_lock(user_id, is_admin=is_adm)
+                    if gen_lock_acquired:
+                        await credits_manager.release_general_lock(user_id, is_admin=is_adm)
+                    return
+        except Exception as exc:
+            log.debug("Userbot Layer 0 fallback to native: %s", exc)
+
+    # ۵) موتور بومی: نمایش کارت پیشرفت فقط برای لینک‌های سنگین (یوتیوب / HD)
+    show_progress_ui = bool(platform == "youtube" or is_hd_tier)
+    status_id: Optional[int] = None
     stop_watcher = asyncio.Event()
-    watcher_task = asyncio.create_task(
-        _live_progress_watcher(chat_id, status_id, job.job_id, stop_watcher, initial_card)
-    )
+    watcher_task: Optional[asyncio.Task] = None
+
+    if show_progress_ui:
+        initial_card = format_progress_card(job.to_dict())
+        status_id = await _tg_send_text(
+            chat_id,
+            initial_card,
+            reply_to_id=message_id,
+            reply_markup=_build_cancel_keyboard(job.job_id),
+        )
+        watcher_task = asyncio.create_task(
+            _live_progress_watcher(chat_id, status_id, job.job_id, stop_watcher, initial_card)
+        )
 
     async def _stop_progress_ui() -> None:
         stop_watcher.set()
-        if not watcher_task.done():
+        if watcher_task and not watcher_task.done():
             watcher_task.cancel()
             try:
                 await watcher_task
             except asyncio.CancelledError:
                 pass
+
+    async def _reply_or_edit_error(text: str) -> None:
+        if status_id:
+            await _tg_edit_text(chat_id, status_id, text, reply_markup={"inline_keyboard": []})
+        else:
+            await _tg_send_text(chat_id, text, reply_to_id=message_id)
 
     try:
         result: ExtractionResult = await extract_social_media(
@@ -1831,20 +2224,17 @@ async def _handle_user_social_link(
             if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
             await credits_manager.refund_credits(reservation)
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                f"❌ {result.error or 'دریافت محتوا از این لینک ناموفق بود.'}",
-                reply_markup={"inline_keyboard": []},
+            await _reply_or_edit_error(
+                f"❌ {result.error or 'دریافت محتوا از این لینک ناموفق بود.'}"
             )
             return
 
-        await redis_pool.save_callback_ref(
-            result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
+        _spawn_bg(
+            redis_pool.save_callback_ref(
+                result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
+            )
         )
-        cached_flags = await _get_cached_variant_flags(result.url_hash, bot_tag=BOT_TAG)
 
-        # ۶-الف) حالت کارت متنی صوتی برای ویدیوهای طولانی یوتیوب (>25 دقیقه یا 480p بالای 50MB)
         if result.audio_only_card:
             await _stop_progress_ui()
             job_registry.finish(job.job_id, "done")
@@ -1869,13 +2259,14 @@ async def _handle_user_social_link(
                 audio_only_card=True,
                 cached_flags=cached_flags,
             )
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                card_txt,
-                parse_mode="HTML",
-                reply_markup=kb_card or {"inline_keyboard": []},
-            )
+            if status_id:
+                await _tg_edit_text(
+                    chat_id, status_id, card_txt, parse_mode="HTML", reply_markup=kb_card or {"inline_keyboard": []}
+                )
+            else:
+                await _tg_send_text(
+                    chat_id, card_txt, reply_to_id=message_id, parse_mode="HTML", reply_markup=kb_card
+                )
             return
 
         footer = _brand_footer(
@@ -1884,7 +2275,7 @@ async def _handle_user_social_link(
         kb = build_post_keyboard(
             url_hash=result.url_hash,
             settings=settings,
-            has_caption=bool(result.caption),
+            has_caption=_should_show_caption_button(result, result.platform),
             music_button_mode=resolve_music_button_mode(result),
             current_quality=q,
             duration_sec=result.max_video_duration,
@@ -1900,15 +2291,10 @@ async def _handle_user_social_link(
             if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
             await credits_manager.refund_credits(reservation)
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                "❌ حجم فایل بیش از سقف مجاز است.",
-                reply_markup={"inline_keyboard": []},
-            )
+            await _reply_or_edit_error("❌ حجم فایل بیش از سقف مجاز است.")
             return
 
-        # ۶-ب) پست تک‌رسانه‌ای (شامل مسیر MTProto برای ویدیوهای بالای ۵۰ مگابایت)
+        # تک‌رسانه‌ای
         if len(valid_slides) == 1:
             s0 = valid_slides[0]
             sent_ok = False
@@ -1926,15 +2312,10 @@ async def _handle_user_social_link(
                 if not cap_ok:
                     await _stop_progress_ui()
                     await credits_manager.refund_credits(reservation)
-                    await _tg_edit_text(
-                        chat_id,
-                        status_id,
-                        (
-                            f"⚠️ ظرفیت روزانه سرور دانلود فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
-                            f"• فایل‌های زیر ۵۰ مگابایت، 480p، MP3 و آرشیو کش‌شده همچنان فعال هستند.\n"
-                            f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
-                        ),
-                        reply_markup={"inline_keyboard": []},
+                    await _reply_or_edit_error(
+                        f"⚠️ ظرفیت روزانه سرور دانلود فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
+                        f"• فایل‌های زیر ۵۰ مگابایت، 480p، MP3 و آرشیو کش‌شده همچنان فعال هستند.\n"
+                        f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
                     )
                     return
 
@@ -1953,11 +2334,13 @@ async def _handle_user_social_link(
                     job_id=job.job_id,
                 )
                 if ok_mt and br_mt:
-                    await redis_pool.save_bridge_cache(cache_hash, {"items": [br_mt]})
-                    await credits_manager.record_global_upload_mb(
-                        int(br_mt.get("size_bytes") or s0.size_bytes or 0)
+                    _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": [br_mt]}))
+                    _spawn_bg(
+                        credits_manager.record_global_upload_mb(
+                            int(br_mt.get("size_bytes") or s0.size_bytes or 0)
+                        )
                     )
-                    sent_ok, last_err = await _deliver_from_bridge(
+                    sent_ok, _, last_err = await _deliver_from_bridge(
                         chat_id, [br_mt], footer, kb, message_id
                     )
                 else:
@@ -1993,12 +2376,7 @@ async def _handle_user_social_link(
                         if not is_hd_tier and not is_adm:
                             await redis_pool.refund_quota(user_id, action="dl")
                         await credits_manager.refund_credits(reservation)
-                        await _tg_edit_text(
-                            chat_id,
-                            status_id,
-                            "❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت است.",
-                            reply_markup={"inline_keyboard": []},
-                        )
+                        await _reply_or_edit_error("❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت است.")
                         return
                     if rec and rec.path.exists():
                         try:
@@ -2011,8 +2389,8 @@ async def _handle_user_social_link(
                                     job_id=job.job_id,
                                 )
                                 if br:
-                                    await redis_pool.save_bridge_cache(cache_hash, {"items": [br]})
-                                    sent_ok, last_err = await _deliver_from_bridge(
+                                    _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": [br]}))
+                                    sent_ok, _, last_err = await _deliver_from_bridge(
                                         chat_id, [br], footer, kb, message_id
                                     )
                                     saved_fid = str(br.get("dl_file_id") or "")
@@ -2040,34 +2418,33 @@ async def _handle_user_social_link(
             if sent_ok:
                 job_registry.finish(job.job_id, "done")
                 await _tg_delete_msg(chat_id, status_id)
-                await redis_pool.bump_stat("downloads", 1)
+                _spawn_bg(redis_pool.bump_stat("downloads", 1))
                 if is_hd_tier and credit_cost > 0:
                     await credits_manager.set_cooldown(user_id, is_admin=is_adm)
                 if saved_fid:
-                    await redis_pool.save_social_media_cache(
-                        cache_hash,
-                        {
-                            "is_slideshow": False,
-                            "media_type": s0.media_type,
-                            "file_id": saved_fid,
-                            "quality_height": s0.quality_height or result.current_height,
-                        },
-                        bot_tag=BOT_TAG,
+                    _spawn_bg(
+                        redis_pool.save_social_media_cache(
+                            cache_hash,
+                            {
+                                "is_slideshow": False,
+                                "media_type": s0.media_type,
+                                "file_id": saved_fid,
+                                "quality_height": s0.quality_height or result.current_height,
+                            },
+                            bot_tag=BOT_TAG,
+                        )
                     )
             else:
                 job_registry.finish(job.job_id, "error")
                 if not is_hd_tier and not is_adm:
                     await redis_pool.refund_quota(user_id, action="dl")
                 await credits_manager.refund_credits(reservation)
-                await _tg_edit_text(
-                    chat_id,
-                    status_id,
-                    f"❌ ارسال فایل ناموفق بود: {last_err or 'خطای موقت'}",
-                    reply_markup={"inline_keyboard": []},
+                await _reply_or_edit_error(
+                    f"❌ ارسال فایل ناموفق بود: {last_err or 'خطای موقت'}"
                 )
             return
 
-        # ۶-ج) پست چنداسلایدی (Slideshow)
+        # چنداسلایدی (Slideshow)
         slide_items: List[Dict[str, str]] = []
         bridge_items: List[Dict[str, Any]] = []
         temp_fids_to_clean: List[str] = []
@@ -2111,7 +2488,7 @@ async def _handle_user_social_link(
                 job_registry.update(job.job_id, stage="downloading", percent=pct_sl)
 
             if bridge_items and len(bridge_items) == len(valid_slides):
-                await redis_pool.save_bridge_cache(cache_hash, {"items": bridge_items})
+                _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": bridge_items}))
 
             job_registry.update(job.job_id, stage="uploading", percent=82.0)
 
@@ -2150,23 +2527,22 @@ async def _handle_user_social_link(
         if ok_sl:
             job_registry.finish(job.job_id, "done")
             await _tg_delete_msg(chat_id, status_id)
-            await redis_pool.bump_stat("downloads", 1)
+            _spawn_bg(redis_pool.bump_stat("downloads", 1))
             if fids_sl:
-                await redis_pool.save_social_media_cache(
-                    cache_hash,
-                    {"is_slideshow": True, "slides": fids_sl},
-                    bot_tag=BOT_TAG,
+                _spawn_bg(
+                    redis_pool.save_social_media_cache(
+                        cache_hash,
+                        {"is_slideshow": True, "slides": fids_sl},
+                        bot_tag=BOT_TAG,
+                    )
                 )
         else:
             job_registry.finish(job.job_id, "error")
             if not is_hd_tier and not is_adm:
                 await redis_pool.refund_quota(user_id, action="dl")
             await credits_manager.refund_credits(reservation)
-            await _tg_edit_text(
-                chat_id,
-                status_id,
-                f"❌ ارسال پست اسلایدی ناموفق بود: {err_sl or 'خطای موقت تلگرام'}",
-                reply_markup={"inline_keyboard": []},
+            await _reply_or_edit_error(
+                f"❌ ارسال پست اسلایدی ناموفق بود: {err_sl or 'خطای موقت تلگرام'}"
             )
 
     except DownloadCancelledError:
@@ -2183,12 +2559,7 @@ async def _handle_user_social_link(
         else:
             cancel_msg = "🚫 عملیات دانلود توسط شما لغو شد."
 
-        await _tg_edit_text(
-            chat_id,
-            status_id,
-            cancel_msg,
-            reply_markup={"inline_keyboard": []},
-        )
+        await _reply_or_edit_error(cancel_msg)
     except Exception as exc:
         await _stop_progress_ui()
         job_registry.finish(job.job_id, "error")
@@ -2196,11 +2567,8 @@ async def _handle_user_social_link(
         if not is_hd_tier and not is_adm:
             await redis_pool.refund_quota(user_id, action="dl")
         await credits_manager.refund_credits(reservation)
-        await _tg_edit_text(
-            chat_id,
-            status_id,
-            "❌ خطای غیرمنتظره در پردازش لینک رخ داد؛ لطفاً دوباره تلاش کنید.",
-            reply_markup={"inline_keyboard": []},
+        await _reply_or_edit_error(
+            "❌ خطای غیرمنتظره در پردازش لینک رخ داد؛ لطفاً دوباره تلاش کنید."
         )
     finally:
         if hd_lock_acquired:
@@ -2210,7 +2578,7 @@ async def _handle_user_social_link(
 
 
 # =========================================================
-# ۸. هندلر دستورات ادمین (/panel، /broadcast حرفه‌ای و...)، پیام‌ها و دکمه‌ها
+# ۸. دستورات ادمین (/panel خوانا، /debug با گزارش Userbot، /broadcast)، پیام‌ها و دکمه‌ها
 # =========================================================
 
 def _extract_hash_from_reply_markup(reply_msg: Dict[str, Any]) -> str:
@@ -2235,7 +2603,6 @@ async def _run_admin_broadcast(
     arg: str,
     reply_msg: Optional[Dict[str, Any]],
 ) -> None:
-    """ارسال همگانی ایمن با پشتیبانی از copyMessage / forwardMessage، RetryAfter و پاک‌سازی بلاک‌شده‌ها."""
     global _broadcast_running
     if _broadcast_running:
         await _tg_send_text(
@@ -2319,7 +2686,6 @@ async def _run_admin_broadcast(
 
                 if err_code == 429:
                     wait_s = float(params.get("retry_after") or 3) + 1.0
-                    log.warning("Broadcast flood limit: sleeping %.1fs", wait_s)
                     await asyncio.sleep(wait_s)
                     continue
 
@@ -2473,21 +2839,37 @@ async def _handle_admin_command(
         except Exception:
             pass
         r_report = await _maybe_await(redis_pool.get_status_report())
+        ub_report = userbot_pool.get_status_report()
         stats = await _maybe_await(redis_pool.get_stats()) or {}
         users_cnt = await _maybe_await(redis_pool.get_users_count()) or 0
 
+        ub_state = (
+            f"✅ {ub_report['healthy_accounts']}/{ub_report['total_accounts']} سالم"
+            if (ub_report["configured"] and s_cfg.userbot_enabled)
+            else ("⚪ خاموش در پنل" if ub_report["configured"] else "⚪ تنظیم‌نشده")
+        )
         lines = [
             f"🛠 <b>وضعیت سیستم {html.escape(BOT_USERNAME)}</b>",
-            f"⏱ آپتایم: <code>{uptime_min}</code> دقیقه",
-            f"👥 کل کاربران: <code>{users_cnt}</code>",
-            f"📦 فایل‌های موقت: <code>{t_stats['active_files']}</code> ({t_stats['total_mb']} MB)",
+            f"⏱ آپتایم: <code>{uptime_min}</code> دقیقه | 👥 کاربران: <code>{users_cnt}</code>",
+            f"⚡ استخر Userbot: <b>{ub_state}</b> ({html.escape(ub_report['target_bot'])})",
+            f"🎵 کانال آرشیو موزیک: {'✅ فعال' if MUSIC_ARCHIVE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🌉 کانال پل: {'✅ فعال' if BRIDGE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🚀 سرویس MTProto (>50MB): {'✅ آماده' if is_mtproto_ready(s_cfg) else '⚪ غیرفعال/تنظیم‌نشده'}",
+            f"📦 فایل‌های موقت: <code>{t_stats['active_files']}</code> ({t_stats['total_mb']} MB)",
             f"📊 مصرف امروز سرور سنگین: <code>{used_mb}/{s_cfg.global_daily_mb} MB</code>",
-            f"💳 کردیت روزانه: <code>{s_cfg.daily_credits}</code> (720p={s_cfg.cost_720} | 1080p={s_cfg.cost_1080} | MP3>{s_cfg.mp3_free_max_min}m={s_cfg.cost_long_mp3})",
             f"📈 آمار کل: <code>{html.escape(json.dumps(stats, ensure_ascii=False))}</code>",
-            f"🗄 وضعیت Redis: <code>{html.escape(json.dumps(r_report, ensure_ascii=False)[:900])}</code>",
+            f"🗄 Redis: <code>{r_report.get('healthy_accounts', 0)}/{r_report.get('total_accounts', 0)} سالم (RAM={r_report.get('ram_cache_items', 0)})</code>",
         ]
+        if ub_report["accounts"]:
+            lines.append("")
+            lines.append("<b>جزئیات اکانت‌های Userbot:</b>")
+            for acc in ub_report["accounts"]:
+                icon = "✅" if acc["healthy"] else ("⛔" if acc["disabled"] else "⏳")
+                lines.append(
+                    f"• {icon} <code>{acc['name']}</code>: ok={acc['ok']} err={acc['errors']}"
+                    + (f" ({html.escape(acc['last_error'][:50])})" if acc["last_error"] else "")
+                )
+
         await _tg_send_text(chat_id, "\n".join(lines), reply_to_id=message_id, parse_mode="HTML")
         return True
 
@@ -2543,10 +2925,7 @@ async def _handle_admin_panel_callback(
         return
 
     if action == "noop":
-        await tg_api(
-            "answerCallbackQuery",
-            {"callback_query_id": cq_id, "text": "از دکمه‌های ➖ و ➕ برای تغییر عدد استفاده کنید."},
-        )
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
         return
 
     if action == "tab":
@@ -2556,11 +2935,21 @@ async def _handle_admin_panel_callback(
         await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
         return
 
+    if action == "edit" and len(parts) >= 4:
+        fname, tab = parts[2], parts[3]
+        await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
+        txt, kb = await credits_manager.render_setting_editor(fname, tab=tab)
+        await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
     if action in ("inc", "dec") and len(parts) >= 4:
         fname, tab = parts[2], parts[3]
-        _, toast = await credits_manager.step_numeric_setting(fname, 1 if action == "inc" else -1)
+        mult = _to_int(parts[4], 1) if len(parts) >= 5 else 1
+        _, toast = await credits_manager.step_numeric_setting(
+            fname, 1 if action == "inc" else -1, multiplier=mult
+        )
         await tg_api("answerCallbackQuery", {"callback_query_id": cq_id, "text": toast[:180]})
-        txt, kb = await credits_manager.render_admin_panel(tab=tab)
+        txt, kb = await credits_manager.render_setting_editor(fname, tab=tab)
         await _tg_edit_text(chat_id, message_id, txt, parse_mode="HTML", reply_markup=kb)
         return
 
@@ -2620,14 +3009,71 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
         )
         return
 
+    # دکمه ۳ مرحله‌ای «❌ موزیک اشتباه بود؟»
+    if data.startswith("mretry:"):
+        retry_token = data.split(":", 1)[1].strip()
+        state = await redis_pool.get_music_retry_state(retry_token)
+        if not state or not state.get("url"):
+            await tg_api(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": cq_id,
+                    "text": "این نشست منقضی شده؛ لطفاً دوباره روی دکمه تشخیص موزیک بزنید.",
+                    "show_alert": True,
+                },
+            )
+            return
+
+        cur_step = int(state.get("step") or 0)
+        next_step = cur_step + 1
+        await _tg_clear_markup(chat_id, reply_to_id)
+
+        if next_step > MAX_MUSIC_RETRIES:
+            await tg_api(
+                "answerCallbackQuery",
+                {"callback_query_id": cq_id, "text": "پایان تلاش‌های مجدد"},
+            )
+            await _tg_send_text(chat_id, MUSIC_EXHAUSTED_MESSAGE, reply_to_id=reply_to_id)
+            return
+
+        await tg_api(
+            "answerCallbackQuery",
+            {
+                "callback_query_id": cq_id,
+                "text": f"در حال جستجوی مجدد (تلاش {next_step} از {MAX_MUSIC_RETRIES})...",
+            },
+        )
+        if state.get("url_hash"):
+            await redis_pool.invalidate_social_music_meta(str(state["url_hash"]))
+
+        await _run_dl_music_flow(
+            chat_id=chat_id,
+            user_id=user_id,
+            raw_url=str(state["url"]),
+            reply_to_id=reply_to_id,
+            force_audio_scan=True,
+            retry_token=retry_token,
+            retry_step=next_step,
+            excluded_tracks=list(state.get("excluded_tracks") or []),
+            excluded_urls=list(state.get("excluded_urls") or []),
+        )
+        return
+
+    # دکمه کپشن با استخراج تنبل (Lazy Caption)
     if data.startswith("cap:"):
         url_hash = data.split(":", 1)[1].strip()
         await tg_api(
             "answerCallbackQuery",
-            {"callback_query_id": cq_id, "text": "در حال ارسال کپشن..."},
+            {"callback_query_id": cq_id, "text": "در حال دریافت کپشن..."},
         )
         meta = await redis_pool.get_social_meta(url_hash) or {}
         caption = str(meta.get("caption") or "").strip()
+        if not caption:
+            ref = await redis_pool.get_callback_ref(url_hash) or {}
+            target_url = str(ref.get("url") or meta.get("canonical_url") or "").strip()
+            if target_url:
+                caption = await fetch_caption_on_demand(target_url, url_hash=url_hash)
+
         if not caption:
             await _tg_send_text(
                 chat_id,
@@ -2743,10 +3189,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         if not chat_id or not user_id or not text:
             return
 
-        try:
-            await redis_pool.register_user(user_id)
-        except Exception:
-            pass
+        _spawn_bg(redis_pool.register_user(user_id))
 
         cmd_token = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
 
@@ -2829,7 +3272,7 @@ class WorkerDownloadRequest(BaseModel):
     bot_tag: str = "main"
     brand_tag: str = MAIN_BOT_USERNAME
     use_bridge: bool = True
-    quality: str = "standard"  # "standard" | "720" | "1080" | "hd" | "mp3"
+    quality: str = "standard"
     job_id: str = ""
     user_id: int = 0
     is_admin: bool = False
@@ -2852,6 +3295,13 @@ class WorkerRecognizeRequest(BaseModel):
     slide_index: int = 0
     download_mp3: bool = True
     force_audio_scan: bool = False
+    user_id: int = 0
+
+
+class WorkerMusicRetryRequest(BaseModel):
+    retry_token: str
+    bot_tag: str = "main"
+    brand_tag: str = MAIN_BOT_USERNAME
 
 
 class WorkerMusicSearchRequest(BaseModel):
@@ -2860,6 +3310,7 @@ class WorkerMusicSearchRequest(BaseModel):
     title: str = ""
     lyrics_query: str = ""
     cover_url: str = ""
+    shazam_key: str = ""
     bot_tag: str = "main"
     brand_tag: str = MAIN_BOT_USERNAME
 
@@ -2933,6 +3384,7 @@ async def lifespan(app: FastAPI):
     global _cleanup_task
     temp_store.cleanup_expired()
     _cleanup_task = asyncio.create_task(_temp_cleanup_loop())
+    userbot_pool.start_watchdog()
 
     if BOT_TOKEN and PUBLIC_BASE_URL:
         wh_url = f"{PUBLIC_BASE_URL}/webhook/telegram"
@@ -2955,6 +3407,7 @@ async def lifespan(app: FastAPI):
     finally:
         if _cleanup_task:
             _cleanup_task.cancel()
+        await userbot_pool.close()
         if _tg_http and not _tg_http.is_closed:
             await _tg_http.aclose()
         await close_downloader()
@@ -3013,9 +3466,7 @@ async def telegram_webhook(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-    task = asyncio.create_task(_process_telegram_update(update))
-    _active_tasks.add(task)
-    task.add_done_callback(_active_tasks.discard)
+    _spawn_bg(_process_telegram_update(update))
     return JSONResponse({"ok": True})
 
 
@@ -3038,10 +3489,12 @@ async def worker_status(
         "uptime_sec": int(time.time() - START_TIME),
         "temp_store": temp_store.stats(),
         "redis": r_report,
+        "userbot_pool": userbot_pool.get_status_report(),
         "credits_settings": s_cfg.to_dict(),
         "global_daily_mb_used": used_mb,
         "config": {
             "bridge_channel_enabled": bool(BRIDGE_CHANNEL_ID),
+            "music_archive_enabled": bool(MUSIC_ARCHIVE_CHANNEL_ID),
             "mtproto_ready": is_mtproto_ready(s_cfg),
             "public_base_url": PUBLIC_BASE_URL,
             "max_slides": MAX_SLIDES_PER_POST,
@@ -3061,9 +3514,10 @@ async def worker_get_settings(
 @app.get("/api/meta/{url_hash}")
 async def worker_get_meta(
     url_hash: str,
+    lazy_caption: bool = Query(default=True),
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """خواندن لینک مرجع و کپشن از استخر چنداکانتی Redis (تضمین سازگاری در حالت Sharding)."""
+    """خواندن لینک مرجع و کپشن (همراه با استخراج تنبل کپشن در صورت خالی بودن کش)."""
     _verify_worker_secret(x_worker_secret)
     h = (url_hash or "").strip()
     if not h:
@@ -3075,6 +3529,8 @@ async def worker_get_meta(
     meta_dict = meta if isinstance(meta, dict) else {}
     target_url = str((ref or {}).get("url") or meta_dict.get("canonical_url") or "").strip()
     caption = str(meta_dict.get("caption") or "").strip()
+    if lazy_caption and not caption and target_url:
+        caption = await fetch_caption_on_demand(target_url, url_hash=h)
     return {
         "ok": bool(target_url or meta_dict),
         "url": target_url,
@@ -3088,7 +3544,6 @@ async def worker_save_social_cache(
     req: WorkerSaveSocialCacheRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """ذخیره کش file_id اختصاصی ربات اصلی از طریق استخر چنداکانتی Redis."""
     _verify_worker_secret(x_worker_secret)
     if not req.cache_hash or not req.payload:
         return {"ok": False}
@@ -3103,7 +3558,6 @@ async def worker_save_music_cache(
     req: WorkerSaveMusicCacheRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """ذخیره کش file_id موزیک ربات اصلی از طریق استخر چنداکانتی Redis."""
     _verify_worker_secret(x_worker_secret)
     if not req.track_hash or not req.payload:
         return {"ok": False}
@@ -3113,12 +3567,28 @@ async def worker_save_music_cache(
     return {"ok": bool(ok)}
 
 
+@app.get("/api/music_archive/lookup")
+async def worker_lookup_music_archive(
+    shazam_key: str = Query(default=""),
+    track_hash: str = Query(default=""),
+    artist: str = Query(default=""),
+    title: str = Query(default=""),
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """جستجوی آنی در آرشیو دائمی دوکلیدی موزیک برای جستجوی متنی @AIOctabot."""
+    _verify_worker_secret(x_worker_secret)
+    th = track_hash.strip() or (compute_track_hash(artist, title) if (artist or title) else "")
+    hit = await redis_pool.lookup_music_archive(shazam_key=shazam_key, track_hash=th)
+    if hit:
+        return {"ok": True, "found": True, "entry": hit}
+    return {"ok": True, "found": False, "entry": None}
+
+
 @app.post("/api/temp/delete")
 async def worker_delete_temp_files(
     req: WorkerDeleteTempRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """حذف آنی فایل‌های موقت از /tmp پس از تحویل موفق به @AIOctabot."""
     _verify_worker_secret(x_worker_secret)
     deleted = 0
     for fid in req.file_ids[:30]:
@@ -3201,11 +3671,6 @@ async def worker_download(
     req: WorkerDownloadRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    """
-    اندپوینت مرکزی برای @AIOctabot با اجرای یکپارچه:
-    - مدل کردیت ثابت (شامل کسر روی کش)، قفل فردی (HD و رایگان)، Cooldown و قطع‌کن روزانه
-    - تبدیل MP3 تطبیقی یوتیوب، کارت متنی ویدیوهای بالای ۲۵ دقیقه و ارجاع >50MB به MTProto
-    """
     _verify_worker_secret(x_worker_secret)
 
     q = _normalize_quality(req.quality)
@@ -3216,11 +3681,11 @@ async def worker_download(
 
     canonical = normalize_social_url(req.url)
     url_hash = compute_url_hash(canonical)
+    platform = detect_platform(canonical)
     cache_hash = _cache_key_for_quality(url_hash, q)
     force_set = set(req.force_download_indices or [])
     job_id = (req.job_id or "").strip() or uuid.uuid4().hex[:12]
 
-    # ۱) محدودیت‌های اختصاصی 1080p (چت خصوصی + عضویت کانال)
     if q == "1080" and has_uid and not is_adm:
         if settings.private_only_1080 and (req.chat_type or "private") != "private":
             return {
@@ -3240,7 +3705,13 @@ async def worker_download(
                 "parse_mode": "HTML",
             }
 
-    meta = await redis_pool.get_social_meta(url_hash) or {}
+    bundle = await redis_pool.get_social_bundle(
+        url_hash=url_hash,
+        cache_hash=cache_hash,
+        bot_tag=req.bot_tag,
+        include_variants=(platform == "youtube"),
+    )
+    meta = bundle["meta"]
     known_dur = int(meta.get("max_video_duration") or 0)
 
     if q == "mp3" and known_dur <= 0:
@@ -3269,16 +3740,16 @@ async def worker_download(
     )
     job_registry.create(job_id=job_id, quality_label=q_label_init)
 
-    cached_flags = await _get_cached_variant_flags(url_hash, bot_tag=req.bot_tag)
+    cached_flags = bundle["cached_flags"]
     enriched_meta = {
         **meta,
+        "has_caption_btn": _should_show_caption_button(meta, platform),
         **extract_music_meta_fields(meta),
         **extract_quality_meta_fields(meta, quality=q),
     }
 
-    # ۲) بررسی کش اختصاصی Redis و کانال پل (آنی، ۰ بایت ترافیک Railway، ولی با کسر کردیت ثابت)
     if not force_set:
-        cached_media = await redis_pool.get_social_media_cache(cache_hash, bot_tag=req.bot_tag)
+        cached_media = bundle["cached_media"]
         if cached_media:
             res_c: Optional[CreditReservation] = None
             if credit_cost > 0:
@@ -3288,9 +3759,7 @@ async def worker_download(
                 if not res_c.ok:
                     return {"ok": False, "url_hash": url_hash, "error": res_c.error}
 
-            await redis_pool.save_callback_ref(
-                url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
-            )
+            _spawn_bg(redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL))
             job_registry.finish(job_id, "done")
             return {
                 "ok": True,
@@ -3307,7 +3776,7 @@ async def worker_download(
             }
 
         if req.use_bridge and BRIDGE_CHANNEL_ID and q != "mp3":
-            bridge_cached = await redis_pool.get_bridge_cache(cache_hash)
+            bridge_cached = bundle["bridge_cached"]
             if bridge_cached and bridge_cached.get("items"):
                 res_b: Optional[CreditReservation] = None
                 if credit_cost > 0:
@@ -3317,8 +3786,8 @@ async def worker_download(
                     if not res_b.ok:
                         return {"ok": False, "url_hash": url_hash, "error": res_b.error}
 
-                await redis_pool.save_callback_ref(
-                    url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL
+                _spawn_bg(
+                    redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
                 )
                 job_registry.finish(job_id, "done")
                 return {
@@ -3335,7 +3804,6 @@ async def worker_download(
                     "credits_info": _reservation_to_dict(res_b),
                 }
 
-    # ۳) محافظ‌های سرور برای پردازش جدید (Cooldown + قفل فردی HD یا رایگان + رزرو اتمیک)
     hd_lock_acquired = False
     gen_lock_acquired = False
     reservation: Optional[CreditReservation] = None
@@ -3374,7 +3842,51 @@ async def worker_download(
         if job_registry.is_cancelled(job_id):
             raise DownloadCancelledError("CANCELLED_BY_USER")
 
-        # ۴) مسیر اختصاصی فایل صوتی MP3 یوتیوب
+        # لایه ۰ فوق‌سریع Userbot برای @AIOctabot (اینستاگرام و تیک‌تاک استاندارد)
+        if req.use_bridge and not force_set and _can_use_userbot_for_media(settings, platform, q):
+            try:
+                ub_res = await userbot_pool.fetch_media(
+                    url=canonical, url_hash=url_hash, bridge_channel_id=BRIDGE_CHANNEL_ID
+                )
+                if ub_res.ok and ub_res.bridge_items:
+                    music_mode = (
+                        "detect"
+                        if (ub_res.has_video and (ub_res.has_music_button or ub_res.max_duration <= 90))
+                        else "none"
+                    )
+                    ub_meta = {
+                        "canonical_url": canonical,
+                        "platform": platform,
+                        "has_video": ub_res.has_video,
+                        "max_video_duration": ub_res.max_duration,
+                        "music_button_mode": music_mode,
+                        "is_slideshow": ub_res.is_slideshow,
+                        "slides_count": len(ub_res.bridge_items),
+                        "has_caption_btn": (platform in ("instagram", "x", "threads")),
+                    }
+                    _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": ub_res.bridge_items}))
+                    _spawn_bg(
+                        redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
+                    )
+                    _spawn_bg(redis_pool.save_social_meta(url_hash, ub_meta))
+                    _spawn_bg(redis_pool.bump_stat("userbot_hits", 1))
+                    job_registry.finish(job_id, "done")
+                    return {
+                        "ok": True,
+                        "mode": "bridge_cache",
+                        "url_hash": url_hash,
+                        "cache_hash": cache_hash,
+                        "canonical_url": canonical,
+                        "quality": q,
+                        "bridge": {"items": ub_res.bridge_items},
+                        "meta": {**ub_meta, **extract_quality_meta_fields(ub_meta, quality=q)},
+                        "cached_flags": cached_flags,
+                        "settings": settings.to_dict(),
+                        "credits_info": _reservation_to_dict(reservation),
+                    }
+            except Exception as exc:
+                log.debug("Worker Userbot Layer 0 fallback: %s", exc)
+
         if q == "mp3":
             rec, title, author, dur_sec, err_mp3 = await download_youtube_mp3_to_temp(
                 raw_url=canonical,
@@ -3415,7 +3927,6 @@ async def worker_download(
                 "credits_info": _reservation_to_dict(reservation),
             }
 
-        # ۵) استخراج زنده برای ویدیو/عکس (480p / 720p / 1080p)
         result: ExtractionResult = await extract_social_media(
             req.url, quality=q, job_id=job_id
         )
@@ -3429,10 +3940,11 @@ async def worker_download(
                 "error": result.error or "محتوای قابل دانلودی پیدا نشد.",
             }
 
-        await redis_pool.save_callback_ref(
-            result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
+        _spawn_bg(
+            redis_pool.save_callback_ref(
+                result.url_hash, {"url": result.canonical_url}, ttl_seconds=CALLBACK_REF_TTL
+            )
         )
-        cached_flags = await _get_cached_variant_flags(result.url_hash, bot_tag=req.bot_tag)
 
         if result.audio_only_card:
             job_registry.finish(job_id, "done")
@@ -3512,8 +4024,10 @@ async def worker_download(
                         "error": err_mt or "آپلود فایل سنگین توسط سرویس کمکی ناموفق بود.",
                     }
 
-                await credits_manager.record_global_upload_mb(
-                    int(br_mt.get("size_bytes") or sl.size_bytes or 0)
+                _spawn_bg(
+                    credits_manager.record_global_upload_mb(
+                        int(br_mt.get("size_bytes") or sl.size_bytes or 0)
+                    )
                 )
                 bridge_items_all.append(br_mt)
                 sdict["delivery"] = "bridge"
@@ -3571,7 +4085,7 @@ async def worker_download(
         if bridge_items_all and len(bridge_items_all) == len(
             [s for s in out_slides if s.get("delivery") != "too_large"]
         ):
-            await redis_pool.save_bridge_cache(cache_hash, {"items": bridge_items_all})
+            _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": bridge_items_all}))
 
         if is_hd_tier and credit_cost > 0 and has_uid:
             await credits_manager.set_cooldown(req.user_id, is_admin=is_adm)
@@ -3588,6 +4102,7 @@ async def worker_download(
             "source_layer": result.source_layer,
             "title": result.title,
             "caption": result.caption,
+            "has_caption_btn": _should_show_caption_button(result, result.platform),
             "author": result.author,
             "is_slideshow": result.is_slideshow,
             "quality": q,
@@ -3694,28 +4209,150 @@ async def worker_recognize(
     req: WorkerRecognizeRequest,
     x_worker_secret: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
+    """تشخیص موزیک برای @AIOctabot + ایجاد نشست تلاش مجدد ۳ مرحله‌ای و بایگانی خودکار."""
     _verify_worker_secret(x_worker_secret)
 
-    recognized: RecognizedTrack = await recognize_music_for_social_url(
-        req.url,
+    canonical = normalize_social_url(req.url)
+    url_hash = compute_url_hash(canonical)
+
+    recognized, music_res, err_msg = await _execute_music_recognize_core(
+        raw_url=canonical,
+        bot_tag=req.bot_tag,
+        brand_tag=req.brand_tag,
         slide_index=req.slide_index,
         force_audio_scan=req.force_audio_scan,
+        retry_step=0,
+        allow_userbot=True,
+        upload_to_archive_for_worker=bool(req.download_mp3),
     )
-    if not recognized.ok:
+
+    if not recognized or not recognized.ok:
         return {
             "ok": False,
-            "error": recognized.error or "موزیک مشخصی در این محتوا شناسایی نشد.",
+            "error": err_msg or "موزیک مشخصی در این ویدیو شناسایی نشد.",
         }
 
-    resp: Dict[str, Any] = {"ok": True, "recognized": recognized.to_dict()}
-    if req.download_mp3:
-        music_res = await music_engine.download_from_recognized_track(
-            recognized=recognized,
-            bot_tag=req.bot_tag,
-            brand_tag=req.brand_tag,
-        )
+    retry_token = uuid.uuid4().hex[:12]
+    excl_tracks = [recognized.track_signature().lower()]
+    excl_urls = [music_res.source_url.strip().lower()] if (music_res and music_res.source_url) else []
+    await redis_pool.save_music_retry_state(
+        retry_token,
+        {
+            "url": canonical,
+            "url_hash": url_hash,
+            "step": 0,
+            "excluded_tracks": excl_tracks,
+            "excluded_urls": excl_urls,
+            "user_id": int(req.user_id or 0),
+        },
+    )
+
+    resp: Dict[str, Any] = {
+        "ok": True,
+        "recognized": recognized.to_dict(),
+        "retry_token": retry_token,
+        "retry_step": 0,
+        "max_retries": MAX_MUSIC_RETRIES,
+    }
+    if req.download_mp3 and music_res:
         resp["music"] = music_res.to_public_dict()
     return resp
+
+
+@app.post("/api/music_retry")
+async def worker_music_retry(
+    req: WorkerMusicRetryRequest,
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """اندپوینت اختصاصی دکمه ۳ مرحله‌ای «موزیک اشتباه بود؟» برای @AIOctabot."""
+    _verify_worker_secret(x_worker_secret)
+
+    token = (req.retry_token or "").strip()
+    state = await redis_pool.get_music_retry_state(token)
+    if not state or not state.get("url"):
+        return {
+            "ok": False,
+            "expired": True,
+            "error": "این نشست منقضی شده؛ لطفاً دوباره روی دکمه تشخیص موزیک بزنید.",
+        }
+
+    cur_step = int(state.get("step") or 0)
+    next_step = cur_step + 1
+
+    if next_step > MAX_MUSIC_RETRIES:
+        return {
+            "ok": False,
+            "exhausted": True,
+            "retry_step": cur_step,
+            "max_retries": MAX_MUSIC_RETRIES,
+            "error": MUSIC_EXHAUSTED_MESSAGE,
+        }
+
+    canonical = str(state["url"])
+    url_hash = str(state.get("url_hash") or compute_url_hash(canonical))
+    excl_tracks = list(state.get("excluded_tracks") or [])
+    excl_urls = list(state.get("excluded_urls") or [])
+
+    await redis_pool.invalidate_social_music_meta(url_hash)
+
+    recognized, music_res, err_msg = await _execute_music_recognize_core(
+        raw_url=canonical,
+        bot_tag=req.bot_tag,
+        brand_tag=req.brand_tag,
+        force_audio_scan=True,
+        retry_step=next_step,
+        excluded_tracks=excl_tracks,
+        excluded_urls=excl_urls,
+        allow_userbot=False,
+        upload_to_archive_for_worker=True,
+    )
+
+    if not recognized or not recognized.ok:
+        state["step"] = next_step
+        await redis_pool.save_music_retry_state(token, state)
+        if next_step >= MAX_MUSIC_RETRIES:
+            return {
+                "ok": False,
+                "exhausted": True,
+                "retry_step": next_step,
+                "max_retries": MAX_MUSIC_RETRIES,
+                "error": MUSIC_EXHAUSTED_MESSAGE,
+            }
+        return {
+            "ok": False,
+            "exhausted": False,
+            "can_retry_more": True,
+            "retry_token": token,
+            "retry_step": next_step,
+            "max_retries": MAX_MUSIC_RETRIES,
+            "error": f"در این بخش از ویدیو موزیک جدیدی پیدا نشد (تلاش {next_step} از {MAX_MUSIC_RETRIES}).",
+        }
+
+    sig = recognized.track_signature().lower()
+    if sig and sig not in excl_tracks:
+        excl_tracks.append(sig)
+    if music_res and music_res.source_url:
+        su = music_res.source_url.strip().lower()
+        if su not in excl_urls:
+            excl_urls.append(su)
+
+    state.update(
+        {
+            "step": next_step,
+            "excluded_tracks": excl_tracks,
+            "excluded_urls": excl_urls,
+        }
+    )
+    await redis_pool.save_music_retry_state(token, state)
+
+    return {
+        "ok": True,
+        "recognized": recognized.to_dict(),
+        "music": music_res.to_public_dict() if music_res else None,
+        "retry_token": token,
+        "retry_step": next_step,
+        "max_retries": MAX_MUSIC_RETRIES,
+    }
 
 
 @app.post("/api/music_search")
@@ -3725,21 +4362,23 @@ async def worker_music_search(
 ) -> Dict[str, Any]:
     _verify_worker_secret(x_worker_secret)
 
-    resolver = getattr(music_engine, "resolve_and_download_music", None) or getattr(
-        music_engine, "find_and_prepare_music", None
-    )
-    if not resolver:
-        return {"ok": False, "error": "تابع جستجوی موزیک در music_engine.py یافت نشد."}
-
-    music_res = await resolver(
+    music_res = await music_engine.resolve_and_download_music(
         artist=req.artist,
         title=req.title,
         raw_query=req.query,
         lyrics_query=req.lyrics_query,
         cover_url=req.cover_url,
+        shazam_key=req.shazam_key,
         bot_tag=req.bot_tag,
         brand_tag=req.brand_tag,
     )
+    if (
+        music_res.ok
+        and not music_res.archive_channel_id
+        and not music_res.cached_file_id
+        and music_res.local_path
+    ):
+        await _upload_music_to_archive_channel(music_res)
     return music_res.to_public_dict()
 
 
