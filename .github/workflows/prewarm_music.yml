@@ -1,0 +1,47 @@
+name: Weekly Music Archive Pre-Warm
+
+on:
+  schedule:
+    # Runs every Friday at 03:00 UTC (06:30 Tehran time)
+    - cron: "0 3 * * 5"
+  workflow_dispatch:
+    inputs:
+      max_tracks:
+        description: "Max new tracks to archive in this run (1-150)"
+        required: false
+        default: "40"
+
+jobs:
+  prewarm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout Octa-Downloader
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Chart Pre-Warm Seeder
+        env:
+          DOWNLOADER_BOT_TOKEN: ${{ secrets.DOWNLOADER_BOT_TOKEN }}
+          DOWNLOADER_BOT_USERNAME: ${{ secrets.DOWNLOADER_BOT_USERNAME }}
+          BRIDGE_CHANNEL_ID: ${{ secrets.BRIDGE_CHANNEL_ID }}
+          MUSIC_ARCHIVE_CHANNEL_ID: ${{ secrets.MUSIC_ARCHIVE_CHANNEL_ID }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          UPSTASH_EXTRA_REDIS: ${{ secrets.UPSTASH_EXTRA_REDIS }}
+          SERPER_API_KEYS: ${{ secrets.SERPER_API_KEYS }}
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+          PREWARM_MAX_TRACKS: ${{ github.event.inputs.max_tracks || '45' }}
+        run: python prewarm_charts.py
