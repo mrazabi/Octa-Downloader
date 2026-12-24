@@ -1,19 +1,19 @@
 """
 ماژول مدیریت کردیت ثابت، تنظیمات پویا (Dynamic Config با کش رم ۶۰ ثانیه‌ای)،
-محافظ‌های سرور رایگان Railway و پنل شیشه‌ای ادمین (/panel).
+محافظ‌های سرور رایگان Railway و پنل شیشه‌ای خوانا و تمام‌عرض ادمین (/panel).
 
 ویژگی‌های کلیدی:
 - ریست روزانه ساعت ۰۰:۰۰ به وقت رسمی تهران (UTC+03:30)
 - اشتراک کامل کردیت و تنظیمات بین @octadownloaderbot و @AIOctabot از طریق Upstash Redis
-- کش محلی ۶۰ ثانیه‌ای در رم (بدون فشار به Redis و بدون افت سرعت)
-- کشف دقیق و همگام‌سازی خودکار روی تمام اکانت‌های Upstash (اکانت Core + استخر EXTRA_REDIS_ACCOUNTS)
-- قفل هم‌زمانی فردی هم برای دانلودهای باکیفیت (HD) و هم برای دانلودهای رایگان (ضداسپم صف سرور)
-- محدوده‌های امن سخت‌کدشده (Hard Guardrails) برای حفاظت از دیسک ۱ گیگابایتی و اعتبار Railway
+- پنل دو مرحله‌ای کاملاً خوانا: دکمه‌های تمام‌عرض در هر تب + صفحه ویرایش اختصاصی با دکمه‌های بزرگ ۵۰/۵۰
+- کلید زنده روشن/خاموش کردن لایه سریع Userbot در تب حفاظت سرور
+- محدوده‌های امن سخت‌کدشده (Hard Guardrails) و قفل هم‌زمانی فردی (HD و دانلود رایگان)
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -30,15 +30,13 @@ from redis_pool import redis_pool
 
 log = logging.getLogger("octa.credits")
 
-# ساعت رسمی ایران (بدون تغییر فصلی، همیشه UTC+03:30)
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
-# کلیدهای استاندارد در Redis
 CONFIG_REDIS_KEY = "octa:config:credits"
 CONFIG_CACHE_TTL_SEC = 60.0
 DAILY_KEY_EXPIRE_SEC = 48 * 3600
-USER_LOCK_TTL_SEC = 360          # ۶ دقیقه (پوشش کامل jobهای سنگین بدون قفل ۱۰ دقیقه‌ای پس از کرش)
-GENERAL_LOCK_TTL_SEC = 240       # ۴ دقیقه برای دانلودهای عادی (480p / MP3 رایگان)
+USER_LOCK_TTL_SEC = 360
+GENERAL_LOCK_TTL_SEC = 240
 
 
 # =========================================================
@@ -80,6 +78,7 @@ class CreditSettings:
     max_1080_mb: int = 250
     global_daily_mb: int = 2500
     cooldown_sec: int = 120
+    userbot_enabled: bool = True
     mtproto_enabled: bool = True
     private_only_1080: bool = True
     force_sub_1080: bool = False
@@ -89,31 +88,32 @@ class CreditSettings:
 
 
 # مشخصات هر فیلد برای پنل ادمین و Guardrails:
-# (label_fa, min_val, max_val, step, unit_fa, tab)
-NUMERIC_FIELD_SPECS: Dict[str, Tuple[str, int, int, int, str, str]] = {
-    "daily_credits": ("کردیت روزانه هر کاربر", 1, 50, 1, "کردیت", "credits"),
-    "cost_720": ("هزینه 720p", 0, 10, 1, "کردیت", "credits"),
-    "cost_1080": ("هزینه 1080p", 0, 10, 1, "کردیت", "credits"),
-    "cost_long_mp3": ("هزینه MP3 طولانی", 0, 10, 1, "کردیت", "credits"),
-    "mp3_free_max_min": ("مرز MP3 رایگان", 1, 60, 5, "دقیقه", "limits"),
-    "max_mp3_min": ("سقف مدت MP3", 20, 180, 10, "دقیقه", "limits"),
-    "max_720_min": ("سقف مدت 720p", 5, 60, 5, "دقیقه", "limits"),
-    "max_720_mb": ("سقف حجم 720p", 50, 350, 25, "MB", "limits"),
-    "max_1080_min": ("سقف مدت 1080p", 5, 45, 5, "دقیقه", "limits"),
-    "max_1080_mb": ("سقف حجم 1080p", 50, 350, 25, "MB", "limits"),
-    "global_daily_mb": ("قطع‌کن ترافیک روزانه کل", 250, 10000, 250, "MB", "guard"),
-    "cooldown_sec": ("فاصله Cooldown", 0, 600, 30, "ثانیه", "guard"),
+# (emoji, label_fa, min_val, max_val, step, unit_fa, tab)
+NUMERIC_FIELD_SPECS: Dict[str, Tuple[str, str, int, int, int, str, str]] = {
+    "daily_credits": ("💳", "کردیت روزانه هر کاربر", 1, 50, 1, "کردیت", "credits"),
+    "cost_720": ("🎬", "هزینه کیفیت 720p", 0, 10, 1, "کردیت", "credits"),
+    "cost_1080": ("💎", "هزینه کیفیت 1080p", 0, 10, 1, "کردیت", "credits"),
+    "cost_long_mp3": ("🎧", "هزینه MP3 طولانی", 0, 10, 1, "کردیت", "credits"),
+    "mp3_free_max_min": ("🆓", "مرز MP3 رایگان", 1, 60, 5, "دقیقه", "limits"),
+    "max_mp3_min": ("⏱", "سقف مدت MP3", 20, 180, 10, "دقیقه", "limits"),
+    "max_720_min": ("🎬", "سقف مدت 720p", 5, 60, 5, "دقیقه", "limits"),
+    "max_720_mb": ("📦", "سقف حجم 720p", 50, 350, 25, "MB", "limits"),
+    "max_1080_min": ("💎", "سقف مدت 1080p", 5, 45, 5, "دقیقه", "limits"),
+    "max_1080_mb": ("📦", "سقف حجم 1080p", 50, 350, 25, "MB", "limits"),
+    "global_daily_mb": ("📊", "قطع‌کن ترافیک روزانه کل", 250, 10000, 250, "MB", "guard"),
+    "cooldown_sec": ("⏳", "فاصله Cooldown دانلود HD", 0, 600, 30, "ثانیه", "guard"),
 }
 
-BOOL_FIELD_SPECS: Dict[str, Tuple[str, str]] = {
-    "mtproto_enabled": ("سرویس کمکی بالای 50MB", "guard"),
-    "private_only_1080": ("محدودیت 1080p فقط پی‌وی", "guard"),
-    "force_sub_1080": ("قفل عضویت کانال برای 1080p", "guard"),
+# (emoji, label_fa, tab)
+BOOL_FIELD_SPECS: Dict[str, Tuple[str, str, str]] = {
+    "userbot_enabled": ("⚡", "لایه سریع Userbot", "guard"),
+    "mtproto_enabled": ("🚀", "سرویس کمکی بالای 50MB", "guard"),
+    "private_only_1080": ("🔒", "1080p فقط در پی‌وی", "guard"),
+    "force_sub_1080": ("📢", "قفل عضویت کانال 1080p", "guard"),
 }
 
 
 def build_default_settings() -> CreditSettings:
-    """مقادیر پیش‌فرض از متغیرهای محیطی Railway (با اعمال محدوده امن)."""
     raw = {
         "daily_credits": _env_int("DAILY_HD_CREDITS", 4),
         "cost_720": _env_int("COST_720_CREDITS", 1),
@@ -127,6 +127,7 @@ def build_default_settings() -> CreditSettings:
         "max_1080_mb": _env_int("MAX_1080_MB", 250),
         "global_daily_mb": _env_int("GLOBAL_DAILY_HD_MB", 2500),
         "cooldown_sec": _env_int("HD_COOLDOWN_SECONDS", 120),
+        "userbot_enabled": _env_bool("USERBOT_ENABLED", True),
         "mtproto_enabled": _env_bool("MTPROTO_UPLOADER_ENABLED", True),
         "private_only_1080": _env_bool("PRIVATE_ONLY_1080", True),
         "force_sub_1080": _has_force_sub_channel(),
@@ -135,11 +136,10 @@ def build_default_settings() -> CreditSettings:
 
 
 def sanitize_settings(data: Dict[str, Any]) -> CreditSettings:
-    """اعمال محدوده‌های امن سخت‌کدشده روی تمام فیلدها تا سرور Railway هرگز در خطر نباشد."""
     base = CreditSettings()
     clean: Dict[str, Any] = base.to_dict()
 
-    for field_name, (_, min_v, max_v, _, _, _) in NUMERIC_FIELD_SPECS.items():
+    for field_name, (_, _, min_v, max_v, _, _, _) in NUMERIC_FIELD_SPECS.items():
         val = data.get(field_name, clean[field_name])
         try:
             iv = int(val)
@@ -156,7 +156,6 @@ def sanitize_settings(data: Dict[str, Any]) -> CreditSettings:
         else:
             clean[field_name] = bool(val)
 
-    # تضمین منطقی بودن مرزها نسبت به هم
     if clean["max_mp3_min"] < clean["mp3_free_max_min"]:
         clean["max_mp3_min"] = clean["mp3_free_max_min"]
 
@@ -168,12 +167,6 @@ def sanitize_settings(data: Dict[str, Any]) -> CreditSettings:
 # =========================================================
 
 def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
-    """
-    کشف دقیق تمام اکانت‌های Upstash REST به‌ترتیب اولویت:
-    ۱) اکانت Core و استخر EXTRA_REDIS_ACCOUNTS از config.py (دقیقاً منطبق با redis_pool.py)
-    ۲) نودهای زنده داخل شیء redis_pool (_core و _pool)
-    ۳) متغیرهای محیطی استاندارد و UPSTASH_EXTRA_REDIS
-    """
     found: List[Tuple[str, str]] = []
     seen_urls = set()
 
@@ -184,13 +177,11 @@ def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
             seen_urls.add(u)
             found.append((u, t))
 
-    # ۱) مستقیم از config.py (Core اول، سپس اکانت‌های اضافه)
     if CORE_REDIS_ACCOUNT:
         _add(CORE_REDIS_ACCOUNT.url, CORE_REDIS_ACCOUNT.token)
     for acc in EXTRA_REDIS_ACCOUNTS:
         _add(acc.url, acc.token)
 
-    # ۲) بررسی نودهای زنده در redis_pool (_core و _pool)
     core_node = getattr(redis_pool, "_core", None)
     if core_node and getattr(core_node, "account", None):
         _add(core_node.account.url, core_node.account.token)
@@ -199,7 +190,6 @@ def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
         if acc:
             _add(acc.url, acc.token)
 
-    # ۳) پشتیبان از متغیرهای محیطی
     _add(os.getenv("UPSTASH_REDIS_REST_URL"), os.getenv("UPSTASH_REDIS_REST_TOKEN"))
     raw_extra = os.getenv("UPSTASH_EXTRA_REDIS", "").strip()
     if raw_extra:
@@ -237,12 +227,10 @@ class CreditsManager:
         self._endpoints: List[Tuple[str, str]] = []
         self._active_idx: int = 0
 
-        # کش محلی در رم برای تنظیمات پنل (TTL = ۶۰ ثانیه)
         self._cached_settings: CreditSettings = build_default_settings()
         self._cache_loaded_at: float = 0.0
         self._config_lock = asyncio.Lock()
 
-        # حافظه پشتیبان اضطراری (فقط در صورت قطعی کامل همه اکانت‌های Redis)
         self._mem_daily: Dict[str, int] = {}
         self._mem_global_mb: Dict[str, int] = {}
         self._mem_locks: Dict[int, Tuple[str, float]] = {}
@@ -305,7 +293,6 @@ class CreditsManager:
         return False, None
 
     async def _redis_broadcast_set(self, key: str, value: str) -> int:
-        """ذخیره تنظیمات روی تمام اکانت‌های سالم Upstash به‌طور هم‌زمان."""
         endpoints = self._ensure_endpoints()
         if not endpoints:
             return 0
@@ -333,10 +320,6 @@ class CreditsManager:
             *(_write_one(u, t) for u, t in endpoints), return_exceptions=True
         )
         return sum(1 for r in results if r is True)
-
-    # ---------------------------------------------------------
-    # زمان تهران و محاسبه زمان تا ریست ۰۰:۰۰
-    # ---------------------------------------------------------
 
     @staticmethod
     def tehran_now() -> datetime:
@@ -405,15 +388,19 @@ class CreditsManager:
         self._cache_loaded_at = time.monotonic()
         return sanitized, written
 
-    async def step_numeric_setting(self, field_name: str, direction: int) -> Tuple[CreditSettings, str]:
+    async def step_numeric_setting(
+        self, field_name: str, direction: int, multiplier: int = 1
+    ) -> Tuple[CreditSettings, str]:
         if field_name not in NUMERIC_FIELD_SPECS:
             return await self.get_settings(), "تنظیم نامعتبر است."
 
-        label, min_v, max_v, step, unit, _ = NUMERIC_FIELD_SPECS[field_name]
+        _, label, min_v, max_v, step, unit, _ = NUMERIC_FIELD_SPECS[field_name]
+        mult = max(1, min(10, int(multiplier or 1)))
         cur = await self.get_settings(force_refresh=True)
         d = cur.to_dict()
         old_val = int(d[field_name])
-        new_val = max(min_v, min(max_v, old_val + (step * (1 if direction >= 0 else -1))))
+        delta = step * mult * (1 if direction >= 0 else -1)
+        new_val = max(min_v, min(max_v, old_val + delta))
         if new_val == old_val:
             bound_msg = f"حداکثر مجاز ({max_v} {unit})" if direction >= 0 else f"حداقل مجاز ({min_v} {unit})"
             return cur, f"⚠️ {label} در {bound_msg} قرار دارد."
@@ -427,7 +414,7 @@ class CreditsManager:
         if field_name not in BOOL_FIELD_SPECS:
             return await self.get_settings(), "تنظیم نامعتبر است."
 
-        label, _ = BOOL_FIELD_SPECS[field_name]
+        _, label, _ = BOOL_FIELD_SPECS[field_name]
         cur = await self.get_settings(force_refresh=True)
         d = cur.to_dict()
         next_val = not bool(d[field_name])
@@ -452,17 +439,9 @@ class CreditsManager:
     def compute_action_cost(
         self,
         settings: CreditSettings,
-        action_kind: str,  # "480" | "720" | "1080" | "mp3"
+        action_kind: str,
         duration_sec: int = 0,
     ) -> int:
-        """
-        نرخ ثابت (کش‌شده‌ها نیز همین نرخ را کسر می‌کنند؛ فقط MP3 زیر ۲۰ دقیقه و 480p رایگان‌اند):
-        - 480p: 0
-        - mp3 <= mp3_free_max_min (20m): 0
-        - mp3 > mp3_free_max_min: cost_long_mp3 (1)
-        - 720p: cost_720 (1)
-        - 1080p: cost_1080 (2)
-        """
         kind = (action_kind or "").strip().lower()
         if kind in ("480", "standard"):
             return 0
@@ -514,7 +493,6 @@ class CreditsManager:
         cost: int,
         is_admin: bool = False,
     ) -> CreditReservation:
-        """رزرو اتمیک کردیت (ابتدا از روزانه، سپس در صورت وجود از کردیت هدیه)."""
         settings = await self.get_settings()
         date_str = self.today_str()
         daily_limit = int(settings.daily_credits)
@@ -622,7 +600,6 @@ class CreditsManager:
         )
 
     async def refund_credits(self, reservation: Optional[CreditReservation]) -> None:
-        """برگرداندن خودکار کردیت در صورت خطای فنی یا لغو پیش از مرحله آپلود."""
         if not reservation or not reservation.ok or reservation.is_admin:
             return
         if reservation.daily_spent > 0:
@@ -672,7 +649,6 @@ class CreditsManager:
     async def acquire_general_lock(
         self, user_id: int, job_id: str, is_admin: bool = False
     ) -> Tuple[bool, str]:
-        """قفل ضداسپم برای دانلودهای رایگان (480p و MP3 زیر ۲۰ دقیقه) جهت جلوگیری از اشغال صف سرور."""
         if is_admin or not user_id:
             return True, ""
         lock_key = f"octa:dl_lock:{user_id}"
@@ -786,7 +762,7 @@ class CreditsManager:
         )
 
     # ---------------------------------------------------------
-    # ساخت متن و کیبورد شیشه‌ای پنل ادمین (/panel)
+    # پنل مدیریتی تمام‌عرض و خوانا (/panel) + صفحه ویرایش اختصاصی هر تنظیم
     # ---------------------------------------------------------
 
     async def render_admin_panel(
@@ -800,13 +776,13 @@ class CreditsManager:
         tab_titles = {
             "credits": "💳 نرخ‌ها و سهمیه کردیت",
             "limits": "📏 سقف‌های مدت، حجم و MP3",
-            "guard": "🛡 حفاظت سرور Railway",
+            "guard": "🛡 حفاظت و سرعت سرور",
         }
 
         lines = [
-            f"⚙️ <b>پنل تنظیمات زنده دانلودر — {tab_titles[tab_norm]}</b>",
-            f"📊 مصرف امروز سرور سنگین: <code>{used_mb} / {s.global_daily_mb} MB</code> ({pct_global}%)",
-            f"🕒 زمان تا ریست ۰۰:۰۰ تهران: <code>{self.time_until_reset_fa()}</code>",
+            f"⚙️ <b>پنل تنظیمات دانلودر — {tab_titles[tab_norm]}</b>",
+            f"• مصرف امروز فایل‌های سنگین: <code>{used_mb} / {s.global_daily_mb} MB</code> ({pct_global}%)",
+            f"• ریست خودکار: <code>{self.time_until_reset_fa()}</code> دیگر (۰۰:۰۰ تهران)",
             "",
         ]
 
@@ -822,37 +798,58 @@ class CreditsManager:
             }
             return "\n".join(lines), kb
 
+        # خلاصه متنی خوانا از مقادیر تب فعال بالای دکمه‌ها
+        lines.append("<b>مقادیر فعلی این بخش:</b>")
+        for fname, (em, label, _, _, _, unit, ftab) in NUMERIC_FIELD_SPECS.items():
+            if ftab == tab_norm:
+                val = getattr(s, fname)
+                lines.append(f"• {em} {html.escape(label)}: <code>{val} {unit}</code>")
+
+        if tab_norm == "guard":
+            for fname, (em, label, _) in BOOL_FIELD_SPECS.items():
+                is_on = bool(getattr(s, fname))
+                if fname == "force_sub_1080" and not _has_force_sub_channel():
+                    st_txt = "بدون کانال ⚪"
+                else:
+                    st_txt = "روشن ✅" if is_on else "خاموش ⚪"
+                lines.append(f"• {em} {html.escape(label)}: <b>{st_txt}</b>")
+
+        lines.append("")
+        lines.append("👇 برای ویرایش هر مورد، روی دکمه آن بزنید:")
+
         rows: List[List[Dict[str, str]]] = [
             [
                 {
-                    "text": ("• 💳 کردیت‌ها •" if tab_norm == "credits" else "💳 کردیت‌ها"),
-                    "callback_data": "adm_cfg:tab:credits",
+                    "text": ("• 🛡 سرور •" if tab_norm == "guard" else "🛡 سرور"),
+                    "callback_data": "adm_cfg:tab:guard",
                 },
                 {
                     "text": ("• 📏 سقف‌ها •" if tab_norm == "limits" else "📏 سقف‌ها"),
                     "callback_data": "adm_cfg:tab:limits",
                 },
                 {
-                    "text": ("• 🛡 سرور •" if tab_norm == "guard" else "🛡 سرور"),
-                    "callback_data": "adm_cfg:tab:guard",
+                    "text": ("• 💳 کردیت‌ها •" if tab_norm == "credits" else "💳 کردیت‌ها"),
+                    "callback_data": "adm_cfg:tab:credits",
                 },
             ]
         ]
 
-        for fname, (label, _, _, _, unit, ftab) in NUMERIC_FIELD_SPECS.items():
+        # دکمه‌های تمام‌عرض (۱ دکمه در هر ردیف) — بدون کوچک‌ترین بریدگی متن فارسی
+        for fname, (em, label, _, _, _, unit, ftab) in NUMERIC_FIELD_SPECS.items():
             if ftab != tab_norm:
                 continue
             val = getattr(s, fname)
             rows.append(
                 [
-                    {"text": "➖", "callback_data": f"adm_cfg:dec:{fname}:{tab_norm}"},
-                    {"text": f"{label}: {val} {unit}", "callback_data": f"adm_cfg:noop:{fname}"},
-                    {"text": "➕", "callback_data": f"adm_cfg:inc:{fname}:{tab_norm}"},
+                    {
+                        "text": f"{em} {label}: {val} {unit}  ◀️",
+                        "callback_data": f"adm_cfg:edit:{fname}:{tab_norm}",
+                    }
                 ]
             )
 
         if tab_norm == "guard":
-            for fname, (label, _) in BOOL_FIELD_SPECS.items():
+            for fname, (em, label, _) in BOOL_FIELD_SPECS.items():
                 is_on = bool(getattr(s, fname))
                 if fname == "force_sub_1080" and not _has_force_sub_channel():
                     icon = "⚪ بدون کانال"
@@ -861,7 +858,7 @@ class CreditsManager:
                 rows.append(
                     [
                         {
-                            "text": f"{label}: {icon}",
+                            "text": f"{em} {label}: {icon}",
                             "callback_data": f"adm_cfg:tog:{fname}:{tab_norm}",
                         }
                     ]
@@ -869,14 +866,73 @@ class CreditsManager:
 
         rows.append(
             [
-                {"text": "🔄 بروزرسانی", "callback_data": f"adm_cfg:tab:{tab_norm}"},
-                {"text": "♻️ پیش‌فرض", "callback_data": f"adm_cfg:reset_ask:{tab_norm}"},
                 {"text": "✖️ بستن", "callback_data": "adm_cfg:close"},
+                {"text": "♻️ پیش‌فرض", "callback_data": f"adm_cfg:reset_ask:{tab_norm}"},
+                {"text": "🔄 بروزرسانی", "callback_data": f"adm_cfg:tab:{tab_norm}"},
             ]
         )
 
-        lines.append("💡 تغییرات بلافاصله در دیتابیس مشترک ذخیره و روی هر دو ربات اعمال می‌شوند.")
         return "\n".join(lines), {"inline_keyboard": rows}
+
+    async def render_setting_editor(
+        self, field_name: str, tab: str = "credits"
+    ) -> Tuple[str, Dict[str, Any]]:
+        """صفحه ویرایش اختصاصی یک تنظیم عددی با دکمه‌های بزرگ و خوانای ۵۰/۵۰."""
+        if field_name not in NUMERIC_FIELD_SPECS:
+            return await self.render_admin_panel(tab=tab)
+
+        s = await self.get_settings(force_refresh=True)
+        em, label, min_v, max_v, step, unit, spec_tab = NUMERIC_FIELD_SPECS[field_name]
+        back_tab = tab if tab in ("credits", "limits", "guard") else spec_tab
+        val = int(getattr(s, field_name))
+
+        text = (
+            f"{em} <b>ویرایش تنظیم: {html.escape(label)}</b>\n\n"
+            f"• مقدار فعلی: <b><code>{val} {unit}</code></b>\n"
+            f"• بازه مجاز: از <code>{min_v}</code> تا <code>{max_v} {unit}</code>\n"
+            f"• گام تغییر: <code>{step} {unit}</code>\n\n"
+            "تغییرات بلافاصله در دیتابیس مشترک ذخیره و روی هر دو ربات اعمال می‌شوند:"
+        )
+
+        rows: List[List[Dict[str, str]]] = [
+            [
+                {
+                    "text": f"➖ کاهش ({step}- {unit})",
+                    "callback_data": f"adm_cfg:dec:{field_name}:{back_tab}:1",
+                },
+                {
+                    "text": f"➕ افزایش (+{step} {unit})",
+                    "callback_data": f"adm_cfg:inc:{field_name}:{back_tab}:1",
+                },
+            ]
+        ]
+
+        # برای مقادیر با بازه گسترده، دکمه جهش سریع (۳ برابری) هم اضافه می‌کنیم
+        if (max_v - min_v) >= (step * 6):
+            big_mult = 4 if (max_v - min_v) >= (step * 12) else 3
+            big_step = step * big_mult
+            rows.append(
+                [
+                    {
+                        "text": f"⏪ کاهش سریع ({big_step}-)",
+                        "callback_data": f"adm_cfg:dec:{field_name}:{back_tab}:{big_mult}",
+                    },
+                    {
+                        "text": f"⏩ افزایش سریع (+{big_step})",
+                        "callback_data": f"adm_cfg:inc:{field_name}:{back_tab}:{big_mult}",
+                    },
+                ]
+            )
+
+        rows.append(
+            [
+                {
+                    "text": "↩️ بازگشت به لیست تنظیمات",
+                    "callback_data": f"adm_cfg:tab:{back_tab}",
+                }
+            ]
+        )
+        return text, {"inline_keyboard": rows}
 
 
 credits_manager = CreditsManager()
