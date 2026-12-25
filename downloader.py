@@ -4379,14 +4379,14 @@ async def _extract_audio_sample_ffmpeg(
     source_input: str,
     out_mp3: Path,
     start_sec: int = 0,
-    duration_sec: int = 6,
+    duration_sec: int = 10,
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> bool:
-    """استخراج برش صوتی کوتاه و فوق‌سریع با ffmpeg (شروع سریع و مصرف ناچیز CPU)."""
+    """استخراج برش صوتی دقیق با ffmpeg برای اثرانگشت صوتی Shazam."""
     cmd: List[str] = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-probesize", "300000",
-        "-analyzeduration", "500000",
+        "-probesize", "1000000",
+        "-analyzeduration", "1000000",
     ]
 
     is_http = source_input.startswith(("http://", "https://"))
@@ -4513,26 +4513,22 @@ async def _recognize_with_acrcloud(audio_path: Path) -> Optional[RecognizedTrack
 
 def _compute_scan_windows(duration_hint: int, retry_step: int) -> List[Tuple[int, int]]:
     """
-    انتخاب هوشمند پنجره‌های (start_sec, clip_len) برای اسکن اولیه و تلاش‌های مجدد ۱ تا ۳:
-    - retry_step == 0: اسکن سریع ۶ ثانیه‌ای از ابتدای ویدیو (+ یک نقطه میانی در صورت طولانی بودن)
-    - retry_step == 1: اسکن ۸ ثانیه‌ای از بخش میانی ویدیو (~۴۲٪)
-    - retry_step == 2: اسکن ۸ ثانیه‌ای از بخش پایانی ویدیو (~۷۰٪)
-    - retry_step >= 3: اسکن ۱۰ ثانیه‌ای از نقطه جایگزین (~۲۰٪ و ۰)
+    انتخاب هوشمند پنجره‌های (start_sec, clip_len) با برش ۱۰ تا ۱۲ ثانیه‌ای برای دقت بالای Shazam.
     """
     dur = max(0, int(duration_hint or 0))
     if retry_step <= 0:
-        mid = min(16, max(8, dur // 2)) if dur >= 16 else 10
-        return [(2, 6), (mid, 7)] if (dur == 0 or dur >= 12) else [(0, 6)]
+        mid = min(20, max(8, dur // 2)) if dur >= 18 else 6
+        return [(1, 10), (mid, 10)] if (dur == 0 or dur >= 14) else [(0, 10)]
     if retry_step == 1:
-        p1 = max(6, int(dur * 0.42)) if dur >= 14 else 8
-        p2 = max(10, int(dur * 0.55)) if dur >= 18 else 0
-        return [(p1, 8), (p2, 8)]
+        p1 = max(5, int(dur * 0.40)) if dur >= 14 else 4
+        p2 = max(10, int(dur * 0.55)) if dur >= 20 else 0
+        return [(p1, 12), (p2, 10)]
     if retry_step == 2:
-        p1 = max(8, int(dur * 0.70)) if dur >= 14 else 14
-        p2 = max(4, int(dur * 0.30)) if dur >= 14 else 4
-        return [(p1, 8), (p2, 8)]
-    p1 = max(3, int(dur * 0.20)) if dur >= 14 else 1
-    return [(p1, 10), (0, 10)]
+        p1 = max(8, int(dur * 0.70)) if dur >= 14 else 10
+        p2 = max(2, int(dur * 0.25)) if dur >= 14 else 2
+        return [(p1, 12), (p2, 10)]
+    p1 = max(2, int(dur * 0.20)) if dur >= 14 else 0
+    return [(p1, 12), (0, 12)]
 
 
 async def recognize_music_from_source(
