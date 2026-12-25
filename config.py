@@ -4,6 +4,7 @@
 - پشتیبانی از استخر چنداکانتی Upstash Redis (۱ دیتابیس Core + هر تعداد دیتابیس Extra در UPSTASH_EXTRA_REDIS)
 - پشتیبانی کامل از استخر چنداکانتی Userbot (لایه ۰ متصل به @VoiceShazamBot) و جداکننده کاما یا خط جدید
 - پشتیبانی از کانال پل (BRIDGE_CHANNEL_ID) و کانال آرشیو دائمی موزیک (MUSIC_ARCHIVE_CHANNEL_ID)
+- سازگاری کامل با تمام ایمپورت‌های redis_pool.py، credits_manager.py، downloader.py، music_engine.py و userbot_pool.py
 """
 
 from __future__ import annotations
@@ -249,3 +250,38 @@ SERPER_API_KEYS: List[str] = _env_list("SERPER_API_KEYS", "SERPER_API_KEY")
 ACRCLOUD_HOST: str = _env_str("ACRCLOUD_HOST", "")
 ACRCLOUD_ACCESS_KEY: str = _env_str("ACRCLOUD_ACCESS_KEY", "")
 ACRCLOUD_ACCESS_SECRET: str = _env_str("ACRCLOUD_ACCESS_SECRET", "")
+
+
+# =========================================================
+# ۷. سازگاری کامل با تمام ایمپورت‌های redis_pool.py (نام‌های مستعار)
+# =========================================================
+
+BOT_CACHE_TAG: str = _env_str("BOT_CACHE_TAG", "dl")
+REDIS_KEY_PREFIX: str = _env_str("REDIS_KEY_PREFIX", "octa")
+
+SOCIAL_TTL_SECONDS: int = SOCIAL_CACHE_TTL_SECONDS
+SOCIAL_META_TTL_SECONDS: int = META_CACHE_TTL_SECONDS
+SOCIAL_MEDIA_CACHE_TTL_SECONDS: int = SOCIAL_CACHE_TTL_SECONDS
+BRIDGE_TTL_SECONDS: int = BRIDGE_CACHE_TTL_SECONDS
+MUSIC_TTL_SECONDS: int = MUSIC_CACHE_TTL_SECONDS
+MUSIC_FILE_CACHE_TTL_SECONDS: int = MUSIC_CACHE_TTL_SECONDS
+MUSIC_ARCHIVE_TTL_SECONDS: int = _env_int("MUSIC_ARCHIVE_TTL_SECONDS", 0)
+CACHE_TTL_SECONDS: int = SOCIAL_CACHE_TTL_SECONDS
+
+RAM_CACHE_MAX_ITEMS: int = REDIS_RAM_CACHE_MAX_ITEMS
+RAM_CACHE_TTL_SECONDS: int = REDIS_RAM_CACHE_TTL_SECONDS
+LOCAL_CACHE_MAX_ITEMS: int = REDIS_RAM_CACHE_MAX_ITEMS
+LOCAL_CACHE_TTL_SECONDS: int = REDIS_RAM_CACHE_TTL_SECONDS
+MAX_RAM_CACHE_ITEMS: int = REDIS_RAM_CACHE_MAX_ITEMS
+
+REDIS_TIMEOUT_SECONDS: float = _env_float("REDIS_TIMEOUT_SECONDS", 6.0)
+REDIS_HTTP_TIMEOUT_SECONDS: float = REDIS_TIMEOUT_SECONDS
+REDIS_COOLDOWN_SECONDS: int = _env_int("REDIS_COOLDOWN_SECONDS", 180)
+REDIS_NODE_COOLDOWN_SECONDS: int = REDIS_COOLDOWN_SECONDS
+REDIS_FAIL_THRESHOLD: int = _env_int("REDIS_FAIL_THRESHOLD", 3)
+
+DAILY_MUSIC_LIMIT: int = DAILY_MUSIC_QUOTA
+DAILY_DOWNLOAD_QUOTA: int = DAILY_DL_QUOTA
+DAILY_RECOGNIZE_QUOTA: int = DAILY_REC_QUOTA
+USER_DAILY_DOWNLOAD_LIMIT: int = DAILY_DL_QUOTA
+USER_DAILY_RECOGNIZE_LIMIT: int = DAILY_REC_QUOTA
