@@ -1,8 +1,8 @@
 """
 استخر چنداکانتی Userbot (MTProto / Telethon) جهت اتصال فوق‌سریع به @VoiceShazamBot به‌عنوان لایه ۰:
-- پردازش کاملاً موازی به تعداد اکانت‌های تعریف‌شده در USERBOT_STRING_SESSIONS
+- بارگذاری یک‌باره دیالوگ‌ها در اتصال اول برای دریافت access_hash واقعی کانال‌های خصوصی روی StringSession
+- انتقال فوق‌سریع سمت سرور تلگرام با forward_messages(drop_author=True) (~80ms و ۰ بایت ترافیک Railway)
 - نادیده گرفتن دقیق دکمه‌های نامربوط («آهنگ اشتباه»، «جستجو بر اساس هنرمند»، «متن ترانه») و پیام‌های تبلیغاتی
-- انتقال آنی سمت سرور تلگرام (۰ بایت مصرف ترافیک روی Railway) به BRIDGE_CHANNEL_ID و MUSIC_ARCHIVE_CHANNEL_ID
 - اتصال گرم با قطع خودکار پس از بیکاری (Idle Disconnect) جهت سازگاری کامل با Enable Serverless در Railway
 """
 
@@ -38,13 +38,9 @@ try:
         UserDeactivatedError,
     )
     from telethon.sessions import StringSession
-    from telethon.tl.functions.channels import GetChannelsRequest
     from telethon.tl.types import (
         DocumentAttributeAudio,
         DocumentAttributeVideo,
-        InputChannel,
-        InputPeerChannel,
-        PeerChannel,
     )
 
     _TELETHON_AVAILABLE = True
@@ -61,14 +57,12 @@ _DEVICE_PROFILES: Tuple[Tuple[str, str, str], ...] = (
     ("iPhone 15", "iOS 17.6", "11.3.0"),
 )
 
-# پیام‌های تبلیغاتی ربات مقصد که باید کاملاً نادیده گرفته شوند
 _AD_TEXT_RE = re.compile(
     r"(?:ربات\s*مشابه|ربات\s*خودتو\s*بساز|ربات\s*خود\s*را\s*ایجاد|"
     r"similar\s*bot|create\s*your\s*(?:own\s*)?bot|похож.*бот)",
     re.IGNORECASE,
 )
 
-# دکمه‌هایی که هرگز نباید روی آن‌ها کلیک شود (رفع قطعی باگ کلیک روی «آهنگ اشتباه»)
 _IGNORE_BTN_RE = re.compile(
     r"(?:اشتباه|غلط|wrong|incorrect|هنرمند|artist|متن\s*ترانه|متن\s*آهنگ|lyrics?|"
     r"ربات\s*خود|ایجاد\s*کنید|ربات\s*مشابه|create\s*bot|similar\s*bot|"
@@ -77,14 +71,12 @@ _IGNORE_BTN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# نشانه‌های پیام‌های موقت/انتظار ربات مقصد
 _PROGRESS_TEXT_RE = re.compile(
     r"(?:loading|downloading|searching|processing|wait|please\s+wait|در\s*حال|کمی\s*صبر|لطفا\s*صبر|"
     r"загруз|подожд|поиск|обработ|⏳|🔎|🔍|🔄)",
     re.IGNORECASE,
 )
 
-# نشانه‌های محدودیت، عضویت اجباری (Force-Sub) یا سقف روزانه
 _LIMIT_OR_SUB_RE = re.compile(
     r"(?:subscribe|join\s+(?:the\s+|our\s+)?channel|must\s+join|limit\s+reached|daily\s+limit|"
     r"buy\s+premium|upgrade|عضو\s*(?:کانال|چنل)|عضویت\s*اجباری|سقف\s*(?:روزانه|مجاز)|محدودیت|"
@@ -92,7 +84,6 @@ _LIMIT_OR_SUB_RE = re.compile(
     re.IGNORECASE,
 )
 
-# نشانه‌های قطعی «آهنگ پیدا نشد»
 _NOT_FOUND_RE = re.compile(
     r"(?:not\s+found|no\s+results|nothing\s+found|couldn'?t\s+(?:find|recognize|identify)|"
     r"failed\s+to\s+recognize|پیدا\s*نشد|یافت\s*نشد|شناسایی\s*نشد|موزیک.*ندار|آهنگ.*پیدا\s*نشد|"
@@ -100,7 +91,6 @@ _NOT_FOUND_RE = re.compile(
     re.IGNORECASE,
 )
 
-# الگوی دقیق دکمه شیشه‌ای «شناسایی موسیقی / Find Music» زیر پیام ویدیو
 _MUSIC_BTN_RE = re.compile(
     r"(?:شناسایی\s*(?:موسیقی|موزیک|آهنگ|اهنگ)|یافتن\s*(?:موسیقی|موزیک|آهنگ)|"
     r"find\s*music|find\s*song|recognize|shazam|найти\s*музык|🎵|🎶|🎧|🎼)",
@@ -138,7 +128,7 @@ class UserbotMusicResult:
 
 
 class _UserbotSlot:
-    """نماینده یک اکانت واسط مستقل با اتصال گرم، قفل مجزا و Circuit Breaker."""
+    """نماینده یک اکانت واسط مستقل با اتصال گرم، کش access_hash کانال‌ها و Circuit Breaker."""
 
     def __init__(self, index: int, session_str: str) -> None:
         self.index = index
@@ -150,6 +140,7 @@ class _UserbotSlot:
         self._target_entity: Optional[Any] = None
         self._target_id: int = 0
         self._channel_cache: Dict[int, Any] = {}
+        self._dialogs_loaded: bool = False
 
         self._active_queue: Optional[asyncio.Queue] = None
         self._handler_registered: bool = False
@@ -198,6 +189,28 @@ class _UserbotSlot:
         self.last_used_at = now
         self.last_request_end = now
 
+    async def _load_dialogs_cache(self, force: bool = False) -> None:
+        """بارگذاری دیالوگ‌های اکانت برای پر کردن access_hash واقعی کانال‌های خصوصی روی StringSession."""
+        if not self.client or (self._dialogs_loaded and not force):
+            return
+        try:
+            dialogs = await self.client.get_dialogs(limit=150)
+            self._dialogs_loaded = True
+            target_uname = USERBOT_TARGET_BOT.lstrip("@").lower()
+            for d in dialogs:
+                did = int(getattr(d, "id", 0) or 0)
+                inp = getattr(d, "input_entity", None)
+                ent = getattr(d, "entity", None)
+                if did and inp is not None:
+                    self._channel_cache[did] = inp
+                if ent is not None:
+                    uname = str(getattr(ent, "username", "") or "").lower()
+                    if uname and uname == target_uname and self._target_entity is None:
+                        self._target_entity = inp or ent
+                        self._target_id = int(getattr(ent, "id", 0) or 0)
+        except Exception as exc:
+            log.warning("Userbot [%s] get_dialogs warning: %s", self.name, exc)
+
     async def ensure_connected(self) -> bool:
         if not _TELETHON_AVAILABLE or self.disabled_permanently:
             return False
@@ -232,9 +245,13 @@ class _UserbotSlot:
                 except Exception:
                     self.account_label = self.name
 
+        if not self._dialogs_loaded:
+            await self._load_dialogs_cache()
+
         if self._target_entity is None:
-            self._target_entity = await self.client.get_entity(USERBOT_TARGET_BOT)
-            self._target_id = int(getattr(self._target_entity, "id", 0) or 0)
+            ent = await self.client.get_entity(USERBOT_TARGET_BOT)
+            self._target_entity = ent
+            self._target_id = int(getattr(ent, "id", 0) or 0)
 
         if not self._handler_registered and self._target_id:
             async def _on_bot_event(ev: Any) -> None:
@@ -264,29 +281,26 @@ class _UserbotSlot:
             return self._channel_cache[channel_id]
         assert self.client is not None
 
-        entity = None
         try:
-            entity = await self.client.get_input_entity(channel_id)
+            ent = await self.client.get_input_entity(channel_id)
+            self._channel_cache[channel_id] = ent
+            return ent
         except Exception:
             pass
 
-        if entity is None:
-            s = str(channel_id)
-            raw_id = int(s[4:]) if s.startswith("-100") else abs(int(channel_id))
-            try:
-                entity = await self.client.get_entity(PeerChannel(raw_id))
-            except Exception:
-                try:
-                    res = await self.client(GetChannelsRequest([InputChannel(raw_id, 0)]))
-                    if getattr(res, "chats", None):
-                        ch = res.chats[0]
-                        entity = InputPeerChannel(ch.id, ch.access_hash)
-                except Exception as exc:
-                    log.warning("Userbot [%s] channel resolve failed for %s: %s", self.name, channel_id, exc)
-                    entity = InputPeerChannel(raw_id, 0)
+        # بارگذاری مجدد دیالوگ‌ها برای یافتن access_hash واقعی کانال خصوصی
+        await self._load_dialogs_cache(force=True)
+        if channel_id in self._channel_cache:
+            return self._channel_cache[channel_id]
 
-        self._channel_cache[channel_id] = entity
-        return entity
+        try:
+            ent = await self.client.get_input_entity(channel_id)
+            self._channel_cache[channel_id] = ent
+            return ent
+        except Exception as exc:
+            raise RuntimeError(
+                f"Channel {channel_id} not in account dialogs (add account as admin)"
+            ) from exc
 
     async def disconnect(self) -> None:
         self._active_queue = None
@@ -366,7 +380,6 @@ def _classify_tg_message_media(msg: Any) -> Tuple[str, int, int, int, str, str]:
 
 
 def _find_music_button_coords(msg: Any, allow_fallback: bool = False) -> Optional[Tuple[int, int]]:
-    """پیدا کردن مختصات (row, col) دکمه شیشه‌ای «شناسایی موسیقی» با حذف قطعی دکمه‌های نامربوط."""
     buttons = getattr(msg, "buttons", None)
     if not buttons:
         return None
@@ -433,10 +446,33 @@ async def _transfer_media_server_side(
     source_msg: Any,
     clean_caption: str,
     is_video: bool = True,
-) -> Optional[int]:
-    """انتقال سمت سرور تلگرام (۰ بایت مصرف ترافیک روی Railway) بدون نام فرستنده."""
+) -> Tuple[Optional[int], str]:
+    """
+    انتقال فوق‌سریع سمت سرور تلگرام (~80ms و ۰ بایت ترافیک روی Railway):
+    روش اول: forward_messages با drop_author=True (یک RPC مستقیم برای ویدیو، عکس و MP3).
+    روش دوم (پشتیبان): send_file با مرجع فایل سمت سرور.
+    """
     assert slot.client is not None
-    dest = await slot.resolve_channel(target_channel_id)
+    try:
+        dest = await slot.resolve_channel(target_channel_id)
+    except Exception as exc:
+        return None, str(exc)
+
+    last_err = ""
+    try:
+        fwd = await slot.client.forward_messages(
+            entity=dest,
+            messages=source_msg,
+            drop_author=True,
+        )
+        msg_obj = fwd[0] if isinstance(fwd, list) and fwd else fwd
+        mid = int(getattr(msg_obj, "id", 0) or 0)
+        if mid:
+            return mid, ""
+    except Exception as exc1:
+        last_err = f"fwd:{type(exc1).__name__}:{str(exc1)[:80]}"
+        log.debug("Userbot [%s] forward_messages failed (%s); trying send_file", slot.name, last_err)
+
     try:
         kwargs: Dict[str, Any] = {
             "entity": dest,
@@ -448,23 +484,12 @@ async def _transfer_media_server_side(
         sent = await slot.client.send_file(**kwargs)
         mid = int(getattr(sent, "id", 0) or 0)
         if mid:
-            return mid
-    except Exception as exc:
-        log.debug("Userbot [%s] send_file failed (%s); trying drop_author forward", slot.name, exc)
-
-    try:
-        fwd = await slot.client.forward_messages(
-            entity=dest,
-            messages=source_msg,
-            drop_author=True,
-        )
-        msg_obj = fwd[0] if isinstance(fwd, list) and fwd else fwd
-        mid = int(getattr(msg_obj, "id", 0) or 0)
-        if mid:
-            return mid
+            return mid, ""
     except Exception as exc2:
-        log.warning("Userbot [%s] channel transfer failed: %s", slot.name, exc2)
-    return None
+        last_err = f"send:{type(exc2).__name__}:{str(exc2)[:80]}"
+        log.warning("Userbot [%s] channel transfer failed: %s", slot.name, last_err)
+
+    return None, last_err or "transfer_failed"
 
 
 # =========================================================
@@ -609,7 +634,6 @@ class UserbotPool:
                 mtype, _, _, _, _, _ = _classify_tg_message_media(msg)
                 txt = str(getattr(msg, "raw_text", "") or "").strip()
 
-                # نادیده گرفتن پیام‌های تبلیغاتی ربات مقصد
                 if mtype == "none" and _AD_TEXT_RE.search(txt):
                     continue
 
@@ -619,7 +643,6 @@ class UserbotPool:
                     if gid:
                         settle_deadline = time.monotonic() + 0.85
                     elif _find_music_button_coords(msg) is not None:
-                        # ویدیو همراه با دکمه موزیک رسید؛ بدون مکث اضافه فوراً برگرد
                         break
                     else:
                         settle_deadline = time.monotonic() + 0.30
@@ -648,10 +671,6 @@ class UserbotPool:
         bot_msg: Any,
         timeout_sec: float,
     ) -> Tuple[Optional[Any], str, Tuple[str, str]]:
-        """
-        کلیک دقیق روی دکمه «شناسایی موسیقی» و دریافت مستقیم فایل MP3 برگشتی:
-        - پیام ویدیوی ویرایش‌شده (دارای دکمه «آهنگ اشتباه») و پیام‌های تبلیغاتی کاملاً نادیده گرفته می‌شوند.
-        """
         assert slot.client is not None
         coords = _find_music_button_coords(bot_msg, allow_fallback=True)
         if coords is None:
@@ -685,16 +704,12 @@ class UserbotPool:
                 mtype, _, _, _, _, _ = _classify_tg_message_media(msg)
                 txt = str(getattr(msg, "raw_text", "") or "").strip()
 
-                # ۱) دریافت قطعی فایل صوتی جدید — برگشت آنی
                 if mtype == "audio" and mid > bot_msg_id:
                     return msg, "", edited_hint
 
-                # ۲) نادیده گرفتن پیام‌های تبلیغاتی
                 if mtype == "none" and _AD_TEXT_RE.search(txt):
                     continue
 
-                # ۳) پیام ویرایش‌شده ویدیوی اصلی (دارای «آهنگ اشتباه» و «جستجو بر اساس هنرمند»):
-                # هرگز روی دکمه‌هایش کلیک نکن! فقط عنوان احتمالی را بخوان و منتظر فایل MP3 بمان
                 if mid <= bot_msg_id or mtype in ("video", "photo"):
                     if txt:
                         if _LIMIT_OR_SUB_RE.search(txt):
@@ -706,7 +721,6 @@ class UserbotPool:
                             edited_hint = hint
                     continue
 
-                # ۴) پیام متنی جدید از ربات مقصد
                 if txt:
                     if _LIMIT_OR_SUB_RE.search(txt):
                         return None, f"LIMIT_OR_SUB:{txt[:100]}", edited_hint
@@ -715,7 +729,6 @@ class UserbotPool:
                     if _PROGRESS_TEXT_RE.search(txt):
                         continue
 
-                # فقط اگر ربات یک پیام متنی جدید حاوی لیست انتخاب آهنگ فرستاد، روی گزینه اول کلیک کن
                 if not clicked_extra and mtype == "none" and mid > bot_msg_id and getattr(msg, "buttons", None):
                     first_btn = _find_music_button_coords(msg, allow_fallback=True)
                     if first_btn is not None:
@@ -774,15 +787,17 @@ class UserbotPool:
                 max_dur = 0
                 has_music_btn = False
                 main_bot_msg_id = 0
+                last_transfer_err = ""
 
                 for m in msgs:
                     mtype, _, h, dur, _, _ = _classify_tg_message_media(m)
                     if mtype not in ("video", "photo"):
                         continue
-                    mid_in_ch = await _transfer_media_server_side(
+                    mid_in_ch, t_err = await _transfer_media_server_side(
                         slot, target_ch, m, clean_caption=f"ub:{mtype}", is_video=(mtype == "video")
                     )
                     if not mid_in_ch:
+                        last_transfer_err = t_err
                         continue
                     bridge_items.append(
                         {
@@ -805,7 +820,7 @@ class UserbotPool:
                         main_bot_msg_id = int(m.id)
 
                 if not bridge_items:
-                    slot.mark_cooldown(120, "Failed to transfer media to bridge channel")
+                    slot.mark_cooldown(120, f"Transfer failed: {last_transfer_err}")
                     continue
 
                 slot.mark_success()
@@ -926,7 +941,7 @@ class UserbotPool:
                     fallback_hint=edited_hint,
                 )
 
-                ch_mid = await _transfer_media_server_side(
+                ch_mid, t_err = await _transfer_media_server_side(
                     slot,
                     target_ch,
                     audio_msg,
@@ -934,7 +949,7 @@ class UserbotPool:
                     is_video=False,
                 )
                 if not ch_mid:
-                    slot.mark_cooldown(120, "Failed to transfer audio to archive channel")
+                    slot.mark_cooldown(120, f"Audio transfer failed: {t_err}")
                     continue
 
                 slot.mark_success()
