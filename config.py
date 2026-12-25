@@ -1,8 +1,9 @@
 """
-تنظیمات مرکزی سرویس ربات دانلودر عمومی، موتور دانلودر (Worker API)،
-آرشیو دائمی موزیک و استخر چنداکانتی Userbot Bridge.
-تمام متغیرها از Railway Environment Variables خوانده می‌شوند.
-نکته امنیتی: توکن ربات اصلی (@AIOctabot) به هیچ عنوان روی این سرور قرار نمی‌گیرد.
+تنظیمات مرکزی سرویس Octa-Downloader:
+- خواندن و اعتبارسنجی تمام متغیرهای محیطی (Railway / GitHub Actions / Local)
+- پشتیبانی از استخر چنداکانتی Upstash Redis (۱ دیتابیس Core + هر تعداد دیتابیس Extra در UPSTASH_EXTRA_REDIS)
+- پشتیبانی کامل از استخر چنداکانتی Userbot (لایه ۰ متصل به @VoiceShazamBot) و جداکننده کاما یا خط جدید
+- پشتیبانی از کانال پل (BRIDGE_CHANNEL_ID) و کانال آرشیو دائمی موزیک (MUSIC_ARCHIVE_CHANNEL_ID)
 """
 
 from __future__ import annotations
@@ -11,23 +12,23 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional
-
-from dotenv import load_dotenv
-
-load_dotenv()
+from typing import List, Optional, Tuple
 
 
-# =========================
-# توابع کمکی پارس متغیرها
-# =========================
+# =========================================================
+# ۱. توابع کمکی خواندن متغیرهای محیطی
+# =========================================================
 
-def _env_str(key: str, default: str = "") -> str:
-    return (os.getenv(key) or default).strip()
+def _env_str(name: str, default: str = "", *aliases: str) -> str:
+    for key in (name, *aliases):
+        val = os.getenv(key)
+        if val is not None and val.strip():
+            return val.strip().strip('"').strip("'")
+    return default
 
 
-def _env_int(key: str, default: int = 0) -> int:
-    raw = _env_str(key)
+def _env_int(name: str, default: int = 0, *aliases: str) -> int:
+    raw = _env_str(name, "", *aliases)
     if not raw:
         return default
     try:
@@ -36,147 +37,105 @@ def _env_int(key: str, default: int = 0) -> int:
         return default
 
 
-def _env_bool(key: str, default: bool = False) -> bool:
-    raw = _env_str(key).lower()
+def _env_float(name: str, default: float = 0.0, *aliases: str) -> float:
+    raw = _env_str(name, "", *aliases)
     if not raw:
         return default
-    return raw in {"1", "true", "yes", "on"}
+    try:
+        return float(raw)
+    except ValueError:
+        return default
 
 
-def _env_list(key: str) -> List[str]:
-    """جدا کردن لیست مقادیر با کاما، سمی‌کالن یا خط جدید (حذف مقادیر خالی و تکراری)."""
-    raw = _env_str(key)
+def _env_bool(name: str, default: bool = False, *aliases: str) -> bool:
+    raw = _env_str(name, "", *aliases).lower()
     if not raw:
-        return []
-    parts = [item.strip() for item in re.split(r"[,;\n]+", raw) if item.strip()]
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _env_list(name: str, *aliases: str) -> List[str]:
+    """جدا کردن مقادیر لیستی با کاما، سمی‌کالن یا خط جدید (Enter) با حذف موارد تکراری."""
+    items: List[str] = []
     seen = set()
-    unique: List[str] = []
-    for item in parts:
-        if item not in seen:
-            seen.add(item)
-            unique.append(item)
-    return unique
+    for key in (name, *aliases):
+        raw = os.getenv(key, "")
+        if not raw or not raw.strip():
+            continue
+        cleaned = raw.strip().strip('"').strip("'")
+        for part in re.split(r"[,;\n\r]+", cleaned):
+            val = part.strip().strip('"').strip("'")
+            if val and val not in seen:
+                seen.add(val)
+                items.append(val)
+    return items
 
 
-def _normalize_username(raw: str, fallback: str = "") -> str:
-    val = (raw or fallback).strip()
-    if not val:
-        return ""
-    val = val.lstrip("@").strip()
-    return f"@{val}" if val else ""
+# =========================================================
+# ۲. تنظیمات ربات تلگرام، وب‌هوک، Worker API و ادمین‌ها
+# =========================================================
+
+DOWNLOADER_BOT_TOKEN: str = _env_str("DOWNLOADER_BOT_TOKEN", "", "BOT_TOKEN")
+DOWNLOADER_BOT_USERNAME: str = _env_str("DOWNLOADER_BOT_USERNAME", "@octadownloaderbot")
+if DOWNLOADER_BOT_USERNAME and not DOWNLOADER_BOT_USERNAME.startswith("@"):
+    DOWNLOADER_BOT_USERNAME = f"@{DOWNLOADER_BOT_USERNAME}"
+
+MAIN_BOT_USERNAME: str = _env_str("MAIN_BOT_USERNAME", "@AIOctabot")
+if MAIN_BOT_USERNAME and not MAIN_BOT_USERNAME.startswith("@"):
+    MAIN_BOT_USERNAME = f"@{MAIN_BOT_USERNAME}"
+
+PUBLIC_BASE_URL: str = _env_str("PUBLIC_BASE_URL", "", "RAILWAY_STATIC_URL").rstrip("/")
+if PUBLIC_BASE_URL and not PUBLIC_BASE_URL.startswith(("http://", "https://")):
+    PUBLIC_BASE_URL = f"https://{PUBLIC_BASE_URL}"
+
+WORKER_API_SECRET: str = _env_str("WORKER_API_SECRET", "", "DOWNLOADER_WORKER_SECRET")
+WEBHOOK_SECRET_TOKEN: str = _env_str("WEBHOOK_SECRET_TOKEN", "")
+
+ADMIN_USER_ID: int = _env_int("ADMIN_USER_ID", 0, "ADMIN_ID", "OWNER_ID")
+ADMIN_USER_IDS: List[int] = []
+for _raw_adm in _env_list("ADMIN_USER_IDS", "ADMIN_IDS", "ADMIN_USER_ID", "ADMIN_ID", "OWNER_ID"):
+    try:
+        _aid = int(_raw_adm)
+        if _aid and _aid not in ADMIN_USER_IDS:
+            ADMIN_USER_IDS.append(_aid)
+    except ValueError:
+        continue
+if not ADMIN_USER_ID and ADMIN_USER_IDS:
+    ADMIN_USER_ID = ADMIN_USER_IDS[0]
 
 
-def _normalize_base_url(raw: str) -> str:
-    val = (raw or "").strip().rstrip("/")
-    if not val:
-        return ""
-    if not val.startswith(("http://", "https://")):
-        val = f"https://{val}"
-    return val
+# =========================================================
+# ۳. کانال پل (Bridge) و کانال آرشیو دائمی موزیک
+# =========================================================
 
-
-# =========================
-# ۱. تنظیمات ربات دانلودر و برندینگ
-# =========================
-
-DOWNLOADER_BOT_TOKEN: str = _env_str("DOWNLOADER_BOT_TOKEN")
-DOWNLOADER_BOT_USERNAME: str = _normalize_username(
-    _env_str("DOWNLOADER_BOT_USERNAME"), fallback="OctaDLBot"
-)
-
-MAIN_BOT_USERNAME: str = _normalize_username(
-    _env_str("MAIN_BOT_USERNAME"), fallback="AIOctabot"
-)
-
-BRAND_NAME: str = _env_str("BRAND_NAME", "استودیو اکتا")
-ADMIN_USER_ID: int = _env_int("ADMIN_USER_ID", 0)
-BOT_CACHE_TAG: str = _env_str("BOT_CACHE_TAG", "dl").lower()
-
-PUBLIC_BASE_URL: str = _normalize_base_url(
-    _env_str("PUBLIC_BASE_URL") or _env_str("RAILWAY_PUBLIC_DOMAIN")
-)
-
-
-# =========================
-# ۲. امنیت Worker API و Webhook
-# =========================
-
-WORKER_API_SECRET: str = _env_str("WORKER_API_SECRET")
-
-_raw_webhook_secret = _env_str("WEBHOOK_SECRET_TOKEN")
-if _raw_webhook_secret:
-    WEBHOOK_SECRET_TOKEN: str = re.sub(r"[^A-Za-z0-9_-]", "", _raw_webhook_secret)[:64]
-else:
-    _seed = WORKER_API_SECRET or DOWNLOADER_BOT_TOKEN or "octa-dl-default-seed"
-    WEBHOOK_SECRET_TOKEN = hashlib.sha256(f"wh:{_seed}".encode("utf-8")).hexdigest()[:48]
-
-_raw_temp_signing_key = _env_str("TEMP_URL_SIGNING_KEY")
-if _raw_temp_signing_key:
-    TEMP_URL_SIGNING_KEY: str = _raw_temp_signing_key
-else:
-    _sign_seed = WORKER_API_SECRET or DOWNLOADER_BOT_TOKEN or "octa-temp-sign-seed"
-    TEMP_URL_SIGNING_KEY = hashlib.sha256(
-        f"tmp-sign:{_sign_seed}".encode("utf-8")
-    ).hexdigest()
-
-
-# =========================
-# ۳. کانال خصوصی پل و کانال دائمی آرشیو موزیک
-# =========================
-
-# کانال خصوصی پل برای انتقال فایل‌های سنگین و پل Userbot
 BRIDGE_CHANNEL_ID: int = _env_int("BRIDGE_CHANNEL_ID", 0)
+MUSIC_ARCHIVE_CHANNEL_ID: int = _env_int("MUSIC_ARCHIVE_CHANNEL_ID", 0) or BRIDGE_CHANNEL_ID
 
-# کانال خصوصی دائمی آرشیو موزیک (مشترک بین @AIOctabot و @octadownloaderbot)
-# اگر جداگانه تعریف نشود، خودکار از BRIDGE_CHANNEL_ID استفاده می‌کند
-_RAW_MUSIC_ARCHIVE_CHANNEL_ID: int = _env_int("MUSIC_ARCHIVE_CHANNEL_ID", 0)
-MUSIC_ARCHIVE_CHANNEL_ID: int = _RAW_MUSIC_ARCHIVE_CHANNEL_ID or BRIDGE_CHANNEL_ID
+FORCE_SUB_CHANNEL_ID: str = _env_str("FORCE_SUB_CHANNEL_ID", "")
+FORCE_SUB_CHANNEL_URL: str = _env_str("FORCE_SUB_CHANNEL_URL", "")
 
 
-# =========================
-# ۳.۵. استخر چنداکانتی Userbot (لایه ۰ فوق‌سریع اتصال به @VoiceShazamBot)
-# =========================
+# =========================================================
+# ۴. تنظیمات استخر چنداکانتی Userbot (لایه ۰ متصل به @VoiceShazamBot)
+# =========================================================
 
-TG_API_ID: int = _env_int("TG_API_ID", 0)
-TG_API_HASH: str = _env_str("TG_API_HASH")
-USERBOT_STRING_SESSIONS: List[str] = (
-    _env_list("USERBOT_STRING_SESSIONS") or _env_list("USERBOT_STRING_SESSION")
+TG_API_ID: int = _env_int("TG_API_ID", 0, "API_ID", "TELEGRAM_API_ID")
+TG_API_HASH: str = _env_str("TG_API_HASH", "", "API_HASH", "TELEGRAM_API_HASH")
+
+USERBOT_STRING_SESSIONS: List[str] = _env_list(
+    "USERBOT_STRING_SESSIONS",
+    "USERBOT_STRING_SESSION",
 )
 USERBOT_ENABLED: bool = _env_bool("USERBOT_ENABLED", True)
-USERBOT_TARGET_BOT: str = _normalize_username(
-    _env_str("USERBOT_TARGET_BOT"), fallback="VoiceShazamBot"
-).lstrip("@")
-USERBOT_TIMEOUT_SECONDS: float = float(max(4, min(_env_int("USERBOT_TIMEOUT_SECONDS", 8), 20)))
+USERBOT_TARGET_BOT: str = _env_str("USERBOT_TARGET_BOT", "VoiceShazamBot").lstrip("@")
+USERBOT_TIMEOUT_SECONDS: float = max(4.0, _env_float("USERBOT_TIMEOUT_SECONDS", 10.0))
+USERBOT_MIN_GAP_SECONDS: float = max(0.0, _env_float("USERBOT_MIN_GAP_SECONDS", 1.2))
 USERBOT_IDLE_DISCONNECT_SECONDS: int = max(60, _env_int("USERBOT_IDLE_DISCONNECT_SECONDS", 300))
-USERBOT_MIN_GAP_SECONDS: float = float(max(1, _env_int("USERBOT_MIN_GAP_SECONDS", 2)))
 
 
-# =========================
-# ۴. سقف‌های حجم، شرط HTTP URL و مدیریت حافظه
-# =========================
-
-TELEGRAM_URL_VIDEO_MAX_BYTES: int = 20 * 1024 * 1024   # 20 MB
-TELEGRAM_URL_PHOTO_MAX_BYTES: int = 5 * 1024 * 1024    # 5 MB
-
-MAX_UPLOAD_VIDEO_MB: int = min(max(_env_int("MAX_UPLOAD_VIDEO_MB", 45), 20), 49)
-MAX_UPLOAD_PHOTO_MB: int = min(max(_env_int("MAX_UPLOAD_PHOTO_MB", 10), 5), 10)
-MAX_UPLOAD_VIDEO_BYTES: int = MAX_UPLOAD_VIDEO_MB * 1024 * 1024
-MAX_UPLOAD_PHOTO_BYTES: int = MAX_UPLOAD_PHOTO_MB * 1024 * 1024
-
-MAX_MUSIC_BYTES: int = 19 * 1024 * 1024                # 19 MB
-MAX_SLIDES_PER_POST: int = min(max(_env_int("MAX_SLIDES_PER_POST", 20), 2), 50)
-
-TEMP_MEDIA_DIR: str = _env_str("TMP_MEDIA_DIR", "/tmp/octa_dl")
-TEMP_URL_TTL_SECONDS: int = max(_env_int("TEMP_URL_TTL_SECONDS", 180), 60)
-
-MAX_CONCURRENT_HEAVY_JOBS: int = max(_env_int("MAX_CONCURRENT_HEAVY_JOBS", 2), 1)
-HTTP_TIMEOUT_SECONDS: float = float(_env_int("HTTP_TIMEOUT_SECONDS", 25))
-DOWNLOAD_TIMEOUT_SECONDS: float = float(_env_int("DOWNLOAD_TIMEOUT_SECONDS", 90))
-
-
-# =========================
-# ۵. تنظیمات استخر چنداکانتی Upstash Redis
-# =========================
+# =========================================================
+# ۵. تنظیمات استخر چنداکانتی Upstash Redis (Core + Extra Sharding)
+# =========================================================
 
 @dataclass(frozen=True)
 class RedisAccount:
@@ -186,138 +145,107 @@ class RedisAccount:
     is_core: bool = False
 
 
-UPSTASH_REDIS_REST_URL: str = _env_str("UPSTASH_REDIS_REST_URL").rstrip("/")
-UPSTASH_REDIS_REST_TOKEN: str = _env_str("UPSTASH_REDIS_REST_TOKEN")
+def _load_redis_accounts() -> Tuple[Optional[RedisAccount], List[RedisAccount]]:
+    core_url = _env_str("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+    core_token = _env_str("UPSTASH_REDIS_REST_TOKEN", "")
+    core_acc: Optional[RedisAccount] = None
+    seen_urls = set()
 
+    if core_url.startswith("http") and core_token:
+        core_acc = RedisAccount(name="core", url=core_url, token=core_token, is_core=True)
+        seen_urls.add(core_url)
 
-def _parse_extra_redis_accounts() -> List[RedisAccount]:
-    accounts: List[RedisAccount] = []
-    seen_urls = {UPSTASH_REDIS_REST_URL} if UPSTASH_REDIS_REST_URL else set()
+    extras: List[RedisAccount] = []
 
-    raw_extra = _env_str("UPSTASH_EXTRA_REDIS")
+    # خواندن لیست ترکیبی URL_1|TOKEN_1,URL_2|TOKEN_2,...
+    raw_extra = os.getenv("UPSTASH_EXTRA_REDIS", "").strip().strip('"').strip("'")
     if raw_extra:
-        entries = [e.strip() for e in re.split(r"[,;\n]+", raw_extra) if e.strip()]
-        for idx, entry in enumerate(entries, start=1):
+        for entry in re.split(r"[,;\n\r]+", raw_extra):
             if "|" not in entry:
                 continue
-            url_part, token_part = entry.split("|", 1)
-            url_clean = url_part.strip().rstrip("/")
-            token_clean = token_part.strip()
-            if url_clean and token_clean and url_clean not in seen_urls:
-                seen_urls.add(url_clean)
-                accounts.append(
+            u, t = entry.split("|", 1)
+            u_clean = u.strip().rstrip("/")
+            t_clean = t.strip()
+            if u_clean.startswith("http") and t_clean and u_clean not in seen_urls:
+                seen_urls.add(u_clean)
+                extras.append(
                     RedisAccount(
-                        name=f"pool-{idx}",
-                        url=url_clean,
-                        token=token_clean,
+                        name=f"extra-{len(extras) + 1}",
+                        url=u_clean,
+                        token=t_clean,
                         is_core=False,
                     )
                 )
 
-    for n in range(2, 11):
-        u = _env_str(f"UPSTASH_REDIS_REST_URL_{n}").rstrip("/")
-        t = _env_str(f"UPSTASH_REDIS_REST_TOKEN_{n}")
-        if u and t and u not in seen_urls:
-            seen_urls.add(u)
-            accounts.append(
+    # پشتیبانی اختیاری از متغیرهای شماره‌دار UPSTASH_REDIS_REST_URL_2..20
+    for idx in range(2, 21):
+        u_clean = _env_str(f"UPSTASH_REDIS_REST_URL_{idx}", "").rstrip("/")
+        t_clean = _env_str(f"UPSTASH_REDIS_REST_TOKEN_{idx}", "")
+        if u_clean.startswith("http") and t_clean and u_clean not in seen_urls:
+            seen_urls.add(u_clean)
+            extras.append(
                 RedisAccount(
-                    name=f"pool-n{n}",
-                    url=u,
-                    token=t,
+                    name=f"extra-{len(extras) + 1}",
+                    url=u_clean,
+                    token=t_clean,
                     is_core=False,
                 )
             )
 
-    return accounts
+    return core_acc, extras
 
 
-CORE_REDIS_ACCOUNT: Optional[RedisAccount] = (
-    RedisAccount(
-        name="core",
-        url=UPSTASH_REDIS_REST_URL,
-        token=UPSTASH_REDIS_REST_TOKEN,
-        is_core=True,
-    )
-    if (UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
-    else None
+CORE_REDIS_ACCOUNT, EXTRA_REDIS_ACCOUNTS = _load_redis_accounts()
+ALL_REDIS_ACCOUNTS: List[RedisAccount] = (
+    ([CORE_REDIS_ACCOUNT] if CORE_REDIS_ACCOUNT else []) + EXTRA_REDIS_ACCOUNTS
 )
+REDIS_ACCOUNTS: List[RedisAccount] = ALL_REDIS_ACCOUNTS
 
-EXTRA_REDIS_ACCOUNTS: List[RedisAccount] = _parse_extra_redis_accounts()
+# انقضای کش‌ها و سهمیه‌های روزانه
+SOCIAL_CACHE_TTL_SECONDS: int = _env_int("SOCIAL_CACHE_TTL_SECONDS", 30 * 86400)
+BRIDGE_CACHE_TTL_SECONDS: int = _env_int("BRIDGE_CACHE_TTL_SECONDS", 30 * 86400)
+META_CACHE_TTL_SECONDS: int = _env_int("META_CACHE_TTL_SECONDS", 30 * 86400)
+MUSIC_CACHE_TTL_SECONDS: int = _env_int("MUSIC_CACHE_TTL_SECONDS", 60 * 86400)
+CALLBACK_REF_TTL_SECONDS: int = _env_int("CALLBACK_REF_TTL_SECONDS", 7 * 86400)
+MUSIC_RETRY_TTL_SECONDS: int = _env_int("MUSIC_RETRY_TTL_SECONDS", 1800)
 
-SOCIAL_CACHE_TTL_SECONDS: int = _env_int("SOCIAL_CACHE_TTL_SECONDS", 30 * 86400)  # 30 روز
-MUSIC_CACHE_TTL_SECONDS: int = _env_int("MUSIC_CACHE_TTL_SECONDS", 60 * 86400)    # 60 روز
-RAM_CACHE_MAX_ITEMS: int = _env_int("RAM_CACHE_MAX_ITEMS", 800)
+REDIS_RAM_CACHE_MAX_ITEMS: int = _env_int("REDIS_RAM_CACHE_MAX_ITEMS", 600)
+REDIS_RAM_CACHE_TTL_SECONDS: int = _env_int("REDIS_RAM_CACHE_TTL_SECONDS", 600)
 
-
-# =========================
-# ۶. سرویس‌های کمکی استخراج و تشخیص/جستجوی موزیک
-# =========================
-
-SERPER_API_KEYS: List[str] = _env_list("SERPER_API_KEYS") or _env_list("SERPER_API_KEY")
-GROQ_API_KEYS: List[str] = _env_list("GROQ_API_KEYS") or _env_list("GROQ_API_KEY")
-
-ACRCLOUD_HOST: str = _env_str("ACRCLOUD_HOST")
-ACRCLOUD_ACCESS_KEY: str = _env_str("ACRCLOUD_ACCESS_KEY")
-ACRCLOUD_ACCESS_SECRET: str = _env_str("ACRCLOUD_ACCESS_SECRET")
-
-COBALT_API_URLS: List[str] = _env_list("COBALT_API_URLS")
-IG_COOKIES_B64: str = _env_str("IG_COOKIES_B64")
-YT_COOKIES_B64: str = _env_str("YT_COOKIES_B64")
-EXTRACTOR_PROXY: str = _env_str("EXTRACTOR_PROXY")
+DAILY_DL_QUOTA: int = _env_int("DAILY_DL_QUOTA", 60, "DAILY_DOWNLOAD_LIMIT")
+DAILY_REC_QUOTA: int = _env_int("DAILY_REC_QUOTA", 25, "DAILY_RECOGNIZE_LIMIT")
+DAILY_MUSIC_QUOTA: int = _env_int("DAILY_MUSIC_QUOTA", 25, "DAILY_MUSIC_LIMIT")
+DAILY_DOWNLOAD_LIMIT: int = DAILY_DL_QUOTA
+DAILY_RECOGNIZE_LIMIT: int = DAILY_REC_QUOTA
 
 
-# =========================
-# ۷. سهمیه روزانه کاربران ربات دانلودر عمومی
-# =========================
+# =========================================================
+# ۶. تنظیمات دانلودر، فایل‌های موقت، پروکسی، کوکی‌ها و تشخیص موزیک
+# =========================================================
 
-DAILY_DOWNLOAD_LIMIT: int = _env_int("DAILY_DOWNLOAD_LIMIT", 30)
-DAILY_RECOGNIZE_LIMIT: int = _env_int("DAILY_RECOGNIZE_LIMIT", 15)
+HTTP_TIMEOUT_SECONDS: float = _env_float("HTTP_TIMEOUT_SECONDS", 25.0)
+DOWNLOAD_TIMEOUT_SECONDS: float = _env_float("DOWNLOAD_TIMEOUT_SECONDS", 120.0)
+MAX_CONCURRENT_HEAVY_JOBS: int = max(1, _env_int("MAX_CONCURRENT_HEAVY_JOBS", 3))
+MAX_SLIDES_PER_POST: int = max(1, min(20, _env_int("MAX_SLIDES_PER_POST", 20)))
 
+MAX_UPLOAD_VIDEO_BYTES: int = _env_int("MAX_UPLOAD_VIDEO_BYTES", 50 * 1024 * 1024)
+MAX_UPLOAD_PHOTO_BYTES: int = _env_int("MAX_UPLOAD_PHOTO_BYTES", 10 * 1024 * 1024)
+TELEGRAM_URL_VIDEO_MAX_BYTES: int = _env_int("TELEGRAM_URL_VIDEO_MAX_BYTES", 19 * 1024 * 1024)
+TELEGRAM_URL_PHOTO_MAX_BYTES: int = _env_int("TELEGRAM_URL_PHOTO_MAX_BYTES", 4 * 1024 * 1024)
+MAX_MUSIC_BYTES: int = _env_int("MAX_MUSIC_BYTES", 20 * 1024 * 1024)
 
-# =========================
-# ۸. گزارش امن تنظیمات (برای /debug و /health)
-# =========================
+TEMP_MEDIA_DIR: str = _env_str("TEMP_MEDIA_DIR", "/tmp/octa_media")
+TEMP_URL_TTL_SECONDS: int = max(120, _env_int("TEMP_URL_TTL_SECONDS", 900))
+_raw_sign_key = _env_str("TEMP_URL_SIGNING_KEY", "") or WORKER_API_SECRET or DOWNLOADER_BOT_TOKEN or "octa-temp-key"
+TEMP_URL_SIGNING_KEY: str = hashlib.sha256(_raw_sign_key.encode("utf-8")).hexdigest()
 
-def get_config_summary() -> Dict[str, object]:
-    return {
-        "brand_name": BRAND_NAME,
-        "downloader_bot": DOWNLOADER_BOT_USERNAME,
-        "downloader_bot_configured": bool(DOWNLOADER_BOT_TOKEN),
-        "main_bot_username": MAIN_BOT_USERNAME,
-        "public_base_url": PUBLIC_BASE_URL or "NOT_SET",
-        "worker_secret_configured": bool(WORKER_API_SECRET),
-        "temp_url_signing_key_custom": bool(_raw_temp_signing_key),
-        "bridge_channel_enabled": bool(BRIDGE_CHANNEL_ID),
-        "music_archive_channel_enabled": bool(MUSIC_ARCHIVE_CHANNEL_ID),
-        "music_archive_dedicated": bool(_RAW_MUSIC_ARCHIVE_CHANNEL_ID),
-        "userbot_pool": {
-            "enabled": USERBOT_ENABLED,
-            "configured_accounts": len(USERBOT_STRING_SESSIONS),
-            "api_ready": bool(TG_API_ID and TG_API_HASH),
-            "target_bot": f"@{USERBOT_TARGET_BOT}",
-        },
-        "redis_core_configured": bool(CORE_REDIS_ACCOUNT),
-        "redis_extra_pool_count": len(EXTRA_REDIS_ACCOUNTS),
-        "redis_total_accounts": (1 if CORE_REDIS_ACCOUNT else 0) + len(EXTRA_REDIS_ACCOUNTS),
-        "limits": {
-            "url_video_max_mb": TELEGRAM_URL_VIDEO_MAX_BYTES // (1024 * 1024),
-            "url_photo_max_mb": TELEGRAM_URL_PHOTO_MAX_BYTES // (1024 * 1024),
-            "upload_video_max_mb": MAX_UPLOAD_VIDEO_MB,
-            "upload_photo_max_mb": MAX_UPLOAD_PHOTO_MB,
-            "max_slides": MAX_SLIDES_PER_POST,
-            "temp_url_ttl_sec": TEMP_URL_TTL_SECONDS,
-            "max_concurrent_heavy_jobs": MAX_CONCURRENT_HEAVY_JOBS,
-        },
-        "music_tools": {
-            "serper_keys_count": len(SERPER_API_KEYS),
-            "groq_keys_count": len(GROQ_API_KEYS),
-            "acrcloud_enabled": bool(
-                ACRCLOUD_HOST and ACRCLOUD_ACCESS_KEY and ACRCLOUD_ACCESS_SECRET
-            ),
-            "cobalt_instances_count": len(COBALT_API_URLS),
-        },
-        "quotas": {
-            "daily_download": DAILY_DOWNLOAD_LIMIT,
-            "daily_recognize": DAILY_RECOGNIZE_LIMIT,
-        },
-    }
+EXTRACTOR_PROXY: str = _env_str("EXTRACTOR_PROXY", "")
+IG_COOKIES_B64: str = _env_str("IG_COOKIES_B64", "")
+YT_COOKIES_B64: str = _env_str("YT_COOKIES_B64", "")
+
+COBALT_API_URLS: List[str] = _env_list("COBALT_API_URLS", "COBALT_API_URL")
+SERPER_API_KEYS: List[str] = _env_list("SERPER_API_KEYS", "SERPER_API_KEY")
+
+ACRCLOUD_HOST: str = _env_str("ACRCLOUD_HOST", "")
+ACRCLOUD_ACCESS_KEY: str = _env_str("ACRCLOUD_ACCESS_KEY", "")
+ACRCLOUD_ACCESS_SECRET: str = _env_str("ACRCLOUD_ACCESS_SECRET", "")
