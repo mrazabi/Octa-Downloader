@@ -6,4 +6,5 @@ python-dotenv>=1.0.1
 yt-dlp[default]
 shazamio>=0.6.0
 mutagen>=1.47.0
-telethon>=1.37.0
+telethon>=1.36.0
+cryptg
