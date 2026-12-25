@@ -2852,6 +2852,7 @@ async def _handle_admin_command(
             f"🛠 <b>وضعیت سیستم {html.escape(BOT_USERNAME)}</b>",
             f"⏱ آپتایم: <code>{uptime_min}</code> دقیقه | 👥 کاربران: <code>{users_cnt}</code>",
             f"⚡ استخر Userbot: <b>{ub_state}</b> ({html.escape(ub_report['target_bot'])})",
+            f"🔎 Userbot Diag: telethon={ub_report['telethon_installed']} | api_id={bool(cfg.TG_API_ID)} | api_hash={bool(cfg.TG_API_HASH)} | sessions={len(cfg.USERBOT_STRING_SESSIONS)}",
             f"🎵 کانال آرشیو موزیک: {'✅ فعال' if MUSIC_ARCHIVE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🌉 کانال پل: {'✅ فعال' if BRIDGE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🚀 سرویس MTProto (>50MB): {'✅ آماده' if is_mtproto_ready(s_cfg) else '⚪ غیرفعال/تنظیم‌نشده'}",
