@@ -2,6 +2,7 @@
 سرویس مرکزی Octa-Downloader (FastAPI):
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot)
 - لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + پیش‌واکشی خودکار موزیک + Fallback بومی مسابقه‌ای
+- جستجوی Inline خواننده و آهنگ (فارسی ← فینگلیش + دکمه «🔎 آهنگ‌های [خواننده]» زیر فایل‌های صوتی)
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
 - دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
 - پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلیدهای زنده Userbot و پیش‌واکشی موزیک
@@ -55,6 +56,13 @@ from downloader import (
     job_registry,
     recognize_music_for_social_url,
     temp_store,
+)
+from inline_music import (
+    build_inline_query_results,
+    clean_artist_for_button,
+    close_inline_music,
+    get_cached_track_meta,
+    parse_inline_track_message,
 )
 from redis_pool import compute_track_hash, compute_url_hash, normalize_social_url, redis_pool
 from userbot_pool import userbot_pool
@@ -299,21 +307,45 @@ def _trigger_userbot_music_prefetch(
     )
 
 
-def _build_music_retry_keyboard(
-    retry_token: str, step: int, prefix: str = "mretry"
-) -> Optional[Dict[str, Any]]:
-    """ساخت دکمه شیشه‌ای ۳ مرحله‌ای «موزیک اشتباه بود؟» زیر موزیک ارسالی."""
-    if not retry_token or step > MAX_MUSIC_RETRIES:
+def _build_music_artist_keyboard(artist: str) -> Optional[Dict[str, Any]]:
+    """دکمه باز کردن لیست آهنگ‌های خواننده در حالت Inline (مشابه @VoiceShazamBot)."""
+    clean_art = clean_artist_for_button(artist)
+    if not clean_art:
         return None
-    if step < MAX_MUSIC_RETRIES:
-        label = f"❌ موزیک اشتباه بود؟ (تلاش مجدد {step + 1} از {MAX_MUSIC_RETRIES})"
-    else:
-        label = "❌ این هم اشتباه بود"
     return {
         "inline_keyboard": [
-            [{"text": label, "callback_data": f"{prefix}:{retry_token}"}]
+            [
+                {
+                    "text": f"🔎 آهنگ‌های {clean_art[:26]}",
+                    "switch_inline_query_current_chat": clean_art,
+                }
+            ]
         ]
     }
+
+
+def _build_music_retry_keyboard(
+    retry_token: str, step: int, prefix: str = "mretry", artist: str = ""
+) -> Optional[Dict[str, Any]]:
+    """ساخت دکمه جستجوی آهنگ‌های خواننده + دکمه ۳ مرحله‌ای «موزیک اشتباه بود؟» زیر موزیک ارسالی."""
+    rows: List[List[Dict[str, Any]]] = []
+    clean_art = clean_artist_for_button(artist)
+    if clean_art:
+        rows.append(
+            [
+                {
+                    "text": f"🔎 آهنگ‌های {clean_art[:26]}",
+                    "switch_inline_query_current_chat": clean_art,
+                }
+            ]
+        )
+    if retry_token and step <= MAX_MUSIC_RETRIES:
+        if step < MAX_MUSIC_RETRIES:
+            label = f"❌ موزیک اشتباه بود؟ (تلاش مجدد {step + 1} از {MAX_MUSIC_RETRIES})"
+        else:
+            label = "❌ این هم اشتباه بود"
+        rows.append([{"text": label, "callback_data": f"{prefix}:{retry_token}"}])
+    return {"inline_keyboard": rows} if rows else None
 
 
 # =========================================================
@@ -1441,7 +1473,6 @@ async def _execute_music_recognize_core(
                 archive_channel_id=ub_mus.channel_id,
                 archive_message_id=ub_mus.message_id,
             )
-            # پیش‌گرم ارگانیک: ثبت در آرشیو دائمی Redis (در حالت پیش‌واکشی قبلاً ثبت شده است)
             if ub_mus.title and not ub_mus.from_prefetch:
                 _spawn_bg(
                     redis_pool.save_music_archive(
@@ -1590,6 +1621,7 @@ async def _run_dl_music_flow(
             if (music_res and music_res.display_name())
             else recognized.display_name()
         )
+        artist_name = (music_res.artist if music_res else "") or recognized.artist or ""
 
         # ساخت/به‌روزرسانی توکن تلاش مجدد ۳ مرحله‌ای
         active_token = retry_token or uuid.uuid4().hex[:12]
@@ -1614,7 +1646,9 @@ async def _run_dl_music_flow(
                 "user_id": user_id,
             },
         )
-        retry_kb = _build_music_retry_keyboard(active_token, step=retry_step, prefix="mretry")
+        retry_kb = _build_music_retry_keyboard(
+            active_token, step=retry_step, prefix="mretry", artist=artist_name
+        )
 
         if not music_res or not music_res.ok:
             if is_retry and retry_step >= MAX_MUSIC_RETRIES:
@@ -2614,7 +2648,7 @@ async def _handle_user_social_link(
 
 
 # =========================================================
-# ۸. دستورات ادمین (/panel خوانا، /debug با گزارش Userbot، /broadcast)، پیام‌ها و دکمه‌ها
+# ۸. دستورات ادمین (/panel خوانا، /debug با گزارش Userbot، /broadcast)، Inline، پیام‌ها و دکمه‌ها
 # =========================================================
 
 def _extract_hash_from_reply_markup(reply_msg: Dict[str, Any]) -> str:
@@ -3209,8 +3243,190 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
     await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
 
 
+async def _handle_inline_track_download(
+    chat_id: int,
+    user_id: int,
+    message_id: Optional[int],
+    artist: str,
+    title: str,
+    cover_url: str = "",
+) -> None:
+    """دانلود و ارسال آنی آهنگ انتخاب‌شده از پنجره Inline (آرشیو دائمی -> کش -> دانلود + بایگانی)."""
+    is_adm = _is_admin(user_id)
+    if not is_adm:
+        allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
+        if not allowed:
+            await _tg_send_text(
+                chat_id,
+                f"⚠️ سقف روزانه دریافت موزیک شما ({used}/{limit}) پر شده است.",
+                reply_to_id=message_id,
+            )
+            return
+
+    _spawn_bg(_tg_chat_action(chat_id, "upload_voice"))
+    th = compute_track_hash(artist, title)
+    artist_kb = _build_music_artist_keyboard(artist)
+    caption_audio = _brand_footer()
+
+    # ۱) بررسی آنی آرشیو دائمی (۰ بایت مصرف Railway و زیر ۲۰۰ms)
+    arch = await redis_pool.lookup_music_archive(track_hash=th)
+    if arch and arch.get("channel_id") and arch.get("message_id"):
+        ok_ar, _, _ = await _deliver_from_bridge(
+            chat_id=chat_id,
+            bridge_items=[
+                {"channel_id": int(arch["channel_id"]), "message_id": int(arch["message_id"])}
+            ],
+            caption=caption_audio,
+            reply_markup=artist_kb,
+            reply_to_id=message_id,
+        )
+        if ok_ar:
+            _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
+            return
+
+    # ۲) بررسی کش file_id
+    cached_m = await redis_pool.get_music_file_cache(th, bot_tag=BOT_TAG)
+    if cached_m and cached_m.get("file_id"):
+        ok_c, _, _, _ = await _send_single_by_ref(
+            chat_id=chat_id,
+            media_type="audio",
+            media_ref=str(cached_m["file_id"]),
+            caption=caption_audio,
+            reply_markup=artist_kb,
+            reply_to_id=message_id,
+        )
+        if ok_c:
+            _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
+            return
+
+    # ۳) دانلود تازه با music_engine + بایگانی ارگانیک خودکار
+    gen_lock_ok, gen_lock_err = await credits_manager.acquire_general_lock(
+        user_id, f"inl_{uuid.uuid4().hex[:8]}", is_admin=is_adm
+    )
+    if not gen_lock_ok:
+        if not is_adm:
+            await redis_pool.refund_quota(user_id, action="rec")
+        await _tg_send_text(chat_id, gen_lock_err, reply_to_id=message_id)
+        return
+
+    status_id: Optional[int] = None
+    try:
+        status_id = await _tg_send_text(
+            chat_id, f"🎧 در حال آماده‌سازی «{title}»...", reply_to_id=message_id
+        )
+        music_res = await music_engine.resolve_and_download_music(
+            artist=artist,
+            title=title,
+            cover_url=cover_url,
+            bot_tag=BOT_TAG,
+            brand_tag=BOT_USERNAME,
+        )
+        if not music_res.ok:
+            if not is_adm:
+                await redis_pool.refund_quota(user_id, action="rec")
+            await _tg_edit_text(
+                chat_id, status_id, f"❌ فایل کامل «{title}» در منابع پیدا نشد."
+            )
+            return
+
+        sent_ok = False
+        sent_mid: Optional[int] = None
+        new_fid = ""
+        from_arch = False
+
+        if music_res.archive_channel_id and music_res.archive_message_id:
+            ok_ar, mid_ar, _ = await _deliver_from_bridge(
+                chat_id=chat_id,
+                bridge_items=[
+                    {
+                        "channel_id": music_res.archive_channel_id,
+                        "message_id": music_res.archive_message_id,
+                    }
+                ],
+                caption=caption_audio,
+                reply_markup=artist_kb,
+                reply_to_id=message_id,
+            )
+            if ok_ar:
+                sent_ok, sent_mid, from_arch = True, mid_ar, True
+        elif music_res.local_path and Path(music_res.local_path).exists():
+            ok_up, mid_up, fid_up, _ = await _upload_local_file_to_chat(
+                chat_id=chat_id,
+                media_type="audio",
+                file_path=Path(music_res.local_path),
+                caption=caption_audio,
+                reply_markup=artist_kb,
+                reply_to_id=message_id,
+                duration=int(music_res.duration or 0),
+                title=music_res.title or title,
+                performer=music_res.artist or artist or BOT_USERNAME,
+            )
+            if ok_up:
+                sent_ok, sent_mid, new_fid = True, mid_up, fid_up
+            if music_res.temp_file_id:
+                temp_store.delete_file(music_res.temp_file_id)
+
+        if sent_ok:
+            await _tg_delete_msg(chat_id, status_id)
+            _spawn_bg(redis_pool.bump_stat("downloads", 1))
+            if not from_arch and sent_mid and MUSIC_ARCHIVE_CHANNEL_ID:
+                _spawn_bg(_archive_music_from_chat_bg(chat_id, sent_mid, music_res))
+            if new_fid:
+                _spawn_bg(
+                    redis_pool.save_music_file_cache(
+                        th,
+                        {
+                            "file_id": new_fid,
+                            "artist": music_res.artist or artist,
+                            "title": music_res.title or title,
+                            "duration": int(music_res.duration or 0),
+                            "cover_url": music_res.cover_url or cover_url,
+                        },
+                        bot_tag=BOT_TAG,
+                    )
+                )
+        else:
+            if not is_adm:
+                await redis_pool.refund_quota(user_id, action="rec")
+            await _tg_edit_text(chat_id, status_id, "❌ خطا در ارسال فایل صوتی.")
+    finally:
+        await credits_manager.release_general_lock(user_id, is_admin=is_adm)
+
+
+async def _process_inline_query(iq: Dict[str, Any]) -> None:
+    iq_id = str(iq.get("id") or "")
+    if not iq_id:
+        return
+    query = str(iq.get("query") or "")
+    offset = str(iq.get("offset") or "")
+    chat_type = str(iq.get("chat_type") or "")
+
+    results, next_offset = await build_inline_query_results(
+        query=query,
+        offset_str=offset,
+        chat_type=chat_type,
+        bot_username=BOT_USERNAME,
+        bot_tag=BOT_TAG,
+    )
+    await tg_api(
+        "answerInlineQuery",
+        {
+            "inline_query_id": iq_id,
+            "results": results,
+            "cache_time": 60,
+            "is_personal": False,
+            "next_offset": next_offset,
+        },
+        timeout=15.0,
+    )
+
+
 async def _process_telegram_update(update: Dict[str, Any]) -> None:
     try:
+        if isinstance(update.get("inline_query"), dict):
+            await _process_inline_query(update["inline_query"])
+            return
+
         if isinstance(update.get("callback_query"), dict):
             await _process_callback_query(update["callback_query"])
             return
@@ -3247,6 +3463,21 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
             return
 
         if cmd_token == "/start":
+            start_parts = text.split(maxsplit=1)
+            if len(start_parts) > 1 and start_parts[1].strip().startswith("tr_"):
+                th_arg = start_parts[1].strip()[3:]
+                meta_tr = get_cached_track_meta(th_arg)
+                if meta_tr:
+                    await _handle_inline_track_download(
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        message_id=message_id,
+                        artist=meta_tr["artist"],
+                        title=meta_tr["title"],
+                        cover_url=meta_tr.get("cover_url", ""),
+                    )
+                    return
+
             s = await credits_manager.get_settings()
             welcome = (
                 f"👋 سلام! به <b>{html.escape(BOT_USERNAME)}</b> خوش آمدید.\n\n"
@@ -3254,7 +3485,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
                 f"🎬 در ویدیوهای یوتیوب می‌توانید کیفیت‌های <b>480p (رایگان)</b>، <b>720p ({s.cost_720} کردیت)</b>، "
                 f"<b>1080p ({s.cost_1080} کردیت)</b> و <b>فایل صوتی MP3 (تا {s.mp3_free_max_min} دقیقه رایگان)</b> را دریافت کنید.\n"
                 "🔋 برای مشاهده سهمیه روزانه خود دستور /credits را بفرستید.\n"
-                "🎵 همچنین با ریپلای روی هر ویدیو و نوشتن «آهنگ»، موزیک آن را برایتان پیدا می‌کنم.\n\n"
+                f"🎵 همچنین با نوشتن <code>{html.escape(BOT_USERNAME)} نام خواننده یا آهنگ</code> می‌توانید آهنگ‌ها را به‌صورت آنلاین جستجو و دریافت کنید.\n\n"
                 f"🤖 ساخته شده توسط استودیو اکتا | ربات هوش مصنوعی ما: {html.escape(MAIN_BOT_USERNAME)}"
             )
             await _tg_send_text(chat_id, welcome, reply_to_id=message_id, parse_mode="HTML")
@@ -3280,6 +3511,20 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
                     force_audio_scan=True,
                 )
                 return
+
+        inline_track = parse_inline_track_message(text)
+        if inline_track:
+            tr_artist, tr_title = inline_track
+            cached_meta = get_cached_track_meta(compute_track_hash(tr_artist, tr_title)) or {}
+            await _handle_inline_track_download(
+                chat_id=chat_id,
+                user_id=user_id,
+                message_id=message_id,
+                artist=cached_meta.get("artist") or tr_artist,
+                title=cached_meta.get("title") or tr_title,
+                cover_url=cached_meta.get("cover_url") or "",
+            )
+            return
 
         social_url = extract_social_url(text)
         if social_url:
@@ -3450,6 +3695,7 @@ async def lifespan(app: FastAPI):
         if _cleanup_task:
             _cleanup_task.cancel()
         await userbot_pool.close()
+        await close_inline_music()
         if _tg_http and not _tg_http.is_closed:
             await _tg_http.aclose()
         await close_downloader()
