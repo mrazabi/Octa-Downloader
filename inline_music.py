@@ -1,10 +1,10 @@
 """
-ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (با پشتیبانی هوشمند فارسی ← فینگلیش):
-- تشخیص خودکار الگوهایی مثل «عبور از محسن یگانه» ← نمایش فایل اصلی «Oboor — Mohsen Yeganeh» در صدر نتایج
-- دیتابیس داخلی نام رسمی خواننده‌های ایرانی روی پلتفرم‌های جهانی + تبدیل آوایی فارسی به فینگلیش
-- الگوریتم اسکلت آوایی مشترک فارسی/لاتین برای رتبه‌بندی دقیق آهنگ‌های اصلی
-- استعلام موازی با asyncio.wait (تایم‌اوت ۳.۵ ثانیه) روی Deezer + iTunes + Shazam Web بدون از دست رفتن نتایج سریع
-- رعایت کامل سقف ۶۴ کاراکتری تلگرام برای result id و لینک عمیق (?start=tr_<hash16>)
+ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه ارتقایافته):
+- حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
+- موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تبدیل آوایی دقیق + فامیلی‌های خوانندگان مطرح ایرانی)
+- رتبه‌بندی هوشمند با امتیاز ویژه خوانندگان محبوب ایرانی + شاخص محبوبیت Deezer (rank) + جریمه نسخه‌های AI/تقلبی
+- ارسال مستقیم فایل صوتی در تمام پی‌وی‌ها و گروه‌ها (حتی آهنگ‌های دانلودنشده از طریق Placeholder + editMessageMedia)
+- نمایش یکدست و تمیز: کاور مربعی برای همه نتایج در چت خود ربات، و لیست صوتی استاندارد در پی‌وی‌ها و گروه‌ها
 """
 
 from __future__ import annotations
@@ -12,10 +12,11 @@ from __future__ import annotations
 import asyncio
 import difflib
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote_plus
 
 import httpx
@@ -29,43 +30,57 @@ _http_loop_id: Optional[int] = None
 
 # کش نتایج جستجوی Inline در RAM (query_norm -> (ts, list_of_tracks))
 _QUERY_CACHE: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict()
-# کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash یا track_hash[:16] -> track_dict)
+# کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash و track_hash[:16] -> track_dict)
 _TRACK_META_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
 
 _QUERY_CACHE_TTL = 900.0        # ۱۵ دقیقه
-_TRACK_META_TTL = 3600.0        # ۱ ساعت
+_TRACK_META_TTL = 7200.0        # ۲ ساعت
 _MAX_QUERY_CACHE = 300
-_MAX_TRACK_META = 4000
+_MAX_TRACK_META = 5000
 _PAGE_SIZE = 15
 
-_DEFAULT_THUMB = "https://cdn-icons-png.flaticon.com/512/727/727245.png"
 _HAS_PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
 _JUNK_ARTIST_RE = re.compile(
     r"^(?:unknown|various\s*artists?|music|audio|track|song|@?\w*bot)$",
     re.IGNORECASE,
 )
+_KNOCKOFF_RE = re.compile(
+    r"(?:\bai\b|persia\s*ai|karaoke|instrumental|lullaby|relax(?:ing)?|sleep\s*music|"
+    r"tribute|type\s*beat|slowed|sped\s*up|nightcore|8d\s*audio|cover\s*version|piano\s*version|"
+    r"اهنگ\s*احساسی|آهنگ\s*احساسی|اهنگ\s*ارام|آهنگ\s*آرام|بی\s*کلام|بیکلام)",
+    re.IGNORECASE,
+)
 
 # کلمات اضافی فارسی که کاربران هنگام جستجو می‌نویسند و باید حذف شوند
 _FA_FILLER_RE = re.compile(
-    r"(?:^|\s)(?:آهنگ|اهنگ|موزیک|موسیقی|ترانه|دانلود|کامل|جدید|با\s*صدای|توسط|خواننده)(?=\s|$)",
+    r"(?:^|\s)(?:آهنگ|اهنگ|موزیک|موسیقی|ترانه|دانلود|کامل|جدید|اصلی|با\s*صدای|توسط|خواننده)(?=\s|$)",
     re.IGNORECASE,
 )
 
 # =========================================================
-# ۱. دیتابیس نام رسمی خواننده‌های مطرح ایرانی در Deezer / iTunes
+# ۱. دیتابیس نام رسمی و فامیلی‌های خواننده‌های مطرح ایرانی
 # =========================================================
 
 _FA_ARTISTS_MAP: Dict[str, str] = {
     "محسن یگانه": "Mohsen Yeganeh",
+    "یگانه": "Mohsen Yeganeh",
     "محسن چاوشی": "Mohsen Chavoshi",
+    "محسن چاووشی": "Mohsen Chavoshi",
+    "چاوشی": "Mohsen Chavoshi",
+    "چاووشی": "Mohsen Chavoshi",
     "محسن ابراهیم زاده": "Mohsen Ebrahimzadeh",
+    "ابراهیم زاده": "Mohsen Ebrahimzadeh",
     "محسن لرستانی": "Mohsen Lorestani",
+    "لرستانی": "Mohsen Lorestani",
     "شادمهر عقیلی": "Shadmehr Aghili",
     "شادمهر": "Shadmehr Aghili",
     "سیاوش قمیشی": "Siavash Ghomayshi",
+    "قمیشی": "Siavash Ghomayshi",
+    "سیاوش": "Siavash Ghomayshi",
     "ابی": "Ebi",
     "داریوش اقبالی": "Dariush",
     "داریوش": "Dariush",
+    "اقبالی": "Dariush",
     "معین": "Moein",
     "هایده": "Hayedeh",
     "مهستی": "Mahasti",
@@ -80,24 +95,32 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "منصور": "Mansour",
     "شهره": "Shohreh",
     "لیلا فروهر": "Leila Forouhar",
+    "فروهر": "Leila Forouhar",
     "حسن شماعی زاده": "Hassan Shamaeizadeh",
     "شماعی زاده": "Hassan Shamaeizadeh",
     "بیژن مرتضوی": "Bijan Mortazavi",
+    "مرتضوی": "Bijan Mortazavi",
     "فرهاد مهراد": "Farhad Mehrad",
     "فرهاد": "Farhad Mehrad",
     "فریدون فروغی": "Fereydoun Foroughi",
+    "فروغی": "Fereydoun Foroughi",
     "فرامرز اصلانی": "Faramarz Aslani",
+    "اصلانی": "Faramarz Aslani",
     "حبیب محبیان": "Habib",
     "حبیب": "Habib",
     "محمدرضا شجریان": "Mohammadreza Shajarian",
     "شجریان": "Mohammadreza Shajarian",
     "همایون شجریان": "Homayoun Shajarian",
+    "همایون": "Homayoun Shajarian",
     "علیرضا قربانی": "Alireza Ghorbani",
+    "قربانی": "Alireza Ghorbani",
     "سالار عقیلی": "Salar Aghili",
     "پرواز همای": "Parvaz Homay",
     "همای": "Parvaz Homay",
     "شهرام ناظری": "Shahram Nazeri",
+    "ناظری": "Shahram Nazeri",
     "حجت اشرف زاده": "Hojat Ashrafzadeh",
+    "اشرف زاده": "Hojat Ashrafzadeh",
     "سیروان خسروی": "Sirvan Khosravi",
     "سیروان": "Sirvan Khosravi",
     "زانیار خسروی": "Xaniar Khosravi",
@@ -108,19 +131,29 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "خواجه امیری": "Ehsan Khajeh Amiri",
     "رضا صادقی": "Reza Sadeghi",
     "فرزاد فرزین": "Farzad Farzin",
+    "فرزین": "Farzad Farzin",
     "بابک جهانبخش": "Babak Jahanbakhsh",
+    "جهانبخش": "Babak Jahanbakhsh",
     "مهدی یراحی": "Mehdi Yarrahi",
+    "یراحی": "Mehdi Yarrahi",
     "مهدی احمدوند": "Mehdi Ahmadvand",
+    "احمدوند": "Mehdi Ahmadvand",
     "مهدی جهانی": "Mehdi Jahani",
     "علیرضا طلیسچی": "Alireza Talischi",
     "طلیسچی": "Alireza Talischi",
     "رضا بهرام": "Reza Bahram",
     "آرون افشار": "Aron Afshar",
+    "افشار": "Aron Afshar",
     "گرشا رضایی": "Garsha Rezaei",
+    "گرشا": "Garsha Rezaei",
     "بهنام بانی": "Behnam Bani",
+    "بانی": "Behnam Bani",
     "ماکان بند": "Macan Band",
+    "ماکان": "Macan Band",
     "هوروش بند": "Hoorosh Band",
+    "هوروش": "Hoorosh Band",
     "ایوان بند": "Evan Band",
+    "ایوان": "Evan Band",
     "پازل بند": "Puzzle Band",
     "مسیح و آرش": "Masih & Arash AP",
     "مسیح": "Masih",
@@ -129,17 +162,24 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "حامیم": "Haamim",
     "راغب": "Ragheb",
     "ناصر زینعلی": "Naser Zeynali",
+    "زینعلی": "Naser Zeynali",
     "مجید رضوی": "Majid Razavi",
+    "رضوی": "Majid Razavi",
     "سینا سرلک": "Sina Sarlak",
+    "سرلک": "Sina Sarlak",
     "سینا شعبانخانی": "Sina Shabankhani",
+    "شعبانخانی": "Sina Shabankhani",
     "سینا درخشنده": "Sina Derakhshande",
     "مسعود صادقلو": "Masoud Sadeghloo",
+    "صادقلو": "Masoud Sadeghloo",
     "بنیامین بهادری": "Benyamin Bahadori",
     "بنیامین": "Benyamin Bahadori",
     "مازیار فلاحی": "Mazyar Fallahi",
+    "فلاحی": "Mazyar Fallahi",
     "خشایار اعتمادی": "Khashayar Etemadi",
     "اشوان": "Ashvan",
     "علی یاسینی": "Ali Yasini",
+    "یاسینی": "Ali Yasini",
     "شروین حاجی پور": "Shervin Hajipour",
     "شروین": "Shervin Hajipour",
     "چارتار": "Chaartaar",
@@ -147,11 +187,13 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "پالت": "Pallett",
     "کیوسک": "Kiosk",
     "کاوه آفاق": "Kaveh Afagh",
+    "آفاق": "Kaveh Afagh",
     "سامی بیگی": "Sami Beigi",
+    "بیگی": "Sami Beigi",
     "ساسی مانکن": "Sasy",
     "ساسی": "Sasy",
-    "تهی": "Tohi",
     "حسین تهی": "Tohi",
+    "تهی": "Tohi",
     "تی ام بکس": "TM Bax",
     "امیر تتلو": "Amir Tataloo",
     "تتلو": "Amir Tataloo",
@@ -163,9 +205,10 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "علی سورنا": "Ali Sorena",
     "سورنا": "Ali Sorena",
     "حصین": "Ho3ein",
-    "پوتک": "Putak",
     "پوریا پوتک": "Putak",
+    "پوتک": "Putak",
     "مهراد هیدن": "Mehrad Hidden",
+    "هیدن": "Mehrad Hidden",
     "سیجل": "Sijal",
     "زدبازی": "Zedbazi",
     "وانتونز": "Wantons",
@@ -190,22 +233,32 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "بهرام نورایی": "Bahram",
     "بهرام": "Bahram",
     "شاهین نجفی": "Shahin Najafi",
+    "نجفی": "Shahin Najafi",
     "دایان": "Dayan",
     "حامد همایون": "Hamed Homayoun",
     "حمید هیراد": "Hamid Hiraad",
+    "هیراد": "Hamid Hiraad",
     "کامران و هومن": "Kamran & Hooman",
     "باران": "Baran",
     "بهنام صفوی": "Behnam Safavi",
+    "صفوی": "Behnam Safavi",
     "فریدون آسرایی": "Fereydoun Asraei",
     "رضا یزدانی": "Reza Yazdani",
+    "یزدانی": "Reza Yazdani",
     "امیرعباس گلاب": "Amirabbas Golab",
+    "گلاب": "Amirabbas Golab",
     "حمید عسکری": "Hamid Askari",
+    "عسکری": "Hamid Askari",
     "میثم ابراهیمی": "Meisam Ebrahimi",
     "علی عبدالمالکی": "Ali Abdolmaleki",
+    "عبدالمالکی": "Ali Abdolmaleki",
     "شهاب مظفری": "Shahab Mozaffari",
+    "مظفری": "Shahab Mozaffari",
     "فرزاد فرخ": "Farzad Farokh",
     "امین رستمی": "Amin Rostami",
+    "رستمی": "Amin Rostami",
     "سامان جلیلی": "Saman Jalili",
+    "جلیلی": "Saman Jalili",
     "یوسف زمانی": "Yousef Zamani",
     "پویا بیاتی": "Pouya Bayati",
     "علیرضا روزگار": "Alireza Roozegar",
@@ -218,16 +271,172 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "حمید صفت": "Hamid Sefat",
     "آرمین زارعی": "Armin Zarei",
     "آرمین": "Armin 2AFM",
+    "تامین": "Tiem",
+    "امیر خلوت": "Amir Khalvat",
+    "خلوت": "Amir Khalvat",
+    "سهراب پاکزاد": "Sohrab Pakzad",
+    "امید حاجیلی": "Omid Hajili",
+    "حاجیلی": "Omid Hajili",
+    "حجت": "Hojat Ashrafzadeh",
+    "محسن نامجو": "Mohsen Namjoo",
+    "نامجو": "Mohsen Namjoo",
+    "آرش و مسیح": "Masih & Arash AP",
+    "سینا پارسیان": "Sina Parsian",
+    "میثم": "Meisam Ebrahimi",
+    "علی زندوکیلی": "Ali Zand Vakili",
+    "زندوکیلی": "Ali Zand Vakili",
+    "همایون شجریان": "Homayoun Shajarian",
+    "مسیح و ارش": "Masih & Arash AP",
 }
 
-# مرتب‌سازی از طولانی به کوتاه برای تشخیص دقیق‌ترین نام خواننده در متن
 _FA_ARTISTS_SORTED: List[Tuple[str, str]] = sorted(
     _FA_ARTISTS_MAP.items(), key=lambda kv: len(kv[0]), reverse=True
 )
 
+# مجموعه نام‌های نرمال‌شده خوانندگان مطرح ایرانی برای امتیازدهی محبوبیت در جستجوی فارسی
+_KNOWN_IR_ARTISTS_NORM: Set[str] = set()
+for _en_val in _FA_ARTISTS_MAP.values():
+    _low = _en_val.lower().strip()
+    _KNOWN_IR_ARTISTS_NORM.add(_low)
+    for _tok in _low.split():
+        if len(_tok) >= 5 and _tok not in ("mohsen", "mehdi", "alireza", "amir", "hamid", "farzad", "behnam", "arash"):
+            _KNOWN_IR_ARTISTS_NORM.add(_tok)
+_KNOWN_IR_ARTISTS_NORM.update(
+    {
+        "shadmehr", "chavoshi", "yeganeh", "ghomayshi", "hayedeh", "mahasti",
+        "moein", "ebi", "dariush", "googoosh", "shajarian", "ghorbani", "pashaei",
+        "khajeh amiri", "tataloo", "ho3ein", "shayea", "pishro", "sorena", "hichkas",
+        "zedbazi", "talischi", "namjoo", "zand vakili", "shervin", "chaartaar",
+    }
+)
+
+# واژه‌نامه پرتکرارترین کلمات عناوین آهنگ‌های فارسی برای تبدیل فینگلیش ۱۰۰٪ دقیق
+_FA_COMMON_WORDS_MAP: Dict[str, Tuple[str, str]] = {
+    "بهت": ("behet", "behet"),
+    "قول": ("ghol", "ghoul"),
+    "میدم": ("midam", "midam"),
+    "عبور": ("oboor", "obor"),
+    "نباشی": ("nabashi", "nabashi"),
+    "دیوونه": ("divooneh", "divoone"),
+    "تقدیر": ("taghdir", "taghdir"),
+    "بارون": ("baroon", "baran"),
+    "باران": ("baran", "baroon"),
+    "عشق": ("eshgh", "eshgh"),
+    "عاشق": ("ashegh", "ashegh"),
+    "عاشقانه": ("asheghaneh", "asheghane"),
+    "دلم": ("delam", "delam"),
+    "دل": ("del", "del"),
+    "قلب": ("ghalb", "ghalb"),
+    "قلبم": ("ghalbam", "ghalbam"),
+    "تنها": ("tanha", "tanha"),
+    "تنهایی": ("tanhaei", "tanhayi"),
+    "خاطره": ("khatereh", "khatere"),
+    "خاطرات": ("khaterat", "khaterat"),
+    "سکوت": ("sokoot", "sokot"),
+    "سقوط": ("soghoot", "soghot"),
+    "نفس": ("nafas", "nafas"),
+    "گریه": ("geryeh", "gerye"),
+    "لبخند": ("labkhand", "labkhand"),
+    "پاییز": ("paeez", "payiz"),
+    "زمستون": ("zemestoon", "zemestan"),
+    "بهار": ("bahar", "bahar"),
+    "دریا": ("darya", "darya"),
+    "ستاره": ("setareh", "setare"),
+    "ماه": ("mah", "mah"),
+    "شب": ("shab", "shab"),
+    "رویا": ("roya", "roya"),
+    "خواب": ("khab", "khab"),
+    "رگ": ("rage", "rag"),
+    "چشم": ("cheshm", "cheshm"),
+    "چشمات": ("cheshmat", "cheshmat"),
+    "دنیا": ("donya", "donya"),
+    "زندگی": ("zendegi", "zendegi"),
+    "مرگ": ("marg", "marg"),
+    "درد": ("dard", "dard"),
+    "غم": ("gham", "gham"),
+    "اشک": ("ashk", "ashk"),
+    "پرواز": ("parvaz", "parvaz"),
+    "آسمون": ("asemoon", "aseman"),
+    "دوباره": ("dobareh", "dobare"),
+    "فراموش": ("faramoosh", "faramosh"),
+    "ببخش": ("bebakhsh", "bebakhsh"),
+    "برگرد": ("bargard", "bargard"),
+    "کجایی": ("kojaei", "kojayi"),
+    "فاصله": ("faseleh", "fasele"),
+    "جدایی": ("jodaei", "jodayi"),
+    "خیال": ("khiyal", "khial"),
+    "انتظار": ("entezar", "entezar"),
+    "پشیمون": ("pashimoon", "pashiman"),
+    "خسته": ("khasteh", "khaste"),
+    "ساده": ("sadeh", "sade"),
+    "بگو": ("begoo", "bego"),
+    "نگو": ("nagoo", "nago"),
+    "نرو": ("naro", "naro"),
+    "بمون": ("bemoon", "bemon"),
+    "بیا": ("bia", "biya"),
+    "صدا": ("seda", "seda"),
+    "تویی": ("toei", "toyi"),
+    "تو": ("to", "to"),
+    "من": ("man", "man"),
+    "بی": ("bi", "bee"),
+    "با": ("ba", "ba"),
+    "خدا": ("khoda", "khoda"),
+    "حس": ("hes", "hesse"),
+    "سفر": ("safar", "safar"),
+    "مجنون": ("majnoon", "majnon"),
+    "آروم": ("aroom", "aram"),
+    "همیشه": ("hamisheh", "hamishe"),
+    "هرگز": ("hargez", "hargez"),
+    "چرا": ("chera", "chera"),
+    "وقتی": ("vaghti", "vaghti"),
+    "مثل": ("mesle", "mesl"),
+    "دیگه": ("digeh", "dige"),
+    "هنوز": ("hanooz", "hanoz"),
+    "فقط": ("faghat", "faghat"),
+    "ولی": ("vali", "vali"),
+    "اگه": ("ageh", "age"),
+    "شاید": ("shayad", "shayad"),
+    "کاش": ("kash", "kash"),
+    "حیف": ("heyf", "heif"),
+    "قشنگ": ("ghashang", "ghashang"),
+    "زیبا": ("ziba", "ziba"),
+    "امشب": ("emshab", "emshab"),
+    "فردا": ("farda", "farda"),
+    "امروز": ("emrooz", "emroz"),
+    "گذشته": ("gozashteh", "gozashte"),
+    "آینده": ("ayandeh", "ayande"),
+    "خنده": ("khandeh", "khande"),
+    "دوست": ("doost", "dost"),
+    "دارم": ("daram", "daram"),
+    "ندارم": ("nadaram", "nadaram"),
+    "میخوام": ("mikham", "mikham"),
+    "نمیشه": ("nemisheh", "nemishe"),
+    "میشه": ("misheh", "mishe"),
+    "بود": ("bood", "bod"),
+    "نبود": ("nabood", "nabod"),
+    "شد": ("shod", "shod"),
+    "نشو": ("nasho", "nasho"),
+    "نکن": ("nakon", "nakon"),
+    "ببین": ("bebin", "bebin"),
+    "بذار": ("bezar", "bezar"),
+    "برو": ("boro", "boro"),
+    "خداحافظ": ("khodahafez", "khodahafez"),
+    "خداحافظی": ("khodahafezi", "khodahafezi"),
+    "تلخ": ("talkh", "talkh"),
+    "شیرین": ("shirin", "shirin"),
+    "سنگ": ("sang", "sange"),
+    "صبور": ("saboor", "sabor"),
+    "پرنده": ("parandeh", "parande"),
+    "آینه": ("ayeneh", "ayene"),
+    "کوچه": ("koocheh", "kooche"),
+    "خیابون": ("khiyaboon", "khiaban"),
+    "تهران": ("tehran", "tehran"),
+    "ایران": ("iran", "iran"),
+}
+
 
 # =========================================================
-# ۲. نرمال‌سازی فارسی، تبدیل به فینگلیش و اسکلت آوایی مشترک
+# ۲. نرمال‌سازی فارسی، تبدیل دقیق به فینگلیش و اسکلت آوایی مشترک
 # =========================================================
 
 def _norm_fa(text: str) -> str:
@@ -251,45 +460,27 @@ def _norm_fa(text: str) -> str:
 
 
 _FA_SINGLE_CHAR: Dict[str, str] = {
-    "آ": "a",
-    "ا": "a",
-    "ب": "b",
-    "پ": "p",
-    "ت": "t",
-    "ط": "t",
-    "ث": "s",
-    "س": "s",
-    "ص": "s",
-    "ج": "j",
-    "چ": "ch",
-    "ح": "h",
-    "خ": "kh",
-    "د": "d",
-    "ذ": "z",
-    "ز": "z",
-    "ض": "z",
-    "ظ": "z",
-    "ر": "r",
-    "ژ": "zh",
-    "ش": "sh",
-    "غ": "gh",
-    "ق": "gh",
-    "ف": "f",
-    "ک": "k",
-    "گ": "g",
-    "ل": "l",
-    "م": "m",
-    "ن": "n",
+    "آ": "a", "ا": "a", "ب": "b", "پ": "p", "ت": "t", "ط": "t",
+    "ث": "s", "س": "s", "ص": "s", "ج": "j", "چ": "ch", "ح": "h",
+    "خ": "kh", "د": "d", "ذ": "z", "ز": "z", "ض": "z", "ظ": "z",
+    "ر": "r", "ژ": "zh", "ش": "sh", "غ": "gh", "ق": "gh", "ف": "f",
+    "ک": "k", "گ": "g", "ل": "l", "م": "m", "ن": "n",
 }
+
+_FA_CONSONANTS = set(_FA_SINGLE_CHAR.keys()) - {"آ", "ا"} | {"ه"}
+_END_CLUSTERS = {"ست", "شت", "فت", "خت", "ند", "رد", "نگ", "شک", "مر", "بر", "تر", "در", "صبر", "عشق", "قلب", "درد", "مرگ", "سنگ", "تلخ"}
 
 
 def _fa_word_to_finglish_variants(word: str) -> List[str]:
-    """تبدیل هوشمند یک واژه فارسی به ۱ تا ۲ معادل رایج فینگلیش (مثل عبور ← oboor / obor)."""
+    """تبدیل هوشمند واژه فارسی به معادل‌های رایج فینگلیش (واژه‌نامه + قواعد مصوت‌گذاری)."""
     w = _norm_fa(word)
     if not w:
         return []
     if not _HAS_PERSIAN_RE.search(w):
         return [w]
+    if w in _FA_COMMON_WORDS_MAP:
+        v1, v2 = _FA_COMMON_WORDS_MAP[w]
+        return [v1] if v1 == v2 else [v1, v2]
 
     out1: List[str] = []
     out2: List[str] = []
@@ -301,14 +492,12 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         nxt = w[i + 1] if i + 1 < n else ""
         nxt2 = w[i + 2] if i + 2 < n else ""
 
-        # الگوی «خوا» مثل خواب ← khab / خواستم ← khastam
         if ch == "خ" and nxt == "و" and nxt2 == "ا":
             out1.append("kha")
             out2.append("kha")
             i += 3
             continue
 
-        # الگوی «وو» مثل دیوونه ← divooneh
         if ch == "و" and nxt == "و":
             out1.append("voo")
             out2.append("vo")
@@ -317,12 +506,8 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
 
         if ch == "ع":
             if i == 0:
-                if nxt2 == "و":
-                    out1.append("o")
-                    out2.append("o")
-                else:
-                    out1.append("a")
-                    out2.append("e")
+                out1.append("o" if nxt2 == "و" else "a")
+                out2.append("o" if nxt2 == "و" else "e")
             else:
                 out1.append("a")
                 out2.append("")
@@ -337,12 +522,8 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
 
         if ch == "ا":
             if i == 0:
-                if nxt2 == "و":
-                    out1.append("o")
-                    out2.append("a")
-                else:
-                    out1.append("a")
-                    out2.append("e")
+                out1.append("o" if nxt2 == "و" else "a")
+                out2.append("a" if nxt2 == "و" else "e")
             else:
                 out1.append("a")
                 out2.append("a")
@@ -374,11 +555,15 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
 
         if ch == "ه":
             if i == n - 1 and n > 2:
-                out1.append("e")
-                out2.append("eh")
-            else:
-                out1.append("h")
-                out2.append("h")
+                out1.append("eh")
+                out2.append("e")
+                i += 1
+                continue
+            out1.append("h")
+            out2.append("h")
+            if nxt in _FA_CONSONANTS and not (i + 1 == n - 1 and nxt == "ه"):
+                out1.append("a")
+                out2.append("e")
             i += 1
             continue
 
@@ -386,19 +571,17 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         out1.append(mapped)
         out2.append(mapped)
 
-        if i == 0 and nxt not in ("ا", "آ", "و", "ی", "ع", "ه", "") and nxt2 == "و":
-            out1.append("o")
-            out2.append("o")
-        elif (
-            nxt
-            and nxt in _FA_SINGLE_CHAR
-            and ch in _FA_SINGLE_CHAR
-            and ch not in ("آ", "ا")
-            and nxt not in ("آ", "ا")
-            and i == 0
-        ):
-            out1.append("a")
-            out2.append("e")
+        # مصوت‌گذاری بین دو هم‌خوان متوالی (مثل بهت ← behet، میدم ← midam، سکوت ← sokoot)
+        if ch in _FA_CONSONANTS and nxt in _FA_CONSONANTS:
+            is_final_cluster = (i == n - 2) and (w[i : i + 2] in _END_CLUSTERS)
+            is_final_eh = (i == n - 2) and (nxt == "ه")
+            if not is_final_cluster and not is_final_eh:
+                if i == 0 and nxt2 == "و":
+                    out1.append("o")
+                    out2.append("o")
+                else:
+                    out1.append("a")
+                    out2.append("e")
 
         i += 1
 
@@ -430,12 +613,7 @@ def _fa_phrase_to_finglish(phrase: str) -> List[str]:
 
 
 def _unified_consonant_skeleton(text: str) -> str:
-    """
-    تبدیل یکسان متن فارسی یا انگلیسی/فینگلیش به اسکلت هم‌خوان مشترک:
-    - «عبور» و «Oboor» هر دو ← «br»
-    - «تقدیر» و «Taghdir» هر دو ← «tGdr»
-    - «بهت قول میدم» و «Behet Ghol Midam» هر دو ← «bhtGlmdm»
-    """
+    """تبدیل یکسان متن فارسی یا انگلیسی/فینگلیش به اسکلت هم‌خوان مشترک."""
     t = _norm_fa(text)
     if not t:
         return ""
@@ -518,7 +696,6 @@ def _unified_consonant_skeleton(text: str) -> str:
 
 
 def _has_o_u_vowel(text: str) -> bool:
-    """تشخیص وجود صدای «او/و» در واژه فارسی یا لاتین (مثلاً عبور ↔ Oboor در برابر Baran)."""
     if _HAS_PERSIAN_RE.search(text):
         t = _norm_fa(text).replace("خوا", "خا")
         return any("و" in w[1:] for w in t.split() if len(w) > 1)
@@ -526,8 +703,20 @@ def _has_o_u_vowel(text: str) -> bool:
     return any(v in low for v in ("oo", "ou", "u", "o"))
 
 
+def _is_known_iranian_artist(artist_name: str) -> bool:
+    a_low = _norm_fa(artist_name)
+    if not a_low:
+        return False
+    if a_low in _KNOWN_IR_ARTISTS_NORM:
+        return True
+    for known in _KNOWN_IR_ARTISTS_NORM:
+        if len(known) >= 5 and known in a_low:
+            return True
+    return False
+
+
 def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
-    """امتیاز شباهت آوایی بین ۰ تا ۱۰۰ (پشتیبانی از فارسی با انگلیسی و انگلیسی با انگلیسی)."""
+    """امتیاز شباهت آوایی بین ۰ تا ۱۰۰."""
     if not query_part or not candidate_text:
         return 0.0
 
@@ -578,13 +767,6 @@ def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
 
 
 def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
-    """
-    تجزیه هوشمند کوئری کاربر:
-    - «عبور از محسن یگانه» -> artist_en='Mohsen Yeganeh', title_fa='عبور', title_fg=['oboor', 'obor']
-    - «محسن یگانه عبور» -> artist_en='Mohsen Yeganeh', title_fa='عبور'
-    - «محسن چاوشی» -> artist_en='Mohsen Chavoshi', title_fa=''
-    - «Evgeny Grinko» -> has_persian=False
-    """
     q_clean = (raw_query or "").strip()
     has_fa = bool(_HAS_PERSIAN_RE.search(q_clean))
     if not has_fa:
@@ -623,7 +805,7 @@ def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
             fg_art = _fa_phrase_to_finglish(right_part)
             artist_en = fg_art[0] if fg_art else ""
     else:
-        # ۲) جستجوی نام خواننده مطرح در هر جای متن (مثلاً «محسن یگانه عبور» یا «عبور محسن یگانه»)
+        # ۲) جستجوی نام یا فامیلی خواننده مطرح در هر جای متن (مثلاً «بهت قول میدم یگانه» یا «محسن یگانه عبور»)
         for fa_name, en_name in _FA_ARTISTS_SORTED:
             pat = rf"(?:^|\s){re.escape(fa_name)}(?:\s|$)"
             if re.search(pat, stripped):
@@ -681,7 +863,6 @@ async def close_inline_music() -> None:
 
 
 def clean_artist_for_button(artist: str) -> str:
-    """پاک‌سازی نام خواننده برای ساخت دکمه شیشه‌ای switch_inline_query_current_chat."""
     s = re.sub(r"@\w+", "", artist or "")
     s = re.sub(r"\s*(?:feat\.?|ft\.?|&|,)\s+.*$", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip(" -_|•.,()[]{}")
@@ -690,11 +871,9 @@ def clean_artist_for_button(artist: str) -> str:
     return s[:60]
 
 
-def _safe_thumb(url: str) -> str:
+def _valid_http_url(url: str) -> str:
     u = (url or "").strip()
-    if u.startswith(("https://", "http://")):
-        return u
-    return _DEFAULT_THUMB
+    return u if u.startswith(("https://", "http://")) else ""
 
 
 def _fmt_dur(sec: int) -> str:
@@ -728,7 +907,6 @@ def _save_track_meta(track: Dict[str, Any]) -> None:
     if not th:
         return
     now = time.monotonic()
-    # ذخیره با هر دو کلید کامل و کوتاه ۱۶ کاراکتری (برای لینک‌های ?start=tr_<hash16>)
     for key in (th, th[:16]):
         if not key:
             continue
@@ -754,7 +932,7 @@ def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
 
 
 # =========================================================
-# ۴. استعلام موازی و سریع از Deezer + iTunes + Shazam Web
+# ۴. استعلام موازی و سریع از Deezer + iTunes + Shazam Web (همراه با rank محبوبیت)
 # =========================================================
 
 async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str, Any]]:
@@ -789,17 +967,19 @@ async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str
             title = str(item.get("title") or "").strip()
             artist = str((item.get("artist") or {}).get("name") or chosen.get("name") or "").strip()
             album = item.get("album") or {}
-            thumb = _safe_thumb(
+            thumb = _valid_http_url(
                 str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "")
             )
-            cover_hq = str(album.get("cover_xl") or album.get("cover_big") or thumb).strip()
+            cover_hq = _valid_http_url(str(album.get("cover_big") or album.get("cover_medium") or thumb))
             dur = int(item.get("duration") or 0)
+            pop = int(item.get("rank") or 0)
             if title and artist:
                 tracks.append(
                     {
                         "artist": artist,
                         "title": title,
                         "duration": dur,
+                        "popularity": pop,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
                         "source": "deezer_top",
@@ -824,17 +1004,19 @@ async def _fetch_deezer_search(query: str, limit: int = 35) -> List[Dict[str, An
             title = str(item.get("title") or "").strip()
             artist = str((item.get("artist") or {}).get("name") or "").strip()
             album = item.get("album") or {}
-            thumb = _safe_thumb(
+            thumb = _valid_http_url(
                 str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "")
             )
-            cover_hq = str(album.get("cover_xl") or album.get("cover_big") or thumb).strip()
+            cover_hq = _valid_http_url(str(album.get("cover_big") or album.get("cover_medium") or thumb))
             dur = int(item.get("duration") or 0)
+            pop = int(item.get("rank") or 0)
             if title and artist:
                 tracks.append(
                     {
                         "artist": artist,
                         "title": title,
                         "duration": dur,
+                        "popularity": pop,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
                         "source": "deezer_search",
@@ -860,8 +1042,8 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
             title = str(item.get("trackName") or "").strip()
             artist = str(item.get("artistName") or "").strip()
             art100 = str(item.get("artworkUrl100") or "").strip()
-            thumb = _safe_thumb(art100.replace("100x100bb", "250x250bb") if art100 else "")
-            cover_hq = art100.replace("100x100bb", "600x600bb") if art100 else ""
+            thumb = _valid_http_url(art100.replace("100x100bb", "250x250bb") if art100 else "")
+            cover_hq = _valid_http_url(art100.replace("100x100bb", "300x300bb") if art100 else "")
             dur = int((item.get("trackTimeMillis") or 0) / 1000)
             if title and artist:
                 tracks.append(
@@ -869,6 +1051,7 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
                         "artist": artist,
                         "title": title,
                         "duration": dur,
+                        "popularity": 0,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
                         "source": "itunes",
@@ -883,7 +1066,6 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
 
 
 async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
-    """جستجوی کمکی Shazam Web (درک عالی از عناوین فارسی و معادل‌های آن‌ها روی اپل‌موزیک)."""
     cli = _get_http()
     try:
         url = (
@@ -900,14 +1082,15 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
             title = str(tr.get("title") or "").strip()
             artist = str(tr.get("subtitle") or "").strip()
             imgs = tr.get("images") or {}
-            cover = str(imgs.get("coverart") or imgs.get("background") or "").strip()
+            cover = _valid_http_url(str(imgs.get("coverart") or imgs.get("background") or ""))
             if title and artist:
                 tracks.append(
                     {
                         "artist": artist,
                         "title": title,
                         "duration": 0,
-                        "thumb_url": _safe_thumb(cover),
+                        "popularity": 0,
+                        "thumb_url": cover,
                         "cover_url": cover,
                         "source": "shazam_web",
                     }
@@ -923,7 +1106,12 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
 def _rank_persian_results(
     tracks: List[Dict[str, Any]], parsed: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
-    """رتبه‌بندی هوشمند نتایج برای کوئری فارسی: تطبیق دقیق آهنگ اصلی (مثل Oboor) در صدر لیست."""
+    """
+    رتبه‌بندی دقیق برای جستجوی فارسی:
+    - اولویت بالا برای خوانندگان محبوب و مطرح ایرانی (_KNOWN_IR_ARTISTS_NORM)
+    - اعمال شاخص محبوبیت واقعی Deezer (rank)
+    - جریمه سنگین نسخه‌های AI، کارائوکه، کاور تقلبی و فایل‌های غیرعادی (زیر ۴۵ ثانیه یا بالای ۹ دقیقه)
+    """
     artist_en = parsed.get("artist_en") or ""
     title_fa = parsed.get("title_fa") or ""
     raw_q = parsed.get("raw") or ""
@@ -932,8 +1120,11 @@ def _rank_persian_results(
         scored_artist: List[Tuple[float, int, Dict[str, Any]]] = []
         for idx, tr in enumerate(tracks):
             a_sc = _phonetic_match_score(artist_en, tr["artist"])
-            src_bonus = 6.0 if tr.get("source") == "deezer_top" else 0.0
-            scored_artist.append((a_sc + src_bonus, -idx, tr))
+            pop = int(tr.get("popularity") or 0)
+            pop_bonus = math.log10(max(1, pop)) * 6.0 if pop > 0 else 0.0
+            src_bonus = 10.0 if tr.get("source") == "deezer_top" else 0.0
+            ir_bonus = 25.0 if _is_known_iranian_artist(tr["artist"]) else 0.0
+            scored_artist.append((a_sc + pop_bonus + src_bonus + ir_bonus, -idx, tr))
         scored_artist.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return [x[2] for x in scored_artist]
 
@@ -941,18 +1132,34 @@ def _rank_persian_results(
     for idx, tr in enumerate(tracks):
         t_score = _phonetic_match_score(title_fa or raw_q, tr["title"])
         a_score = _phonetic_match_score(artist_en, tr["artist"]) if artist_en else 0.0
+        is_famous_ir = _is_known_iranian_artist(tr["artist"])
+        pop = int(tr.get("popularity") or 0)
+        pop_bonus = math.log10(max(1, pop)) * 8.0 if pop > 0 else 0.0
 
         if artist_en:
-            total = (t_score * 1.45) + (a_score * 0.95)
-            if a_score >= 80.0 and t_score >= 82.0:
-                total += 120.0
+            total = (t_score * 1.45) + (a_score * 1.05) + pop_bonus
+            if a_score >= 80.0 and t_score >= 80.0:
+                total += 140.0
+            if is_famous_ir:
+                total += 40.0
         else:
             comb_score = _phonetic_match_score(raw_q, f"{tr['artist']} {tr['title']}")
-            total = max(t_score * 1.25, comb_score)
+            total = max(t_score * 1.35, comb_score) + pop_bonus
+            if is_famous_ir:
+                # جهش جدی برای آهنگ‌های خوانندگان مطرح ایرانی وقتی کاربر فقط اسم فارسی آهنگ را می‌زند
+                total += 85.0 if t_score >= 70.0 else 45.0
+            if tr.get("source") == "shazam_web":
+                total += 12.0
 
-        t_low = tr["title"].lower()
-        if any(tag in t_low for tag in ("remix", "slowed", "sped up", "karaoke", "instrumental")):
-            total -= 12.0
+        # جریمه نسخه‌های تقلبی، هوش مصنوعی، ریمیکس و مدت‌زمان غیرمعمول
+        meta_str = f"{tr['title']} {tr['artist']}"
+        if _KNOCKOFF_RE.search(meta_str):
+            total -= 55.0
+        if "remix" in tr["title"].lower():
+            total -= 18.0
+        dur = int(tr.get("duration") or 0)
+        if dur > 540 or (0 < dur < 45):
+            total -= 45.0
 
         scored.append((total, -idx, tr))
 
@@ -979,32 +1186,29 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
         full_fg = parsed["full_fg"]
 
         if artist_en and title_fg:
-            # حالت «عبور از محسن یگانه»: جستجوی مستقیم «Mohsen Yeganeh oboor» + کل کاتالوگ خواننده
-            tasks.append(_fetch_deezer_search(f"{artist_en} {title_fg[0]}", limit=20))
+            tasks.append(_fetch_deezer_search(f"{artist_en} {title_fg[0]}", limit=25))
             tasks.append(_fetch_itunes_search(f"{artist_en} {title_fg[0]}", limit=25))
             tasks.append(_fetch_deezer_artist_top(artist_en, limit=90))
             tasks.append(_fetch_itunes_search(artist_en, limit=75))
             tasks.append(_fetch_shazam_web_search(f"{artist_en} {title_fg[0]}"))
             tasks.append(_fetch_itunes_search(q_clean, limit=20))
         elif artist_en:
-            # حالت «محسن یگانه»: دریافت لیست کامل آهنگ‌های رسمی خواننده
             tasks.append(_fetch_deezer_artist_top(artist_en, limit=80))
             tasks.append(_fetch_itunes_search(artist_en, limit=60))
             tasks.append(_fetch_deezer_search(artist_en, limit=30))
         else:
-            # حالت عنوان فارسی بدون نام خواننده (مثلاً «بهت قول میدم» یا «رگ خواب»)
-            tasks.append(_fetch_itunes_search(q_clean, limit=30))
+            # عنوان فارسی بدون نام خواننده (مثلاً «عبور» یا «بهت قول میدم»)
+            tasks.append(_fetch_itunes_search(q_clean, limit=25))
             tasks.append(_fetch_shazam_web_search(q_clean))
             for fg in full_fg[:2]:
-                tasks.append(_fetch_deezer_search(fg, limit=25))
-                tasks.append(_fetch_itunes_search(fg, limit=25))
+                tasks.append(_fetch_deezer_search(fg, limit=30))
+                tasks.append(_fetch_itunes_search(fg, limit=30))
+                tasks.append(_fetch_shazam_web_search(fg))
     else:
-        # حالت انگلیسی/فینگلیش مستقیم (حداکثر سرعت)
         tasks.append(_fetch_deezer_artist_top(q_clean, limit=60))
         tasks.append(_fetch_itunes_search(q_clean, limit=40))
         tasks.append(_fetch_deezer_search(q_clean, limit=30))
 
-    # جمع‌آوری نتایج همه منابعی که ظرف ۳.۵ ثانیه پاسخ داده‌اند (بدون حذف نتایج در صورت کندی یک منبع)
     task_objs = [asyncio.create_task(coro) for coro in tasks]
     done, pending = await asyncio.wait(task_objs, timeout=3.5)
     for p in pending:
@@ -1022,7 +1226,6 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
         if isinstance(batch, list):
             merged_raw.extend(batch)
 
-    # حذف موارد تکراری با حفظ نسخه‌ای که کاور و مدت‌زمان کامل‌تر دارد
     by_hash: Dict[str, Dict[str, Any]] = {}
     ordered_hashes: List[str] = []
     for tr in merged_raw:
@@ -1035,7 +1238,9 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
             prev = by_hash[th]
             if (not prev.get("duration")) and entry.get("duration"):
                 prev["duration"] = entry["duration"]
-            if (prev.get("thumb_url") == _DEFAULT_THUMB) and entry.get("thumb_url") != _DEFAULT_THUMB:
+            if int(entry.get("popularity") or 0) > int(prev.get("popularity") or 0):
+                prev["popularity"] = entry["popularity"]
+            if (not prev.get("thumb_url")) and entry.get("thumb_url"):
                 prev["thumb_url"] = entry["thumb_url"]
                 prev["cover_url"] = entry["cover_url"]
 
@@ -1062,9 +1267,11 @@ async def build_inline_query_results(
     chat_type: str,
     bot_username: str,
     bot_tag: str = "dl",
+    public_base_url: str = "",
 ) -> Tuple[List[Dict[str, Any]], str]:
     q_clean = (query or "").strip()
     uname_clean = bot_username.lstrip("@")
+    base_url = (public_base_url or "").strip().rstrip("/")
 
     if len(q_clean) < 2:
         return [
@@ -1072,8 +1279,7 @@ async def build_inline_query_results(
                 "type": "article",
                 "id": "hint_empty",
                 "title": "🔎 نام خواننده یا آهنگ را بنویسید...",
-                "description": "مثلاً: عبور از محسن یگانه یا Evgeny Grinko",
-                "thumbnail_url": _DEFAULT_THUMB,
+                "description": "مثلاً: عبور از محسن یگانه، بهت قول میدم یا Evgeny Grinko",
                 "input_message_content": {
                     "message_text": f"🎧 برای جستجوی آهنگ‌ها، بنویسید:\n@{uname_clean} نام خواننده یا آهنگ"
                 },
@@ -1093,7 +1299,6 @@ async def build_inline_query_results(
                 "id": "no_res",
                 "title": "❌ نتیجه‌ای پیدا نشد",
                 "description": f"آهنگی برای «{q_clean[:40]}» یافت نشد؛ املای نام را بررسی کنید.",
-                "thumbnail_url": _DEFAULT_THUMB,
                 "input_message_content": {
                     "message_text": f"❌ نتیجه‌ای برای «{q_clean[:60]}» پیدا نشد."
                 },
@@ -1104,7 +1309,7 @@ async def build_inline_query_results(
     next_offset = str(offset + _PAGE_SIZE) if (offset + _PAGE_SIZE) < len(all_tracks) else ""
     in_bot_chat = (chat_type == "sender")
 
-    # در چت‌های دیگر (گروه یا پی‌وی دیگران)، اگر فایل در کش file_id ربات باشد مستقیم صوت ارسال می‌شود
+    # در پی‌وی‌های دیگر و گروه‌ها، همه نتایج به‌صورت یکدست از نوع audio برمی‌گردند تا مستقیم فایل صوتی ارسال شود
     cached_fids: Dict[str, str] = {}
     if not in_bot_chat and page:
         checks = await asyncio.gather(
@@ -1121,12 +1326,30 @@ async def build_inline_query_results(
         th_short = th[:16]
         artist = str(tr["artist"]).strip()
         title = str(tr["title"]).strip() or "Music"
-        dur_txt = _fmt_dur(tr.get("duration", 0))
+        dur_sec = int(tr.get("duration") or 0)
+        dur_txt = _fmt_dur(dur_sec)
         desc = f"{artist} • {dur_txt}" if dur_txt else artist
         btn_artist = clean_artist_for_button(artist)
-        thumb = _safe_thumb(str(tr.get("thumb_url") or ""))
+        thumb = _valid_http_url(str(tr.get("thumb_url") or ""))
 
-        if (not in_bot_chat) and (th in cached_fids):
+        # حالت ۱: داخل چت خود ربات -> همه نتایج article با کاور مربعی (حتی آهنگ‌های کش‌شده)
+        if in_bot_chat:
+            article: Dict[str, Any] = {
+                "type": "article",
+                "id": f"tr_{th_short}_{offset + idx}",
+                "title": title[:80],
+                "description": desc[:100],
+                "input_message_content": {
+                    "message_text": f"🎵 {artist} — {title}"
+                },
+            }
+            if thumb:
+                article["thumbnail_url"] = thumb
+            results.append(article)
+            continue
+
+        # حالت ۲: در پی‌وی دیگران یا گروه و فایل در کش file_id موجود است -> ارسال آنی MP3 واقعی
+        if th in cached_fids:
             item_audio: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"ca_{th_short}_{offset + idx}",
@@ -1147,39 +1370,49 @@ async def build_inline_query_results(
             results.append(item_audio)
             continue
 
-        if in_bot_chat:
-            article: Dict[str, Any] = {
-                "type": "article",
-                "id": f"tr_{th_short}_{offset + idx}",
+        # حالت ۳: در پی‌وی دیگران یا گروه و فایل هنوز دانلود نشده -> ارسال صوت موقت و تبدیل آنی به MP3 واقعی با editMessageMedia
+        if base_url:
+            item_pending: Dict[str, Any] = {
+                "type": "audio",
+                "id": f"au_{th_short}_{offset + idx}",
+                "audio_url": f"{base_url}/inline/loading.mp3?t={th_short}",
                 "title": title[:80],
-                "description": desc[:100],
-                "thumbnail_url": thumb,
-                "input_message_content": {
-                    "message_text": f"🎵 {artist} — {title}"
-                },
-            }
-        else:
-            article = {
-                "type": "article",
-                "id": f"dl_{th_short}_{offset + idx}",
-                "title": title[:80],
-                "description": desc[:100],
-                "thumbnail_url": thumb,
-                "input_message_content": {
-                    "message_text": f"🎵 {artist} — {title}\n🤖 @{uname_clean}"
-                },
+                "performer": artist[:80],
+                "caption": f"⏳ در حال آماده‌سازی «{title[:60]}»...",
                 "reply_markup": {
                     "inline_keyboard": [
-                        [
-                            {
-                                "text": "📥 دریافت فایل MP3 در ربات",
-                                "url": f"https://t.me/{uname_clean}?start=tr_{th_short}",
-                            }
-                        ]
+                        [{"text": "⏳ در حال دریافت فایل صوتی...", "callback_data": "noop"}]
                     ]
                 },
             }
-        results.append(article)
+            if dur_sec > 0:
+                item_pending["audio_duration"] = dur_sec
+            results.append(item_pending)
+            continue
+
+        # حالت پشتیبان فقط اگر PUBLIC_BASE_URL تنظیم نشده باشد
+        fallback_art: Dict[str, Any] = {
+            "type": "article",
+            "id": f"dl_{th_short}_{offset + idx}",
+            "title": title[:80],
+            "description": desc[:100],
+            "input_message_content": {
+                "message_text": f"🎵 {artist} — {title}\n🤖 @{uname_clean}"
+            },
+            "reply_markup": {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "📥 دریافت فایل MP3 در ربات",
+                            "url": f"https://t.me/{uname_clean}?start=tr_{th_short}",
+                        }
+                    ]
+                ]
+            },
+        }
+        if thumb:
+            fallback_art["thumbnail_url"] = thumb
+        results.append(fallback_art)
 
     return results, next_offset
 
