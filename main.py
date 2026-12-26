@@ -4154,7 +4154,7 @@ async def serve_inline_preview_mp3(t: str = Query(default="")) -> Response:
     try:
         resp = await _get_tg_http().get(prev_m4a, timeout=4.0, follow_redirects=True)
         if resp.status_code != 200 or not resp.content:
-           async return Response(content=_SILENT_MP3_BYTES, media_type="audio/mpeg")
+           return Response(content=_SILENT_MP3_BYTES, media_type="audio/mpeg")
 
          with _PREVIEW_FFMPEG_SEM:
         p_title = str(meta.get("title") or "Preview").replace("\r", " ").replace("\n", " ").strip()[:80]
