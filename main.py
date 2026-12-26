@@ -1,6 +1,6 @@
 """
 سرویس مرکزی Octa-Downloader (FastAPI):
-- وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot)
+- وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot) با ثبت صریح allowed_updates شامل inline_query
 - لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + پیش‌واکشی خودکار موزیک + Fallback بومی مسابقه‌ای
 - جستجوی Inline خواننده و آهنگ (فارسی ← فینگلیش + دکمه «🔎 آهنگ‌های [خواننده]» زیر فایل‌های صوتی)
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
@@ -2960,6 +2960,7 @@ async def _handle_admin_command(
                 "url": wh_url,
                 "secret_token": WEBHOOK_SECRET_TOKEN or None,
                 "drop_pending_updates": False,
+                "allowed_updates": ["message", "callback_query", "inline_query"],
             },
             timeout=25.0,
         )
@@ -3408,7 +3409,7 @@ async def _process_inline_query(iq: Dict[str, Any]) -> None:
         bot_username=BOT_USERNAME,
         bot_tag=BOT_TAG,
     )
-    await tg_api(
+    res = await tg_api(
         "answerInlineQuery",
         {
             "inline_query_id": iq_id,
@@ -3419,6 +3420,8 @@ async def _process_inline_query(iq: Dict[str, Any]) -> None:
         },
         timeout=15.0,
     )
+    if not res.get("ok"):
+        log.warning("answerInlineQuery failed (q=%r): %s", query[:40], res.get("description"))
 
 
 async def _process_telegram_update(update: Dict[str, Any]) -> None:
@@ -3681,6 +3684,7 @@ async def lifespan(app: FastAPI):
                 "url": wh_url,
                 "secret_token": WEBHOOK_SECRET_TOKEN or None,
                 "drop_pending_updates": False,
+                "allowed_updates": ["message", "callback_query", "inline_query"],
             },
             timeout=20.0,
         )
