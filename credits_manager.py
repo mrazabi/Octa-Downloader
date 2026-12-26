@@ -6,7 +6,7 @@
 - ریست روزانه ساعت ۰۰:۰۰ به وقت رسمی تهران (UTC+03:30)
 - اشتراک کامل کردیت و تنظیمات بین @octadownloaderbot و @AIOctabot از طریق Upstash Redis
 - پنل دو مرحله‌ای کاملاً خوانا: دکمه‌های تمام‌عرض در هر تب + صفحه ویرایش اختصاصی با دکمه‌های بزرگ ۵۰/۵۰
-- کلید زنده روشن/خاموش کردن لایه سریع Userbot در تب حفاظت سرور
+- کلید زنده روشن/خاموش کردن لایه سریع Userbot و پیش‌واکشی خودکار موزیک در تب حفاظت سرور
 - محدوده‌های امن سخت‌کدشده (Hard Guardrails) و قفل هم‌زمانی فردی (HD و دانلود رایگان)
 """
 
@@ -79,6 +79,7 @@ class CreditSettings:
     global_daily_mb: int = 2500
     cooldown_sec: int = 120
     userbot_enabled: bool = True
+    userbot_prefetch_music: bool = True
     mtproto_enabled: bool = True
     private_only_1080: bool = True
     force_sub_1080: bool = False
@@ -107,6 +108,7 @@ NUMERIC_FIELD_SPECS: Dict[str, Tuple[str, str, int, int, int, str, str]] = {
 # (emoji, label_fa, tab)
 BOOL_FIELD_SPECS: Dict[str, Tuple[str, str, str]] = {
     "userbot_enabled": ("⚡", "لایه سریع Userbot", "guard"),
+    "userbot_prefetch_music": ("🎵", "پیش‌واکشی خودکار موزیک", "guard"),
     "mtproto_enabled": ("🚀", "سرویس کمکی بالای 50MB", "guard"),
     "private_only_1080": ("🔒", "1080p فقط در پی‌وی", "guard"),
     "force_sub_1080": ("📢", "قفل عضویت کانال 1080p", "guard"),
@@ -128,6 +130,7 @@ def build_default_settings() -> CreditSettings:
         "global_daily_mb": _env_int("GLOBAL_DAILY_HD_MB", 2500),
         "cooldown_sec": _env_int("HD_COOLDOWN_SECONDS", 120),
         "userbot_enabled": _env_bool("USERBOT_ENABLED", True),
+        "userbot_prefetch_music": _env_bool("USERBOT_PREFETCH_MUSIC", True),
         "mtproto_enabled": _env_bool("MTPROTO_UPLOADER_ENABLED", True),
         "private_only_1080": _env_bool("PRIVATE_ONLY_1080", True),
         "force_sub_1080": _has_force_sub_channel(),
