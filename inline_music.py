@@ -3,7 +3,8 @@
 - تشخیص خودکار الگوهایی مثل «عبور از محسن یگانه» ← نمایش فایل اصلی «Oboor — Mohsen Yeganeh» در صدر نتایج
 - دیتابیس داخلی نام رسمی خواننده‌های ایرانی روی پلتفرم‌های جهانی + تبدیل آوایی فارسی به فینگلیش
 - الگوریتم اسکلت آوایی مشترک فارسی/لاتین برای رتبه‌بندی دقیق آهنگ‌های اصلی
-- جستجوی موازی و سریع روی Deezer + iTunes + Shazam Web با کش RAM و صفحه‌بندی (next_offset)
+- استعلام موازی با asyncio.wait (تایم‌اوت ۳.۵ ثانیه) روی Deezer + iTunes + Shazam Web بدون از دست رفتن نتایج سریع
+- رعایت کامل سقف ۶۴ کاراکتری تلگرام برای result id و لینک عمیق (?start=tr_<hash16>)
 """
 
 from __future__ import annotations
@@ -28,13 +29,13 @@ _http_loop_id: Optional[int] = None
 
 # کش نتایج جستجوی Inline در RAM (query_norm -> (ts, list_of_tracks))
 _QUERY_CACHE: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict()
-# کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash -> track_dict) برای دانلود دقیق پس از کلیک کاربر
+# کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash یا track_hash[:16] -> track_dict)
 _TRACK_META_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
 
 _QUERY_CACHE_TTL = 900.0        # ۱۵ دقیقه
 _TRACK_META_TTL = 3600.0        # ۱ ساعت
 _MAX_QUERY_CACHE = 300
-_MAX_TRACK_META = 2500
+_MAX_TRACK_META = 4000
 _PAGE_SIZE = 15
 
 _DEFAULT_THUMB = "https://cdn-icons-png.flaticon.com/512/727/727245.png"
@@ -211,7 +212,6 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "مجید خراطها": "Majid Kharatha",
     "خراطها": "Majid Kharatha",
     "ایهام": "Ehaam",
-    "زانیار": "Xaniar Khosravi",
     "امیر عظیمی": "Amir Azimi",
     "کاکوبند": "Kako Band",
     "رستاک": "Rastak",
@@ -284,14 +284,13 @@ _FA_SINGLE_CHAR: Dict[str, str] = {
 
 
 def _fa_word_to_finglish_variants(word: str) -> List[str]:
-    """تبدیل هوشمند یک واژه فارسی به ۱ تا ۲ معادل رایج فینگلیش (مثل عبور ← oboor / obour)."""
+    """تبدیل هوشمند یک واژه فارسی به ۱ تا ۲ معادل رایج فینگلیش (مثل عبور ← oboor / obor)."""
     w = _norm_fa(word)
     if not w:
         return []
     if not _HAS_PERSIAN_RE.search(w):
         return [w]
 
-    # واژه‌های کوتاه و رایج که یک حرف صدادار میانی مشخص دارند
     out1: List[str] = []
     out2: List[str] = []
     n = len(w)
@@ -319,7 +318,6 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         if ch == "ع":
             if i == 0:
                 if nxt2 == "و":
-                    # مثل عبور ← oboor
                     out1.append("o")
                     out2.append("o")
                 else:
@@ -388,11 +386,9 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         out1.append(mapped)
         out2.append(mapped)
 
-        # اگر هم‌خوان اول کلمه با «و» پس از هم‌خوان دوم همراه است (مثل سکوت ← sokoot)
         if i == 0 and nxt not in ("ا", "آ", "و", "ی", "ع", "ه", "") and nxt2 == "و":
             out1.append("o")
             out2.append("o")
-        # اگر دو هم‌خوان پشت هم آمدند (مثل تقدیر ← taghdir، رگ ← rag)
         elif (
             nxt
             and nxt in _FA_SINGLE_CHAR
@@ -439,14 +435,11 @@ def _unified_consonant_skeleton(text: str) -> str:
     - «عبور» و «Oboor» هر دو ← «br»
     - «تقدیر» و «Taghdir» هر دو ← «tGdr»
     - «بهت قول میدم» و «Behet Ghol Midam» هر دو ← «bhtGlmdm»
-    - «رگ خواب» و «Rage Khab» هر دو ← «rgXb»
-    - «دیوونه» و «Divooneh» هر دو ← «dvn»
     """
     t = _norm_fa(text)
     if not t:
         return ""
 
-    # حذف داخل پرانتز مثل (Remix) یا (Acoustic) برای تطبیق بهتر عنوان اصلی
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
     words = [w for w in re.split(r"[\s\-_.'’]+", t) if w]
     skel_parts: List[str] = []
@@ -483,7 +476,6 @@ def _unified_consonant_skeleton(text: str) -> str:
                     i += 1
                     continue
                 if ch == "ه":
-                    # «ه» پایانی فارسی معمولاً مصوت e است (خاطره، دیوونه، عاشقانه)
                     if i < n - 1:
                         buf.append("h")
                     i += 1
@@ -508,14 +500,11 @@ def _unified_consonant_skeleton(text: str) -> str:
             lw = re.sub(r"[^a-z0-9]", "", w.lower())
             if not lw:
                 continue
-            # تبدیل دوحرفی‌های لاتین به همان الفبای مشترک
             lw = lw.replace("kh", "X").replace("gh", "G").replace("sh", "S")
             lw = lw.replace("ch", "C").replace("zh", "Z").replace("ph", "f")
             lw = lw.replace("q", "G").replace("w", "v").replace("x", "ks")
             lw = re.sub(r"c(?=[eiy])", "s", lw).replace("c", "k")
-            # حذف h پایانی پس از مصوت (Khatereh / Divooneh / Hayedeh)
             lw = re.sub(r"(?<=[aeiou])h$", "", lw)
-            # حفظ y فقط در ابتدای واژه (Yeganeh / Yas)
             if lw.startswith("y"):
                 lw = "y" + lw[1:].replace("y", "")
             else:
@@ -531,7 +520,6 @@ def _unified_consonant_skeleton(text: str) -> str:
 def _has_o_u_vowel(text: str) -> bool:
     """تشخیص وجود صدای «او/و» در واژه فارسی یا لاتین (مثلاً عبور ↔ Oboor در برابر Baran)."""
     if _HAS_PERSIAN_RE.search(text):
-        # «و» میانی (نه «خوا» و نه ابتدای کلمه)
         t = _norm_fa(text).replace("خوا", "خا")
         return any("و" in w[1:] for w in t.split() if len(w) > 1)
     low = text.lower()
@@ -555,13 +543,11 @@ def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
 
     best = 0.0
 
-    # ۱) مقایسه اسکلت هم‌خوان مشترک فارسی/لاتین
     q_sk = _unified_consonant_skeleton(q_norm)
     c_sk = _unified_consonant_skeleton(c_norm)
     if q_sk and c_sk:
         if q_sk == c_sk:
             score_sk = 94.0
-            # تمایز دقیق‌تر برای واژه‌های کوتاه مثل عبور (br) در برابر بقیه کلمات دارای b و r
             if _has_o_u_vowel(q_norm) == _has_o_u_vowel(c_norm):
                 score_sk = 99.0
             best = max(best, score_sk)
@@ -572,7 +558,6 @@ def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
             sim_sk = difflib.SequenceMatcher(None, q_sk, c_sk).ratio() * 88.0
             best = max(best, sim_sk)
 
-    # ۲) مقایسه مستقیم معادل‌های فینگلیش تولیدشده با عنوان لاتین
     if _HAS_PERSIAN_RE.search(q_norm):
         c_clean = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", c_norm).strip()
         for fg in _fa_phrase_to_finglish(q_norm):
@@ -598,7 +583,7 @@ def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
     - «عبور از محسن یگانه» -> artist_en='Mohsen Yeganeh', title_fa='عبور', title_fg=['oboor', 'obor']
     - «محسن یگانه عبور» -> artist_en='Mohsen Yeganeh', title_fa='عبور'
     - «محسن چاوشی» -> artist_en='Mohsen Chavoshi', title_fa=''
-    - «Evgeny Grinko» -> has_persian=False, artist_en='', title_fa=''
+    - «Evgeny Grinko» -> has_persian=False
     """
     q_clean = (raw_query or "").strip()
     has_fa = bool(_HAS_PERSIAN_RE.search(q_clean))
@@ -614,7 +599,6 @@ def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
         }
 
     norm = _norm_fa(q_clean)
-    # حذف کلمات اضافی مثل «آهنگ»، «موزیک»، «دانلود»، «با صدای»
     stripped = re.sub(r"\s+", " ", _FA_FILLER_RE.sub(" ", norm)).strip()
     if not stripped:
         stripped = norm
@@ -677,7 +661,7 @@ def _get_http() -> httpx.AsyncClient:
         _http = httpx.AsyncClient(
             http2=False,
             follow_redirects=True,
-            timeout=httpx.Timeout(4.5, connect=2.5),
+            timeout=httpx.Timeout(3.2, connect=2.0),
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/132.0.0.0"},
             limits=httpx.Limits(max_connections=30, max_keepalive_connections=12),
         )
@@ -704,6 +688,13 @@ def clean_artist_for_button(artist: str) -> str:
     if not s or len(s) < 2 or _JUNK_ARTIST_RE.match(s):
         return ""
     return s[:60]
+
+
+def _safe_thumb(url: str) -> str:
+    u = (url or "").strip()
+    if u.startswith(("https://", "http://")):
+        return u
+    return _DEFAULT_THUMB
 
 
 def _fmt_dur(sec: int) -> str:
@@ -733,24 +724,32 @@ def _get_query_cache(q_norm: str) -> Optional[List[Dict[str, Any]]]:
 
 
 def _save_track_meta(track: Dict[str, Any]) -> None:
-    th = str(track.get("track_hash") or "")
+    th = str(track.get("track_hash") or "").strip()
     if not th:
         return
-    _TRACK_META_CACHE[th] = (time.monotonic(), track)
-    _TRACK_META_CACHE.move_to_end(th)
+    now = time.monotonic()
+    # ذخیره با هر دو کلید کامل و کوتاه ۱۶ کاراکتری (برای لینک‌های ?start=tr_<hash16>)
+    for key in (th, th[:16]):
+        if not key:
+            continue
+        _TRACK_META_CACHE[key] = (now, track)
+        _TRACK_META_CACHE.move_to_end(key)
     while len(_TRACK_META_CACHE) > _MAX_TRACK_META:
         _TRACK_META_CACHE.popitem(last=False)
 
 
 def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
-    item = _TRACK_META_CACHE.get((track_hash or "").strip())
+    key = (track_hash or "").strip()
+    if not key:
+        return None
+    item = _TRACK_META_CACHE.get(key) or _TRACK_META_CACHE.get(key[:16])
     if not item:
         return None
     ts, data = item
     if (time.monotonic() - ts) > _TRACK_META_TTL:
-        _TRACK_META_CACHE.pop(track_hash, None)
+        _TRACK_META_CACHE.pop(key, None)
         return None
-    _TRACK_META_CACHE.move_to_end(track_hash)
+    _TRACK_META_CACHE.move_to_end(key if key in _TRACK_META_CACHE else key[:16])
     return dict(data)
 
 
@@ -790,7 +789,9 @@ async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str
             title = str(item.get("title") or "").strip()
             artist = str((item.get("artist") or {}).get("name") or chosen.get("name") or "").strip()
             album = item.get("album") or {}
-            thumb = str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "").strip()
+            thumb = _safe_thumb(
+                str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "")
+            )
             cover_hq = str(album.get("cover_xl") or album.get("cover_big") or thumb).strip()
             dur = int(item.get("duration") or 0)
             if title and artist:
@@ -799,12 +800,14 @@ async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str
                         "artist": artist,
                         "title": title,
                         "duration": dur,
-                        "thumb_url": thumb or _DEFAULT_THUMB,
+                        "thumb_url": thumb,
                         "cover_url": cover_hq,
                         "source": "deezer_top",
                     }
                 )
         return tracks
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log.debug("Deezer artist top error: %s", exc)
         return []
@@ -821,7 +824,9 @@ async def _fetch_deezer_search(query: str, limit: int = 35) -> List[Dict[str, An
             title = str(item.get("title") or "").strip()
             artist = str((item.get("artist") or {}).get("name") or "").strip()
             album = item.get("album") or {}
-            thumb = str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "").strip()
+            thumb = _safe_thumb(
+                str(album.get("cover_medium") or album.get("cover_big") or album.get("cover") or "")
+            )
             cover_hq = str(album.get("cover_xl") or album.get("cover_big") or thumb).strip()
             dur = int(item.get("duration") or 0)
             if title and artist:
@@ -830,12 +835,14 @@ async def _fetch_deezer_search(query: str, limit: int = 35) -> List[Dict[str, An
                         "artist": artist,
                         "title": title,
                         "duration": dur,
-                        "thumb_url": thumb or _DEFAULT_THUMB,
+                        "thumb_url": thumb,
                         "cover_url": cover_hq,
                         "source": "deezer_search",
                     }
                 )
         return tracks
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log.debug("Deezer search error: %s", exc)
         return []
@@ -853,7 +860,7 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
             title = str(item.get("trackName") or "").strip()
             artist = str(item.get("artistName") or "").strip()
             art100 = str(item.get("artworkUrl100") or "").strip()
-            thumb = art100.replace("100x100bb", "250x250bb") if art100 else _DEFAULT_THUMB
+            thumb = _safe_thumb(art100.replace("100x100bb", "250x250bb") if art100 else "")
             cover_hq = art100.replace("100x100bb", "600x600bb") if art100 else ""
             dur = int((item.get("trackTimeMillis") or 0) / 1000)
             if title and artist:
@@ -868,20 +875,22 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
                     }
                 )
         return tracks
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log.debug("iTunes inline search error: %s", exc)
         return []
 
 
 async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
-    """جستجوی کمکی Shazam Web (درک عالی از عناوین فارسی و ترجمه‌های آن‌ها روی اپل‌موزیک)."""
+    """جستجوی کمکی Shazam Web (درک عالی از عناوین فارسی و معادل‌های آن‌ها روی اپل‌موزیک)."""
     cli = _get_http()
     try:
         url = (
             "https://www.shazam.com/services/search/v4/en-US/US/web/search"
             f"?term={quote_plus(query)}&numResults=10&offset=0&types=songs"
         )
-        r = await cli.get(url, timeout=3.5)
+        r = await cli.get(url, timeout=2.8)
         if r.status_code != 200:
             return []
         hits = (((r.json() or {}).get("tracks") or {}).get("hits")) or []
@@ -898,12 +907,14 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
                         "artist": artist,
                         "title": title,
                         "duration": 0,
-                        "thumb_url": cover or _DEFAULT_THUMB,
+                        "thumb_url": _safe_thumb(cover),
                         "cover_url": cover,
                         "source": "shazam_web",
                     }
                 )
         return tracks
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         log.debug("Shazam web search error: %s", exc)
         return []
@@ -918,7 +929,6 @@ def _rank_persian_results(
     raw_q = parsed.get("raw") or ""
 
     if not title_fa and artist_en:
-        # کاربر فقط نام خواننده فارسی را نوشته (مثلاً «محسن یگانه») -> اولویت با آهنگ‌های خود خواننده
         scored_artist: List[Tuple[float, int, Dict[str, Any]]] = []
         for idx, tr in enumerate(tracks):
             a_sc = _phonetic_match_score(artist_en, tr["artist"])
@@ -932,7 +942,6 @@ def _rank_persian_results(
         t_score = _phonetic_match_score(title_fa or raw_q, tr["title"])
         a_score = _phonetic_match_score(artist_en, tr["artist"]) if artist_en else 0.0
 
-        # اگر هم خواننده و هم نام آهنگ مطابقت دارند، جهش قطعی به رتبه اول
         if artist_en:
             total = (t_score * 1.45) + (a_score * 0.95)
             if a_score >= 80.0 and t_score >= 82.0:
@@ -941,7 +950,6 @@ def _rank_persian_results(
             comb_score = _phonetic_match_score(raw_q, f"{tr['artist']} {tr['title']}")
             total = max(t_score * 1.25, comb_score)
 
-        # امتیاز جزئی برای نسخه اصلی (بدون کلمات remix / slowed / karaoke)
         t_low = tr["title"].lower()
         if any(tag in t_low for tag in ("remix", "slowed", "sped up", "karaoke", "instrumental")):
             total -= 12.0
@@ -996,13 +1004,18 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
         tasks.append(_fetch_itunes_search(q_clean, limit=40))
         tasks.append(_fetch_deezer_search(q_clean, limit=30))
 
-    try:
-        batches = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True),
-            timeout=4.8,
-        )
-    except asyncio.TimeoutError:
-        batches = []
+    # جمع‌آوری نتایج همه منابعی که ظرف ۳.۵ ثانیه پاسخ داده‌اند (بدون حذف نتایج در صورت کندی یک منبع)
+    task_objs = [asyncio.create_task(coro) for coro in tasks]
+    done, pending = await asyncio.wait(task_objs, timeout=3.5)
+    for p in pending:
+        p.cancel()
+
+    batches: List[Any] = []
+    for d in done:
+        try:
+            batches.append(d.result())
+        except Exception:
+            pass
 
     merged_raw: List[Dict[str, Any]] = []
     for batch in batches:
@@ -1104,17 +1117,19 @@ async def build_inline_query_results(
 
     results: List[Dict[str, Any]] = []
     for idx, tr in enumerate(page):
-        th = tr["track_hash"]
-        artist = tr["artist"]
-        title = tr["title"]
+        th = str(tr["track_hash"])
+        th_short = th[:16]
+        artist = str(tr["artist"]).strip()
+        title = str(tr["title"]).strip() or "Music"
         dur_txt = _fmt_dur(tr.get("duration", 0))
         desc = f"{artist} • {dur_txt}" if dur_txt else artist
         btn_artist = clean_artist_for_button(artist)
+        thumb = _safe_thumb(str(tr.get("thumb_url") or ""))
 
         if (not in_bot_chat) and (th in cached_fids):
             item_audio: Dict[str, Any] = {
                 "type": "audio",
-                "id": f"ca_{th}_{offset + idx}",
+                "id": f"ca_{th_short}_{offset + idx}",
                 "audio_file_id": cached_fids[th],
                 "caption": f"📥 دانلود شده توسط @{uname_clean}",
             }
@@ -1135,10 +1150,10 @@ async def build_inline_query_results(
         if in_bot_chat:
             article: Dict[str, Any] = {
                 "type": "article",
-                "id": f"tr_{th}_{offset + idx}",
+                "id": f"tr_{th_short}_{offset + idx}",
                 "title": title[:80],
                 "description": desc[:100],
-                "thumbnail_url": tr.get("thumb_url") or _DEFAULT_THUMB,
+                "thumbnail_url": thumb,
                 "input_message_content": {
                     "message_text": f"🎵 {artist} — {title}"
                 },
@@ -1146,10 +1161,10 @@ async def build_inline_query_results(
         else:
             article = {
                 "type": "article",
-                "id": f"dl_{th}_{offset + idx}",
+                "id": f"dl_{th_short}_{offset + idx}",
                 "title": title[:80],
                 "description": desc[:100],
-                "thumbnail_url": tr.get("thumb_url") or _DEFAULT_THUMB,
+                "thumbnail_url": thumb,
                 "input_message_content": {
                     "message_text": f"🎵 {artist} — {title}\n🤖 @{uname_clean}"
                 },
@@ -1158,7 +1173,7 @@ async def build_inline_query_results(
                         [
                             {
                                 "text": "📥 دریافت فایل MP3 در ربات",
-                                "url": f"https://t.me/{uname_clean}?start=tr_{th}",
+                                "url": f"https://t.me/{uname_clean}?start=tr_{th_short}",
                             }
                         ]
                     ]
