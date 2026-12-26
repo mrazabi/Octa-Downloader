@@ -1365,8 +1365,49 @@ async def build_inline_query_results(
             results.append(article)
             continue
 
-        # حالت ۲: در پی‌وی دیگران یا گروه و فایل در کش file_id موجود است -> ارسال آنی MP3 واقعی
-        if th in cached_fids:
+        # حالت ۲: در پی‌وی دیگران یا گروه -> اولویت با پیش‌نمایش واقعی ۳۰ ثانیه‌ای (حتی برای فایل‌های کش‌شده)
+        # تا دکمه پخش پیش‌نمایش روی همه نتایج یکدست نمایش داده شود و پس از ارسال، کش‌شده‌ها زیر ۰.۳ ثانیه به فایل کامل تبدیل شوند
+        is_cached = th in cached_fids
+        prev_mp3 = _valid_http_url(str(tr.get("preview_mp3") or ""))
+        prev_m4a = _valid_http_url(str(tr.get("preview_m4a") or ""))
+
+        if prev_mp3:
+            audio_src = prev_mp3
+            prev_dur = 30
+        elif prev_m4a and base_url:
+            audio_src = f"{base_url}/inline/preview.mp3?t={th_short}"
+            prev_dur = 30
+        else:
+            audio_src = ""
+            prev_dur = 0
+
+        if audio_src:
+            cap_wait = (
+                f"⚡ در حال ارسال نسخه کامل «{title[:60]}»..."
+                if is_cached
+                else f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»..."
+            )
+            btn_wait = "⚡ در حال ارسال نسخه کامل..." if is_cached else "⏳ در حال دریافت نسخه کامل..."
+            item_preview: Dict[str, Any] = {
+                "type": "audio",
+                "id": f"au_{th_short}_{offset + idx}",
+                "audio_url": audio_src,
+                "title": title[:80],
+                "performer": artist[:80],
+                "caption": cap_wait,
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [{"text": btn_wait, "callback_data": "noop"}]
+                    ]
+                },
+            }
+            if prev_dur > 0:
+                item_preview["audio_duration"] = prev_dur
+            results.append(item_preview)
+            continue
+
+        # حالت ۳: نبود لینک پیش‌نمایش ولی فایل در کش file_id موجود است -> ارسال آنی MP3 واقعی
+        if is_cached:
             item_audio: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"ca_{th_short}_{offset + idx}",
@@ -1387,28 +1428,12 @@ async def build_inline_query_results(
             results.append(item_audio)
             continue
 
-        # حالت ۳: در پی‌وی دیگران یا گروه و فایل هنوز دانلود نشده -> پیش‌نمایش واقعی ۳۰ ثانیه‌ای + تبدیل آنی به نسخه کامل
-        prev_mp3 = _valid_http_url(str(tr.get("preview_mp3") or ""))
-        prev_m4a = _valid_http_url(str(tr.get("preview_m4a") or ""))
-
-        if prev_mp3:
-            audio_src = prev_mp3
-            prev_dur = 30
-        elif prev_m4a and base_url:
-            audio_src = f"{base_url}/inline/preview.mp3?t={th_short}"
-            prev_dur = 30
-        elif base_url:
-            audio_src = f"{base_url}/inline/loading.mp3"
-            prev_dur = dur_sec
-        else:
-            audio_src = ""
-            prev_dur = 0
-
-        if audio_src:
+        # حالت ۴: نبود لینک پیش‌نمایش و نبود کش -> صوت موقت loading.mp3 و تبدیل آنی به نسخه کامل
+        if base_url:
             item_pending: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"au_{th_short}_{offset + idx}",
-                "audio_url": audio_src,
+                "audio_url": f"{base_url}/inline/loading.mp3",
                 "title": title[:80],
                 "performer": artist[:80],
                 "caption": f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»...",
@@ -1418,8 +1443,8 @@ async def build_inline_query_results(
                     ]
                 },
             }
-            if prev_dur > 0:
-                item_pending["audio_duration"] = prev_dur
+            if dur_sec > 0:
+                item_pending["audio_duration"] = dur_sec
             results.append(item_pending)
             continue
 
