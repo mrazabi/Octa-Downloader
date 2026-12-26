@@ -1,10 +1,10 @@
 """
-ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه نهایی با پیش‌نمایش واقعی ۳۰ ثانیه‌ای):
-- پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای (مستقیم MP3 از Deezer با ۰ بایت ترافیک + تبدیل آنی M4A از iTunes/Shazam)
+ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه نهایی):
+- پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای روی تمام نتایج (حتی آهنگ‌های کش‌شده) با لینک مستقیم Deezer + تبدیل آنی M4A از iTunes/Shazam
+- دکمه فعال inlget:{th_short} برای جلوگیری از قفل شدن پیام روی حالت انتظار در پی‌وی‌ها و گروه‌ها
 - حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
 - موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تبدیل آوایی دقیق + فامیلی‌های خوانندگان مطرح ایرانی)
 - رتبه‌بندی هوشمند با امتیاز ویژه خوانندگان محبوب ایرانی + شاخص محبوبیت Deezer (rank) + جریمه نسخه‌های AI/تقلبی
-- ارسال مستقیم فایل صوتی در تمام پی‌وی‌ها و گروه‌ها (آهنگ‌های کش‌شده آنی با CachedAudio + جدیدها با editMessageMedia)
 """
 
 from __future__ import annotations
@@ -1397,7 +1397,7 @@ async def build_inline_query_results(
                 "caption": cap_wait,
                 "reply_markup": {
                     "inline_keyboard": [
-                        [{"text": btn_wait, "callback_data": "noop"}]
+                        [{"text": btn_wait, "callback_data": f"inlget:{th_short}"}]
                     ]
                 },
             }
@@ -1439,7 +1439,7 @@ async def build_inline_query_results(
                 "caption": f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»...",
                 "reply_markup": {
                     "inline_keyboard": [
-                        [{"text": "⏳ در حال دریافت نسخه کامل...", "callback_data": "noop"}]
+                        [{"text": "⏳ در حال دریافت نسخه کامل...", "callback_data": f"inlget:{th_short}"}]
                     ]
                 },
             }
