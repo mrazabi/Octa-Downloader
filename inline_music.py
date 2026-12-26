@@ -3,8 +3,8 @@
 - پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای روی تمام نتایج (حتی آهنگ‌های کش‌شده) با لینک مستقیم Deezer + تبدیل آنی M4A از iTunes/Shazam
 - دکمه فعال inlget:{th_short} برای جلوگیری از قفل شدن پیام روی حالت انتظار در پی‌وی‌ها و گروه‌ها
 - حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
-- موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تبدیل آوایی دقیق + فامیلی‌های خوانندگان مطرح ایرانی)
-- رتبه‌بندی هوشمند با امتیاز ویژه خوانندگان محبوب ایرانی + شاخص محبوبیت Deezer (rank) + جریمه نسخه‌های AI/تقلبی
+- موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تشخیص دقیق «و» هم‌خوان و کسره اضافه + فامیلی‌های خوانندگان مطرح ایرانی)
+- رتبه‌بندی دقیق فارسی و لاتین/فینگلیش با یکسان‌سازی املایی (Farrokh == Farokh)، اولویت قطعی به تطابق عنوان+خواننده و جریمه نسخه‌های AI/تقلبی
 """
 
 from __future__ import annotations
@@ -56,6 +56,7 @@ _FA_FILLER_RE = re.compile(
     r"(?:^|\s)(?:آهنگ|اهنگ|موزیک|موسیقی|ترانه|دانلود|کامل|جدید|اصلی|با\s*صدای|توسط|خواننده)(?=\s|$)",
     re.IGNORECASE,
 )
+
 
 # =========================================================
 # ۱. دیتابیس نام رسمی و فامیلی‌های خواننده‌های مطرح ایرانی
@@ -292,22 +293,32 @@ _FA_ARTISTS_SORTED: List[Tuple[str, str]] = sorted(
     _FA_ARTISTS_MAP.items(), key=lambda kv: len(kv[0]), reverse=True
 )
 
-# مجموعه نام‌های نرمال‌شده خوانندگان مطرح ایرانی برای امتیازدهی محبوبیت در جستجوی فارسی
+
+def _dedup_latin(text: str) -> str:
+    """یکسان‌سازی حروف تکراری در نام‌های انگلیسی/فینگلیش (مثل Farrokh == Farokh، Hiraad == Hirad)."""
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", (text or "").lower())
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    s = re.sub(r"([a-z])\1+", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# مجموعه نام‌های نرمال‌شده (با حذف تکرار حروف) خوانندگان مطرح ایرانی برای امتیازدهی محبوبیت
 _KNOWN_IR_ARTISTS_NORM: Set[str] = set()
 for _en_val in _FA_ARTISTS_MAP.values():
-    _low = _en_val.lower().strip()
-    _KNOWN_IR_ARTISTS_NORM.add(_low)
-    for _tok in _low.split():
-        if len(_tok) >= 5 and _tok not in (
-            "mohsen", "mehdi", "alireza", "amir", "hamid", "farzad", "behnam", "arash"
-        ):
-            _KNOWN_IR_ARTISTS_NORM.add(_tok)
+    _low = _dedup_latin(_en_val)
+    if _low:
+        _KNOWN_IR_ARTISTS_NORM.add(_low)
+        for _tok in _low.split():
+            if len(_tok) >= 5 and _tok not in (
+                "mohsen", "mehdi", "alireza", "amir", "hamid", "farzad", "behnam", "arash"
+            ):
+                _KNOWN_IR_ARTISTS_NORM.add(_tok)
 _KNOWN_IR_ARTISTS_NORM.update(
     {
         "shadmehr", "chavoshi", "yeganeh", "ghomayshi", "hayedeh", "mahasti",
-        "moein", "ebi", "dariush", "googoosh", "shajarian", "ghorbani", "pashaei",
-        "khajeh amiri", "tataloo", "ho3ein", "shayea", "pishro", "sorena", "hichkas",
-        "zedbazi", "talischi", "namjoo", "zand vakili", "shervin", "chaartaar",
+        "moein", "ebi", "dariush", "gogosh", "shajarian", "ghorbani", "pashaei",
+        "khajeh amiri", "tatalo", "ho3ein", "shayea", "pishro", "sorena", "hichkas",
+        "zedbazi", "talischi", "namjo", "zand vakili", "shervin", "chartar", "farokh",
     }
 )
 
@@ -319,6 +330,7 @@ _FA_COMMON_WORDS_MAP: Dict[str, Tuple[str, str]] = {
     "عبور": ("oboor", "obor"),
     "نباشی": ("nabashi", "nabashi"),
     "دیوونه": ("divooneh", "divoone"),
+    "دیوانه": ("divaneh", "divane"),
     "تقدیر": ("taghdir", "taghdir"),
     "بارون": ("baroon", "baran"),
     "باران": ("baran", "baroon"),
@@ -358,6 +370,7 @@ _FA_COMMON_WORDS_MAP: Dict[str, Tuple[str, str]] = {
     "اشک": ("ashk", "ashk"),
     "پرواز": ("parvaz", "parvaz"),
     "آسمون": ("asemoon", "aseman"),
+    "آسمان": ("aseman", "asemoon"),
     "دوباره": ("dobareh", "dobare"),
     "فراموش": ("faramoosh", "faramosh"),
     "ببخش": ("bebakhsh", "bebakhsh"),
@@ -376,6 +389,26 @@ _FA_COMMON_WORDS_MAP: Dict[str, Tuple[str, str]] = {
     "بمون": ("bemoon", "bemon"),
     "بیا": ("bia", "biya"),
     "صدا": ("seda", "seda"),
+    "هوا": ("hava", "hava"),
+    "هوای": ("havaye", "havay"),
+    "برای": ("baraye", "baray"),
+    "بوی": ("booye", "booy"),
+    "توی": ("tooye", "tooy"),
+    "روی": ("rooye", "rooy"),
+    "موی": ("mooye", "mooy"),
+    "جای": ("jaye", "jay"),
+    "پای": ("paye", "pay"),
+    "آوا": ("ava", "ava"),
+    "نوا": ("nava", "nava"),
+    "آواز": ("avaz", "avaz"),
+    "دیوار": ("divar", "divar"),
+    "باور": ("bavar", "bavar"),
+    "جوان": ("javan", "javan"),
+    "کویر": ("kavir", "kavir"),
+    "تولد": ("tavalod", "tavalod"),
+    "اول": ("aval", "aval"),
+    "هوس": ("havas", "havas"),
+    "سوار": ("savar", "savar"),
     "تویی": ("toei", "toyi"),
     "تو": ("to", "to"),
     "من": ("man", "man"),
@@ -460,6 +493,13 @@ def _norm_fa(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip().lower()
 
 
+def _dedup_key_part(text: str) -> str:
+    """کلید یکتاسازی نتایج تکراری با حفظ پسوندهای مهم (مثل remix/live) و یکسان‌سازی حروف تکراری."""
+    s = re.sub(r"[^a-z0-9\u0600-\u06FF\s]", " ", _norm_fa(text))
+    s = re.sub(r"([a-z])\1+", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 _FA_SINGLE_CHAR: Dict[str, str] = {
     "آ": "a", "ا": "a", "ب": "b", "پ": "p", "ت": "t", "ط": "t",
     "ث": "s", "س": "s", "ص": "s", "ج": "j", "چ": "ch", "ح": "h",
@@ -475,8 +515,23 @@ _END_CLUSTERS = {
 }
 
 
+def _is_v_consonant(w: str, idx: int) -> bool:
+    """تشخیص اینکه حرف «و» در جایگاه idx از واژه فارسی، هم‌خوان v است (مثل هوا، دیوار، باور، پرواز) نه مصوت o/oo."""
+    if idx < 0 or idx >= len(w) or w[idx] != "و":
+        return False
+    if idx == 0:
+        return True
+    prev = w[idx - 1]
+    nxt = w[idx + 1] if idx + 1 < len(w) else ""
+    if prev == "خ" and nxt == "ا":
+        return False  # واو معدوله مثل خواب / خواستن
+    if nxt in ("ا", "آ") or prev in ("ا", "آ"):
+        return True
+    return False
+
+
 def _fa_word_to_finglish_variants(word: str) -> List[str]:
-    """تبدیل هوشمند واژه فارسی به معادل‌های رایج فینگلیش (واژه‌نامه + قواعد مصوت‌گذاری)."""
+    """تبدیل هوشمند واژه فارسی به معادل‌های رایج فینگلیش (واژه‌نامه + کسره اضافه + قواعد مصوت‌گذاری و «و» هم‌خوان)."""
     w = _norm_fa(word)
     if not w:
         return []
@@ -485,6 +540,13 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
     if w in _FA_COMMON_WORDS_MAP:
         v1, v2 = _FA_COMMON_WORDS_MAP[w]
         return [v1] if v1 == v2 else [v1, v2]
+
+    # واژه‌های مختوم به کسره اضافه «ای» که ریشه‌شان در واژه‌نامه موجود است (مثل دنیای ← donyaye، صدای ← sedaye)
+    if w.endswith("ای") and not w.endswith("ایی") and len(w) >= 3:
+        base = w[:-1]
+        if base in _FA_COMMON_WORDS_MAP:
+            b1, b2 = _FA_COMMON_WORDS_MAP[base]
+            return [f"{b1}ye", f"{b2}y"]
 
     out1: List[str] = []
     out2: List[str] = []
@@ -508,10 +570,17 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
             i += 2
             continue
 
+        # پایان کسره اضافه «...ای» در عناوین فارسی (مثل هوای ← havaye/havay، آوای ← avaye/avay)
+        if ch == "ا" and i == n - 2 and nxt == "ی" and n >= 3:
+            out1.append("aye")
+            out2.append("ay")
+            i += 2
+            continue
+
         if ch == "ع":
             if i == 0:
-                out1.append("o" if nxt2 == "و" else "a")
-                out2.append("o" if nxt2 == "و" else "e")
+                out1.append("o" if (nxt2 == "و" and not _is_v_consonant(w, i + 2)) else "a")
+                out2.append("o" if (nxt2 == "و" and not _is_v_consonant(w, i + 2)) else "e")
             else:
                 out1.append("a")
                 out2.append("")
@@ -526,8 +595,8 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
 
         if ch == "ا":
             if i == 0:
-                out1.append("o" if nxt2 == "و" else "a")
-                out2.append("a" if nxt2 == "و" else "e")
+                out1.append("o" if (nxt2 == "و" and not _is_v_consonant(w, i + 2)) else "a")
+                out2.append("a" if (nxt2 == "و" and not _is_v_consonant(w, i + 2)) else "e")
             else:
                 out1.append("a")
                 out2.append("a")
@@ -535,9 +604,12 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
             continue
 
         if ch == "و":
-            if i == 0:
+            if _is_v_consonant(w, i):
                 out1.append("v")
                 out2.append("v")
+                if nxt in _FA_CONSONANTS and not (i + 1 == n - 1 and nxt == "ه"):
+                    out1.append("a")
+                    out2.append("e")
             else:
                 out1.append("oo")
                 out2.append("o")
@@ -565,7 +637,8 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
                 continue
             out1.append("h")
             out2.append("h")
-            if nxt in _FA_CONSONANTS and not (i + 1 == n - 1 and nxt == "ه"):
+            nxt_is_cons = (nxt in _FA_CONSONANTS) or _is_v_consonant(w, i + 1)
+            if nxt_is_cons and not (i + 1 == n - 1 and nxt == "ه"):
                 out1.append("a")
                 out2.append("e")
             i += 1
@@ -575,11 +648,12 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         out1.append(mapped)
         out2.append(mapped)
 
-        if ch in _FA_CONSONANTS and nxt in _FA_CONSONANTS:
+        nxt_is_cons = (nxt in _FA_CONSONANTS) or _is_v_consonant(w, i + 1)
+        if ch in _FA_CONSONANTS and nxt_is_cons:
             is_final_cluster = (i == n - 2) and (w[i : i + 2] in _END_CLUSTERS)
             is_final_eh = (i == n - 2) and (nxt == "ه")
             if not is_final_cluster and not is_final_eh:
-                if i == 0 and nxt2 == "و":
+                if i == 0 and nxt2 == "و" and not _is_v_consonant(w, i + 2):
                     out1.append("o")
                     out2.append("o")
                 else:
@@ -615,19 +689,37 @@ def _fa_phrase_to_finglish(phrase: str) -> List[str]:
     return out
 
 
-def _unified_consonant_skeleton(text: str) -> str:
-    """تبدیل یکسان متن فارسی یا انگلیسی/فینگلیش به اسکلت هم‌خوان مشترک."""
+_FA_SKEL_MAP: Dict[str, str] = {
+    "ب": "b", "پ": "p", "ت": "t", "ط": "t",
+    "ث": "s", "س": "s", "ص": "s", "ج": "j",
+    "چ": "C", "ح": "h", "خ": "X", "د": "d",
+    "ذ": "z", "ز": "z", "ض": "z", "ظ": "z",
+    "ر": "r", "ژ": "Z", "ش": "S", "غ": "G",
+    "ق": "G", "ف": "f", "ک": "k", "گ": "g",
+    "ل": "l", "م": "m", "ن": "n",
+}
+
+
+def _unified_consonant_skeleton_variants(text: str) -> List[str]:
+    """
+    تبدیل یکسان متن فارسی یا انگلیسی/فینگلیش به اسکلت هم‌خوان مشترک.
+    برای واژه‌های فارسی با «و» هم‌خوان قطعی (هوا، دیوار، باور) حرف v را حفظ می‌کند و
+    برای «و» میانیِ دوپهلو (مثل هوس، تولد، کویر، نوید) هر دو حالت را برمی‌گرداند.
+    """
     t = _norm_fa(text)
     if not t:
-        return ""
+        return []
 
     t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
     words = [w for w in re.split(r"[\s\-_.'’]+", t) if w]
-    skel_parts: List[str] = []
+    parts_primary: List[str] = []
+    parts_alt_v: List[str] = []
+    has_ambig_v = False
 
     for w in words:
         if _HAS_PERSIAN_RE.search(w):
-            buf: List[str] = []
+            buf1: List[str] = []
+            buf2: List[str] = []
             n = len(w)
             i = 0
             while i < n:
@@ -636,47 +728,53 @@ def _unified_consonant_skeleton(text: str) -> str:
                 nxt2 = w[i + 2] if i + 2 < n else ""
 
                 if ch == "خ" and nxt == "و" and nxt2 == "ا":
-                    buf.append("X")
+                    buf1.append("X")
+                    buf2.append("X")
                     i += 3
                     continue
                 if ch == "و" and nxt == "و":
-                    buf.append("v")
+                    buf1.append("v")
+                    buf2.append("v")
                     i += 2
                     continue
                 if ch in ("ا", "آ", "ع", "ء"):
                     i += 1
                     continue
                 if ch == "و":
-                    if i == 0:
-                        buf.append("v")
+                    if _is_v_consonant(w, i):
+                        buf1.append("v")
+                        buf2.append("v")
+                    elif 0 < i < n - 1:
+                        # «و» میانی دوپهلو: در حالت اصلی مصوت، در حالت دوم هم‌خوان v
+                        buf2.append("v")
+                        has_ambig_v = True
                     i += 1
                     continue
                 if ch == "ی":
                     if i == 0:
-                        buf.append("y")
+                        buf1.append("y")
+                        buf2.append("y")
                     i += 1
                     continue
                 if ch == "ه":
                     if i < n - 1:
-                        buf.append("h")
+                        buf1.append("h")
+                        buf2.append("h")
                     i += 1
                     continue
 
-                p_map = {
-                    "ب": "b", "پ": "p", "ت": "t", "ط": "t",
-                    "ث": "s", "س": "s", "ص": "s", "ج": "j",
-                    "چ": "C", "ح": "h", "خ": "X", "د": "d",
-                    "ذ": "z", "ز": "z", "ض": "z", "ظ": "z",
-                    "ر": "r", "ژ": "Z", "ش": "S", "غ": "G",
-                    "ق": "G", "ف": "f", "ک": "k", "گ": "g",
-                    "ل": "l", "م": "m", "ن": "n",
-                }
-                if ch in p_map:
-                    buf.append(p_map[ch])
+                mapped = _FA_SKEL_MAP.get(ch)
+                if mapped:
+                    buf1.append(mapped)
+                    buf2.append(mapped)
                 i += 1
-            s_word = re.sub(r"(.)\1+", r"\1", "".join(buf))
-            if s_word:
-                skel_parts.append(s_word)
+
+            s1 = re.sub(r"(.)\1+", r"\1", "".join(buf1))
+            s2 = re.sub(r"(.)\1+", r"\1", "".join(buf2))
+            if s1:
+                parts_primary.append(s1)
+            if s2:
+                parts_alt_v.append(s2)
         else:
             lw = re.sub(r"[^a-z0-9]", "", w.lower())
             if not lw:
@@ -693,33 +791,48 @@ def _unified_consonant_skeleton(text: str) -> str:
             lw = re.sub(r"[aeiou]", "", lw)
             lw = re.sub(r"(.)\1+", r"\1", lw)
             if lw:
-                skel_parts.append(lw)
+                parts_primary.append(lw)
+                parts_alt_v.append(lw)
 
-    return "".join(skel_parts)
+    sk1 = "".join(parts_primary)
+    sk2 = "".join(parts_alt_v)
+    out = [sk1] if sk1 else []
+    if has_ambig_v and sk2 and sk2 != sk1:
+        out.append(sk2)
+    return out
+
+
+def _unified_consonant_skeleton(text: str) -> str:
+    vs = _unified_consonant_skeleton_variants(text)
+    return vs[0] if vs else ""
 
 
 def _has_o_u_vowel(text: str) -> bool:
     if _HAS_PERSIAN_RE.search(text):
         t = _norm_fa(text).replace("خوا", "خا")
-        return any("و" in w[1:] for w in t.split() if len(w) > 1)
+        for w in t.split():
+            for i in range(1, len(w)):
+                if w[i] == "و" and not _is_v_consonant(w, i):
+                    return True
+        return False
     low = text.lower()
     return any(v in low for v in ("oo", "ou", "u", "o"))
 
 
 def _is_known_iranian_artist(artist_name: str) -> bool:
-    a_low = _norm_fa(artist_name)
-    if not a_low:
+    a_dedup = _dedup_latin(artist_name)
+    if not a_dedup:
         return False
-    if a_low in _KNOWN_IR_ARTISTS_NORM:
+    if a_dedup in _KNOWN_IR_ARTISTS_NORM:
         return True
     for known in _KNOWN_IR_ARTISTS_NORM:
-        if len(known) >= 5 and known in a_low:
+        if len(known) >= 5 and known in a_dedup:
             return True
     return False
 
 
 def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
-    """امتیاز شباهت آوایی بین ۰ تا ۱۰۰."""
+    """امتیاز شباهت آوایی بین ۰ تا ۱۰۰ (مقاوم در برابر تفاوت املایی مانند Farokh/Farrokh و فارسی/فینگلیش)."""
     if not query_part or not candidate_text:
         return 0.0
 
@@ -730,41 +843,62 @@ def _phonetic_match_score(query_part: str, candidate_text: str) -> float:
 
     if q_norm == c_norm:
         return 100.0
+
+    q_is_fa = bool(_HAS_PERSIAN_RE.search(q_norm))
+    if not q_is_fa:
+        qd = _dedup_latin(q_norm)
+        cd = _dedup_latin(c_norm)
+        if qd and cd:
+            if qd == cd:
+                return 100.0
+            if qd in cd:
+                return 92.0
+
     if q_norm in c_norm:
         return 90.0
 
     best = 0.0
 
-    q_sk = _unified_consonant_skeleton(q_norm)
-    c_sk = _unified_consonant_skeleton(c_norm)
-    if q_sk and c_sk:
-        if q_sk == c_sk:
-            score_sk = 94.0
-            if _has_o_u_vowel(q_norm) == _has_o_u_vowel(c_norm):
-                score_sk = 99.0
-            best = max(best, score_sk)
-        elif len(q_sk) >= 3 and (q_sk in c_sk or c_sk in q_sk):
-            ratio_len = min(len(q_sk), len(c_sk)) / max(len(q_sk), len(c_sk))
-            best = max(best, 72.0 + ratio_len * 20.0)
-        else:
-            sim_sk = difflib.SequenceMatcher(None, q_sk, c_sk).ratio() * 88.0
-            best = max(best, sim_sk)
+    q_sks = _unified_consonant_skeleton_variants(q_norm)
+    c_sks = _unified_consonant_skeleton_variants(c_norm)
+    q_has_ou = _has_o_u_vowel(q_norm)
+    c_has_ou = _has_o_u_vowel(c_norm)
 
-    if _HAS_PERSIAN_RE.search(q_norm):
-        c_clean = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", c_norm).strip()
-        for fg in _fa_phrase_to_finglish(q_norm):
-            if not fg:
+    for q_sk in q_sks:
+        for c_sk in c_sks:
+            if not q_sk or not c_sk:
                 continue
-            if fg == c_clean:
+            if q_sk == c_sk:
+                score_sk = 95.0
+                if q_has_ou == c_has_ou:
+                    score_sk = 99.0
+                best = max(best, score_sk)
+            elif len(q_sk) >= 3 and (q_sk in c_sk or c_sk in q_sk):
+                ratio_len = min(len(q_sk), len(c_sk)) / max(len(q_sk), len(c_sk))
+                best = max(best, 74.0 + ratio_len * 20.0)
+            else:
+                sim_sk = difflib.SequenceMatcher(None, q_sk, c_sk).ratio() * 88.0
+                best = max(best, sim_sk)
+
+    if q_is_fa:
+        c_clean = _dedup_latin(c_norm)
+        for fg in _fa_phrase_to_finglish(q_norm):
+            fg_d = _dedup_latin(fg)
+            if not fg_d or not c_clean:
+                continue
+            if fg_d == c_clean:
                 best = max(best, 100.0)
-            elif fg in c_clean:
+            elif fg_d in c_clean:
                 best = max(best, 92.0)
             else:
-                sim_fg = difflib.SequenceMatcher(None, fg, c_clean).ratio() * 90.0
+                sim_fg = difflib.SequenceMatcher(None, fg_d, c_clean).ratio() * 90.0
                 best = max(best, sim_fg)
     else:
-        sim_raw = difflib.SequenceMatcher(None, q_norm, c_norm).ratio() * 92.0
-        best = max(best, sim_raw)
+        qd = _dedup_latin(q_norm)
+        cd = _dedup_latin(c_norm)
+        if qd and cd:
+            sim_raw = difflib.SequenceMatcher(None, qd, cd).ratio() * 94.0
+            best = max(best, sim_raw)
 
     return best
 
@@ -808,7 +942,7 @@ def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
             fg_art = _fa_phrase_to_finglish(right_part)
             artist_en = fg_art[0] if fg_art else ""
     else:
-        # ۲) جستجوی نام یا فامیلی خواننده مطرح در هر جای متن (مثلاً «بهت قول میدم یگانه» یا «محسن یگانه عبور»)
+        # ۲) جستجوی نام یا فامیلی خواننده مطرح در هر جای متن (مثلاً «هوای تو فرزاد فرخ» یا «محسن یگانه عبور»)
         for fa_name, en_name in _FA_ARTISTS_SORTED:
             pat = rf"(?:^|\s){re.escape(fa_name)}(?:\s|$)"
             if re.search(pat, stripped):
@@ -941,18 +1075,24 @@ def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
 async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str, Any]]:
     cli = _get_http()
     try:
-        r = await cli.get(f"https://api.deezer.com/search/artist?q={quote_plus(query)}&limit=3")
+        r = await cli.get(f"https://api.deezer.com/search/artist?q={quote_plus(query)}&limit=5")
         if r.status_code != 200:
             return []
         artists = (r.json() or {}).get("data") or []
         if not artists:
             return []
 
-        q_norm = _norm_fa(query)
+        q_dedup = _dedup_latin(query) or _norm_fa(query)
         chosen = None
         for art in artists:
-            aname = _norm_fa(str(art.get("name") or ""))
-            if aname == q_norm or q_norm in aname or aname in q_norm:
+            raw_name = str(art.get("name") or "")
+            a_dedup = _dedup_latin(raw_name) or _norm_fa(raw_name)
+            if (
+                a_dedup == q_dedup
+                or q_dedup in a_dedup
+                or a_dedup in q_dedup
+                or _phonetic_match_score(query, raw_name) >= 88.0
+            ):
                 chosen = art
                 break
         if not chosen:
@@ -1119,14 +1259,30 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
         return []
 
 
+def _apply_common_penalties(tr: Dict[str, Any]) -> float:
+    penalty = 0.0
+    title_low = tr["title"].lower()
+    meta_str = f"{tr['title']} {tr['artist']}"
+    if _KNOCKOFF_RE.search(meta_str):
+        penalty -= 55.0
+    if "remix" in title_low:
+        penalty -= 20.0
+    if "(live" in title_low or "[live" in title_low or "acoustic" in title_low:
+        penalty -= 8.0
+    dur = int(tr.get("duration") or 0)
+    if dur > 540 or (0 < dur < 45):
+        penalty -= 45.0
+    return penalty
+
+
 def _rank_persian_results(
     tracks: List[Dict[str, Any]], parsed: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
     """
     رتبه‌بندی دقیق برای جستجوی فارسی:
-    - اولویت بالا برای خوانندگان محبوب و مطرح ایرانی (_KNOWN_IR_ARTISTS_NORM)
-    - اعمال شاخص محبوبیت واقعی Deezer (rank)
-    - جریمه سنگین نسخه‌های AI، کارائوکه، کاور تقلبی و فایل‌های غیرعادی (زیر ۴۵ ثانیه یا بالای ۹ دقیقه)
+    - در جستجوی ترکیبی (خواننده + عنوان): اولویت قطعی با تطابق هم‌زمان عنوان و خواننده؛ محبوبیت فقط نقش Tie-Breaker ملایم دارد.
+    - در جستجوی فقط خواننده: محبوب‌ترین آثار رسمی خواننده در صدر قرار می‌گیرند.
+    - در جستجوی فقط عنوان: اولویت با تطابق دقیق عنوان و خوانندگان مطرح ایرانی است.
     """
     artist_en = parsed.get("artist_en") or ""
     title_fa = parsed.get("title_fa") or ""
@@ -1137,10 +1293,11 @@ def _rank_persian_results(
         for idx, tr in enumerate(tracks):
             a_sc = _phonetic_match_score(artist_en, tr["artist"])
             pop = int(tr.get("popularity") or 0)
-            pop_bonus = math.log10(max(1, pop)) * 6.0 if pop > 0 else 0.0
+            pop_bonus = math.log10(max(1, pop)) * 6.5 if pop > 0 else 0.0
             src_bonus = 10.0 if tr.get("source") == "deezer_top" else 0.0
             ir_bonus = 25.0 if _is_known_iranian_artist(tr["artist"]) else 0.0
-            scored_artist.append((a_sc + pop_bonus + src_bonus + ir_bonus, -idx, tr))
+            total = a_sc + pop_bonus + src_bonus + ir_bonus + _apply_common_penalties(tr)
+            scored_artist.append((total, -idx, tr))
         scored_artist.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return [x[2] for x in scored_artist]
 
@@ -1150,31 +1307,72 @@ def _rank_persian_results(
         a_score = _phonetic_match_score(artist_en, tr["artist"]) if artist_en else 0.0
         is_famous_ir = _is_known_iranian_artist(tr["artist"])
         pop = int(tr.get("popularity") or 0)
-        pop_bonus = math.log10(max(1, pop)) * 8.0 if pop > 0 else 0.0
 
         if artist_en:
-            total = (t_score * 1.45) + (a_score * 1.05) + pop_bonus
-            if a_score >= 80.0 and t_score >= 80.0:
-                total += 140.0
+            # محبوبیت فقط برای شکستن تساوی بین نسخه‌های مشابه؛ هرگز نباید از تطابق عنوان جلو بزند
+            pop_bonus = math.log10(max(1, pop)) * 2.2 if pop > 0 else 0.0
+            total = (t_score * 2.2) + (a_score * 1.0) + pop_bonus
+            if a_score >= 75.0 and t_score >= 85.0:
+                total += 180.0
+            elif a_score >= 75.0 and t_score >= 68.0:
+                total += 85.0
             if is_famous_ir:
-                total += 40.0
+                total += 30.0
         else:
+            pop_bonus = math.log10(max(1, pop)) * 5.0 if pop > 0 else 0.0
             comb_score = _phonetic_match_score(raw_q, f"{tr['artist']} {tr['title']}")
-            total = max(t_score * 1.35, comb_score) + pop_bonus
+            total = max(t_score * 1.65, comb_score * 1.15) + pop_bonus
             if is_famous_ir:
-                total += 85.0 if t_score >= 70.0 else 45.0
+                total += 85.0 if t_score >= 72.0 else 40.0
             if tr.get("source") == "shazam_web":
-                total += 12.0
+                total += 10.0
 
-        meta_str = f"{tr['title']} {tr['artist']}"
-        if _KNOCKOFF_RE.search(meta_str):
-            total -= 55.0
-        if "remix" in tr["title"].lower():
-            total -= 18.0
-        dur = int(tr.get("duration") or 0)
-        if dur > 540 or (0 < dur < 45):
-            total -= 45.0
+        total += _apply_common_penalties(tr)
+        scored.append((total, -idx, tr))
 
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [x[2] for x in scored]
+
+
+def _rank_latin_results(tracks: List[Dict[str, Any]], raw_query: str) -> List[Dict[str, Any]]:
+    """رتبه‌بندی هوشمند برای جستجوهای انگلیسی و فینگلیش (مثل havaye to farzad farokh)."""
+    q_dedup = _dedup_latin(raw_query)
+    if not q_dedup:
+        return tracks
+    q_tokens = [tok for tok in q_dedup.split() if len(tok) >= 2]
+
+    scored: List[Tuple[float, int, Dict[str, Any]]] = []
+    for idx, tr in enumerate(tracks):
+        a_dedup = _dedup_latin(tr["artist"])
+        t_dedup = _dedup_latin(tr["title"])
+        t_score = _phonetic_match_score(q_dedup, t_dedup)
+        a_score = _phonetic_match_score(q_dedup, a_dedup)
+        comb_score = _phonetic_match_score(q_dedup, f"{a_dedup} {t_dedup}")
+        rev_comb_score = _phonetic_match_score(q_dedup, f"{t_dedup} {a_dedup}")
+
+        # محاسبه پوشش توکن‌های کوئری در عنوان و خواننده
+        t_hits = sum(1 for tok in q_tokens if tok in t_dedup)
+        a_hits = sum(1 for tok in q_tokens if tok in a_dedup)
+        both_hits = sum(1 for tok in q_tokens if (tok in t_dedup or tok in a_dedup))
+        cov_ratio = (both_hits / len(q_tokens)) if q_tokens else 0.0
+
+        pop = int(tr.get("popularity") or 0)
+        is_artist_only = a_score >= 90.0 and t_hits == 0
+        pop_bonus = (
+            (math.log10(max(1, pop)) * 7.0 if is_artist_only else math.log10(max(1, pop)) * 2.5)
+            if pop > 0
+            else 0.0
+        )
+
+        total = max(t_score * 1.4, a_score * 1.2, comb_score * 1.35, rev_comb_score * 1.35)
+        total += cov_ratio * 110.0 + pop_bonus
+
+        if t_hits > 0 and a_hits > 0:
+            total += 120.0
+        if is_artist_only and tr.get("source") == "deezer_top":
+            total += 12.0
+
+        total += _apply_common_penalties(tr)
         scored.append((total, -idx, tr))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -1201,11 +1399,14 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
 
         if artist_en and title_fg:
             tasks.append(_fetch_deezer_search(f"{artist_en} {title_fg[0]}", limit=25))
+            tasks.append(_fetch_deezer_search(title_fg[0], limit=25))
             tasks.append(_fetch_itunes_search(f"{artist_en} {title_fg[0]}", limit=25))
             tasks.append(_fetch_deezer_artist_top(artist_en, limit=90))
             tasks.append(_fetch_itunes_search(artist_en, limit=75))
             tasks.append(_fetch_shazam_web_search(f"{artist_en} {title_fg[0]}"))
             tasks.append(_fetch_itunes_search(q_clean, limit=20))
+            if len(title_fg) > 1 and title_fg[1] != title_fg[0]:
+                tasks.append(_fetch_deezer_search(f"{artist_en} {title_fg[1]}", limit=15))
         elif artist_en:
             tasks.append(_fetch_deezer_artist_top(artist_en, limit=80))
             tasks.append(_fetch_itunes_search(artist_en, limit=60))
@@ -1220,7 +1421,7 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
     else:
         tasks.append(_fetch_deezer_artist_top(q_clean, limit=60))
         tasks.append(_fetch_itunes_search(q_clean, limit=40))
-        tasks.append(_fetch_deezer_search(q_clean, limit=30))
+        tasks.append(_fetch_deezer_search(q_clean, limit=35))
 
     task_objs = [asyncio.create_task(coro) for coro in tasks]
     done, pending = await asyncio.wait(task_objs, timeout=3.5)
@@ -1239,16 +1440,28 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
         if isinstance(batch, list):
             merged_raw.extend(batch)
 
-    by_hash: Dict[str, Dict[str, Any]] = {}
-    ordered_hashes: List[str] = []
+    # ادغام هوشمند نتایج تکراری (حتی با اختلاف املای Farokh/Farrokh) و حفظ بهترین متادیتا
+    by_dedup: Dict[str, Dict[str, Any]] = {}
+    ordered_keys: List[str] = []
     for tr in merged_raw:
         th = compute_track_hash(tr["artist"], tr["title"])
         entry = {**tr, "track_hash": th}
-        if th not in by_hash:
-            by_hash[th] = entry
-            ordered_hashes.append(th)
+        d_art = _dedup_key_part(tr["artist"])
+        d_tit = _dedup_key_part(tr["title"])
+        d_key = f"{d_art}||{d_tit}" if (d_art and d_tit) else th
+
+        if d_key not in by_dedup:
+            by_dedup[d_key] = entry
+            ordered_keys.append(d_key)
         else:
-            prev = by_hash[th]
+            prev = by_dedup[d_key]
+            # اگر نسخه جدید لینک پیش‌نمایش مستقیم MP3 دارد و قبلی ندارد، یا محبوبیتش بالاتر است، اطلاعات تکمیلی را ادغام کن
+            if (not prev.get("preview_mp3")) and entry.get("preview_mp3"):
+                prev["preview_mp3"] = entry["preview_mp3"]
+                if prev.get("source") == "itunes":
+                    prev["source"] = entry["source"]
+            if (not prev.get("preview_m4a")) and entry.get("preview_m4a"):
+                prev["preview_m4a"] = entry["preview_m4a"]
             if (not prev.get("duration")) and entry.get("duration"):
                 prev["duration"] = entry["duration"]
             if int(entry.get("popularity") or 0) > int(prev.get("popularity") or 0):
@@ -1256,14 +1469,13 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
             if (not prev.get("thumb_url")) and entry.get("thumb_url"):
                 prev["thumb_url"] = entry["thumb_url"]
                 prev["cover_url"] = entry["cover_url"]
-            if (not prev.get("preview_mp3")) and entry.get("preview_mp3"):
-                prev["preview_mp3"] = entry["preview_mp3"]
-            if (not prev.get("preview_m4a")) and entry.get("preview_m4a"):
-                prev["preview_m4a"] = entry["preview_m4a"]
 
-    unique = [by_hash[h] for h in ordered_hashes]
-    if parsed["has_persian"] and unique:
-        unique = _rank_persian_results(unique, parsed)
+    unique = [by_dedup[k] for k in ordered_keys]
+    if unique:
+        if parsed["has_persian"]:
+            unique = _rank_persian_results(unique, parsed)
+        else:
+            unique = _rank_latin_results(unique, q_clean)
 
     unique = unique[:50]
     for tr in unique:
