@@ -1,10 +1,10 @@
 """
-ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه ارتقایافته):
+ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه نهایی با پیش‌نمایش واقعی ۳۰ ثانیه‌ای):
+- پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای (مستقیم MP3 از Deezer با ۰ بایت ترافیک + تبدیل آنی M4A از iTunes/Shazam)
 - حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
 - موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تبدیل آوایی دقیق + فامیلی‌های خوانندگان مطرح ایرانی)
 - رتبه‌بندی هوشمند با امتیاز ویژه خوانندگان محبوب ایرانی + شاخص محبوبیت Deezer (rank) + جریمه نسخه‌های AI/تقلبی
-- ارسال مستقیم فایل صوتی در تمام پی‌وی‌ها و گروه‌ها (حتی آهنگ‌های دانلودنشده از طریق Placeholder + editMessageMedia)
-- نمایش یکدست و تمیز: کاور مربعی برای همه نتایج در چت خود ربات، و لیست صوتی استاندارد در پی‌وی‌ها و گروه‌ها
+- ارسال مستقیم فایل صوتی در تمام پی‌وی‌ها و گروه‌ها (آهنگ‌های کش‌شده آنی با CachedAudio + جدیدها با editMessageMedia)
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ _QUERY_CACHE: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict
 # کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash و track_hash[:16] -> track_dict)
 _TRACK_META_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
 
-_QUERY_CACHE_TTL = 900.0        # ۱۵ دقیقه
+_QUERY_CACHE_TTL = 600.0        # ۱۰ دقیقه (برای جلوگیری از انقضای لینک پیش‌نمایش Deezer)
 _TRACK_META_TTL = 7200.0        # ۲ ساعت
 _MAX_QUERY_CACHE = 300
 _MAX_TRACK_META = 5000
@@ -156,6 +156,8 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "ایوان": "Evan Band",
     "پازل بند": "Puzzle Band",
     "مسیح و آرش": "Masih & Arash AP",
+    "مسیح و ارش": "Masih & Arash AP",
+    "آرش و مسیح": "Masih & Arash AP",
     "مسیح": "Masih",
     "آرش ای پی": "Arash AP",
     "آرش": "Arash",
@@ -170,6 +172,7 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "سینا شعبانخانی": "Sina Shabankhani",
     "شعبانخانی": "Sina Shabankhani",
     "سینا درخشنده": "Sina Derakhshande",
+    "سینا پارسیان": "Sina Parsian",
     "مسعود صادقلو": "Masoud Sadeghloo",
     "صادقلو": "Masoud Sadeghloo",
     "بنیامین بهادری": "Benyamin Bahadori",
@@ -250,6 +253,7 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "حمید عسکری": "Hamid Askari",
     "عسکری": "Hamid Askari",
     "میثم ابراهیمی": "Meisam Ebrahimi",
+    "میثم": "Meisam Ebrahimi",
     "علی عبدالمالکی": "Ali Abdolmaleki",
     "عبدالمالکی": "Ali Abdolmaleki",
     "شهاب مظفری": "Shahab Mozaffari",
@@ -280,13 +284,8 @@ _FA_ARTISTS_MAP: Dict[str, str] = {
     "حجت": "Hojat Ashrafzadeh",
     "محسن نامجو": "Mohsen Namjoo",
     "نامجو": "Mohsen Namjoo",
-    "آرش و مسیح": "Masih & Arash AP",
-    "سینا پارسیان": "Sina Parsian",
-    "میثم": "Meisam Ebrahimi",
     "علی زندوکیلی": "Ali Zand Vakili",
     "زندوکیلی": "Ali Zand Vakili",
-    "همایون شجریان": "Homayoun Shajarian",
-    "مسیح و ارش": "Masih & Arash AP",
 }
 
 _FA_ARTISTS_SORTED: List[Tuple[str, str]] = sorted(
@@ -299,7 +298,9 @@ for _en_val in _FA_ARTISTS_MAP.values():
     _low = _en_val.lower().strip()
     _KNOWN_IR_ARTISTS_NORM.add(_low)
     for _tok in _low.split():
-        if len(_tok) >= 5 and _tok not in ("mohsen", "mehdi", "alireza", "amir", "hamid", "farzad", "behnam", "arash"):
+        if len(_tok) >= 5 and _tok not in (
+            "mohsen", "mehdi", "alireza", "amir", "hamid", "farzad", "behnam", "arash"
+        ):
             _KNOWN_IR_ARTISTS_NORM.add(_tok)
 _KNOWN_IR_ARTISTS_NORM.update(
     {
@@ -310,7 +311,7 @@ _KNOWN_IR_ARTISTS_NORM.update(
     }
 )
 
-# واژه‌نامه پرتکرارترین کلمات عناوین آهنگ‌های فارسی برای تبدیل فینگلیش ۱۰۰٪ دقیق
+# واژه‌نامه پرتکرارترین کلمات عناوین آهنگ‌های فارسی برای تبدیل فینگلیش دقیق
 _FA_COMMON_WORDS_MAP: Dict[str, Tuple[str, str]] = {
     "بهت": ("behet", "behet"),
     "قول": ("ghol", "ghoul"),
@@ -468,7 +469,10 @@ _FA_SINGLE_CHAR: Dict[str, str] = {
 }
 
 _FA_CONSONANTS = set(_FA_SINGLE_CHAR.keys()) - {"آ", "ا"} | {"ه"}
-_END_CLUSTERS = {"ست", "شت", "فت", "خت", "ند", "رد", "نگ", "شک", "مر", "بر", "تر", "در", "صبر", "عشق", "قلب", "درد", "مرگ", "سنگ", "تلخ"}
+_END_CLUSTERS = {
+    "ست", "شت", "فت", "خت", "ند", "رد", "نگ", "شک", "مر", "بر",
+    "تر", "در", "صبر", "عشق", "قلب", "درد", "مرگ", "سنگ", "تلخ",
+}
 
 
 def _fa_word_to_finglish_variants(word: str) -> List[str]:
@@ -571,7 +575,6 @@ def _fa_word_to_finglish_variants(word: str) -> List[str]:
         out1.append(mapped)
         out2.append(mapped)
 
-        # مصوت‌گذاری بین دو هم‌خوان متوالی (مثل بهت ← behet، میدم ← midam، سکوت ← sokoot)
         if ch in _FA_CONSONANTS and nxt in _FA_CONSONANTS:
             is_final_cluster = (i == n - 2) and (w[i : i + 2] in _END_CLUSTERS)
             is_final_eh = (i == n - 2) and (nxt == "ه")
@@ -932,7 +935,7 @@ def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
 
 
 # =========================================================
-# ۴. استعلام موازی و سریع از Deezer + iTunes + Shazam Web (همراه با rank محبوبیت)
+# ۴. استعلام موازی و سریع از Deezer + iTunes + Shazam Web (همراه با پیش‌نمایش و rank)
 # =========================================================
 
 async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str, Any]]:
@@ -982,6 +985,8 @@ async def _fetch_deezer_artist_top(query: str, limit: int = 80) -> List[Dict[str
                         "popularity": pop,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
+                        "preview_mp3": _valid_http_url(str(item.get("preview") or "")),
+                        "preview_m4a": "",
                         "source": "deezer_top",
                     }
                 )
@@ -1019,6 +1024,8 @@ async def _fetch_deezer_search(query: str, limit: int = 35) -> List[Dict[str, An
                         "popularity": pop,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
+                        "preview_mp3": _valid_http_url(str(item.get("preview") or "")),
+                        "preview_m4a": "",
                         "source": "deezer_search",
                     }
                 )
@@ -1054,6 +1061,8 @@ async def _fetch_itunes_search(query: str, limit: int = 45) -> List[Dict[str, An
                         "popularity": 0,
                         "thumb_url": thumb,
                         "cover_url": cover_hq,
+                        "preview_mp3": "",
+                        "preview_m4a": _valid_http_url(str(item.get("previewUrl") or "")),
                         "source": "itunes",
                     }
                 )
@@ -1083,6 +1092,11 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
             artist = str(tr.get("subtitle") or "").strip()
             imgs = tr.get("images") or {}
             cover = _valid_http_url(str(imgs.get("coverart") or imgs.get("background") or ""))
+            shz_prev = ""
+            for act in ((tr.get("hub") or {}).get("actions") or []):
+                if act.get("type") == "uri" and str(act.get("uri") or "").startswith("http"):
+                    shz_prev = _valid_http_url(str(act.get("uri")))
+                    break
             if title and artist:
                 tracks.append(
                     {
@@ -1092,6 +1106,8 @@ async def _fetch_shazam_web_search(query: str) -> List[Dict[str, Any]]:
                         "popularity": 0,
                         "thumb_url": cover,
                         "cover_url": cover,
+                        "preview_mp3": "",
+                        "preview_m4a": shz_prev,
                         "source": "shazam_web",
                     }
                 )
@@ -1146,12 +1162,10 @@ def _rank_persian_results(
             comb_score = _phonetic_match_score(raw_q, f"{tr['artist']} {tr['title']}")
             total = max(t_score * 1.35, comb_score) + pop_bonus
             if is_famous_ir:
-                # جهش جدی برای آهنگ‌های خوانندگان مطرح ایرانی وقتی کاربر فقط اسم فارسی آهنگ را می‌زند
                 total += 85.0 if t_score >= 70.0 else 45.0
             if tr.get("source") == "shazam_web":
                 total += 12.0
 
-        # جریمه نسخه‌های تقلبی، هوش مصنوعی، ریمیکس و مدت‌زمان غیرمعمول
         meta_str = f"{tr['title']} {tr['artist']}"
         if _KNOCKOFF_RE.search(meta_str):
             total -= 55.0
@@ -1197,7 +1211,6 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
             tasks.append(_fetch_itunes_search(artist_en, limit=60))
             tasks.append(_fetch_deezer_search(artist_en, limit=30))
         else:
-            # عنوان فارسی بدون نام خواننده (مثلاً «عبور» یا «بهت قول میدم»)
             tasks.append(_fetch_itunes_search(q_clean, limit=25))
             tasks.append(_fetch_shazam_web_search(q_clean))
             for fg in full_fg[:2]:
@@ -1243,6 +1256,10 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
             if (not prev.get("thumb_url")) and entry.get("thumb_url"):
                 prev["thumb_url"] = entry["thumb_url"]
                 prev["cover_url"] = entry["cover_url"]
+            if (not prev.get("preview_mp3")) and entry.get("preview_mp3"):
+                prev["preview_mp3"] = entry["preview_mp3"]
+            if (not prev.get("preview_m4a")) and entry.get("preview_m4a"):
+                prev["preview_m4a"] = entry["preview_m4a"]
 
     unique = [by_hash[h] for h in ordered_hashes]
     if parsed["has_persian"] and unique:
@@ -1309,7 +1326,7 @@ async def build_inline_query_results(
     next_offset = str(offset + _PAGE_SIZE) if (offset + _PAGE_SIZE) < len(all_tracks) else ""
     in_bot_chat = (chat_type == "sender")
 
-    # در پی‌وی‌های دیگر و گروه‌ها، همه نتایج به‌صورت یکدست از نوع audio برمی‌گردند تا مستقیم فایل صوتی ارسال شود
+    # در پی‌وی‌های دیگر و گروه‌ها، همه نتایج به‌صورت یکدست از نوع audio برمی‌گردند
     cached_fids: Dict[str, str] = {}
     if not in_bot_chat and page:
         checks = await asyncio.gather(
@@ -1332,7 +1349,7 @@ async def build_inline_query_results(
         btn_artist = clean_artist_for_button(artist)
         thumb = _valid_http_url(str(tr.get("thumb_url") or ""))
 
-        # حالت ۱: داخل چت خود ربات -> همه نتایج article با کاور مربعی (حتی آهنگ‌های کش‌شده)
+        # حالت ۱: داخل چت خود ربات -> article با کاور مربعی
         if in_bot_chat:
             article: Dict[str, Any] = {
                 "type": "article",
@@ -1370,27 +1387,43 @@ async def build_inline_query_results(
             results.append(item_audio)
             continue
 
-        # حالت ۳: در پی‌وی دیگران یا گروه و فایل هنوز دانلود نشده -> ارسال صوت موقت و تبدیل آنی به MP3 واقعی با editMessageMedia
-        if base_url:
+        # حالت ۳: در پی‌وی دیگران یا گروه و فایل هنوز دانلود نشده -> پیش‌نمایش واقعی ۳۰ ثانیه‌ای + تبدیل آنی به نسخه کامل
+        prev_mp3 = _valid_http_url(str(tr.get("preview_mp3") or ""))
+        prev_m4a = _valid_http_url(str(tr.get("preview_m4a") or ""))
+
+        if prev_mp3:
+            audio_src = prev_mp3
+            prev_dur = 30
+        elif prev_m4a and base_url:
+            audio_src = f"{base_url}/inline/preview.mp3?t={th_short}"
+            prev_dur = 30
+        elif base_url:
+            audio_src = f"{base_url}/inline/loading.mp3"
+            prev_dur = dur_sec
+        else:
+            audio_src = ""
+            prev_dur = 0
+
+        if audio_src:
             item_pending: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"au_{th_short}_{offset + idx}",
-                "audio_url": f"{base_url}/inline/loading.mp3?t={th_short}",
+                "audio_url": audio_src,
                 "title": title[:80],
                 "performer": artist[:80],
-                "caption": f"⏳ در حال آماده‌سازی «{title[:60]}»...",
+                "caption": f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»...",
                 "reply_markup": {
                     "inline_keyboard": [
-                        [{"text": "⏳ در حال دریافت فایل صوتی...", "callback_data": "noop"}]
+                        [{"text": "⏳ در حال دریافت نسخه کامل...", "callback_data": "noop"}]
                     ]
                 },
             }
-            if dur_sec > 0:
-                item_pending["audio_duration"] = dur_sec
+            if prev_dur > 0:
+                item_pending["audio_duration"] = prev_dur
             results.append(item_pending)
             continue
 
-        # حالت پشتیبان فقط اگر PUBLIC_BASE_URL تنظیم نشده باشد
+        # حالت پشتیبان فقط اگر PUBLIC_BASE_URL و لینک پیش‌نمایش هر دو خالی باشند
         fallback_art: Dict[str, Any] = {
             "type": "article",
             "id": f"dl_{th_short}_{offset + idx}",
