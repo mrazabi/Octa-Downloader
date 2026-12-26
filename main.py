@@ -3,6 +3,7 @@
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot) با پشتیبانی کامل از inline_query و chosen_inline_result
 - لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + پیش‌واکشی خودکار موزیک + Fallback بومی مسابقه‌ای
 - جستجوی Inline هوشمند فارسی ← فینگلیش + پیش‌نمایش واقعی ۳۰ ثانیه‌ای (/inline/preview.mp3) + ارسال مستقیم MP3 در پی‌وی‌ها و گروه‌ها
+- کنترل مدت‌زمان دقیق (expected_duration) در بازیابی کش و دانلود موزیک + دستور ادمین /clearmusic
 - ضمیمه خودکار کاور آلبوم (thumbnail) در آپلود فایل‌های MP3
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
 - دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
@@ -209,6 +210,16 @@ def _format_duration_clock(sec: int) -> str:
     if h > 0:
         return f"{h}:{m:02d}:{r:02d}"
     return f"{m:02d}:{r:02d}"
+
+
+def _is_track_duration_valid(actual_dur: int, expected_dur: int) -> bool:
+    """بررسی تطابق منطقی مدت‌زمان فایل کش‌شده با مدت‌زمان رسمی آهنگ (برای رد نسخه‌های اشتباه قدیمی)."""
+    a = max(0, int(actual_dur or 0))
+    e = max(0, int(expected_dur or 0))
+    if a <= 0 or e <= 0:
+        return True
+    tol = max(25, int(e * 0.22))
+    return abs(a - e) <= tol
 
 
 def _brand_footer(
@@ -2717,7 +2728,7 @@ async def _handle_user_social_link(
 
 
 # =========================================================
-# ۸. دستورات ادمین (/panel، /debug، /broadcast)، Inline، ChosenInlineResult، پیام‌ها و دکمه‌ها
+# ۸. دستورات ادمین (/panel، /debug، /clearmusic، /broadcast)، Inline، ChosenInlineResult و دکمه‌ها
 # =========================================================
 
 def _extract_hash_from_reply_markup(reply_msg: Dict[str, Any]) -> str:
@@ -2962,6 +2973,73 @@ async def _handle_admin_command(
             f"🧹 تمام کش‌های لینک (480p / 720p / 1080p / MP3) پاک شد.\n"
             f"🔗 <code>{html.escape(canonical)}</code>\n"
             f"🆔 Hash: <code>{h}</code>\n"
+            f"🗑 کلیدهای حذف‌شده: <code>{deleted}</code>",
+            reply_to_id=message_id,
+            parse_mode="HTML",
+        )
+        return True
+
+    if cmd == "/clearmusic":
+        artist_arg = ""
+        title_arg = ""
+        if reply_msg and isinstance(reply_msg.get("audio"), dict):
+            aud = reply_msg["audio"]
+            artist_arg = str(aud.get("performer") or "").strip()
+            title_arg = str(aud.get("title") or "").strip()
+        if arg:
+            if " — " in arg:
+                artist_arg, title_arg = [x.strip() for x in arg.split(" — ", 1)]
+            elif " - " in arg:
+                artist_arg, title_arg = [x.strip() for x in arg.split(" - ", 1)]
+            elif "-" in arg:
+                artist_arg, title_arg = [x.strip() for x in arg.split("-", 1)]
+            else:
+                title_arg = arg.strip()
+
+        if not artist_arg and not title_arg:
+            await _tg_send_text(
+                chat_id,
+                "فرمت صحیح (یا ریپلای روی فایل صوتی اشتباه):\n"
+                "<code>/clearmusic Meysam Ebrahimi - Hala Hala</code>",
+                reply_to_id=message_id,
+                parse_mode="HTML",
+            )
+            return True
+
+        hashes_to_clear: Set[str] = set()
+        hashes_to_clear.add(compute_track_hash(artist_arg, title_arg))
+        if artist_arg and title_arg:
+            hashes_to_clear.add(compute_track_hash(title_arg, artist_arg))
+            hashes_to_clear.add(compute_track_hash("", f"{artist_arg} {title_arg}"))
+
+        keys_to_del: Set[str] = set()
+        for h in hashes_to_clear:
+            if not h:
+                continue
+            arch = await redis_pool.lookup_music_archive(track_hash=h)
+            if isinstance(arch, dict) and arch.get("shazam_key"):
+                keys_to_del.add(f"octa:m_arch:shz:{str(arch['shazam_key']).strip()}")
+            keys_to_del.add(f"octa:m_arch:txt:{h}")
+            keys_to_del.add(f"octa:music_fid:dl:{h}")
+            keys_to_del.add(f"octa:music_fid:main:{h}")
+            keys_to_del.add(f"octa:music:dl:{h}")
+            keys_to_del.add(f"octa:music:main:{h}")
+
+        deleted = 0
+        for k in keys_to_del:
+            try:
+                if await redis_pool.delete_key(k):
+                    deleted += 1
+            except Exception:
+                pass
+
+        label_disp = f"{artist_arg} - {title_arg}".strip(" -")
+        primary_h = compute_track_hash(artist_arg, title_arg)
+        await _tg_send_text(
+            chat_id,
+            f"🧹 کش و ایندکس آرشیو موزیک پاک شد.\n"
+            f"🎵 <b>{html.escape(label_disp)}</b>\n"
+            f"🆔 Hash: <code>{html.escape(primary_h)}</code>\n"
             f"🗑 کلیدهای حذف‌شده: <code>{deleted}</code>",
             reply_to_id=message_id,
             parse_mode="HTML",
@@ -3327,8 +3405,9 @@ async def _handle_inline_track_download(
     artist: str,
     title: str,
     cover_url: str = "",
+    expected_duration: int = 0,
 ) -> None:
-    """دانلود و ارسال آنی آهنگ انتخاب‌شده از پنجره Inline داخل چت ربات (همراه با کاور آلبوم)."""
+    """دانلود و ارسال آنی آهنگ انتخاب‌شده از پنجره Inline داخل چت ربات (همراه با کاور آلبوم و کنترل مدت‌زمان)."""
     is_adm = _is_admin(user_id)
     if not is_adm:
         allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
@@ -3344,10 +3423,16 @@ async def _handle_inline_track_download(
     th = compute_track_hash(artist, title)
     artist_kb = _build_music_artist_keyboard(artist)
     caption_audio = _brand_footer()
+    exp_dur = max(0, int(expected_duration or 0))
 
-    # ۱) بررسی آنی آرشیو دائمی (۰ بایت مصرف Railway و زیر ۲۰۰ms)
+    # ۱) بررسی آنی آرشیو دائمی (با کنترل تطابق مدت‌زمان)
     arch = await redis_pool.lookup_music_archive(track_hash=th)
-    if arch and arch.get("channel_id") and arch.get("message_id"):
+    if (
+        arch
+        and arch.get("channel_id")
+        and arch.get("message_id")
+        and _is_track_duration_valid(int(arch.get("duration") or 0), exp_dur)
+    ):
         ok_ar, _, _ = await _deliver_from_bridge(
             chat_id=chat_id,
             bridge_items=[
@@ -3361,9 +3446,13 @@ async def _handle_inline_track_download(
             _spawn_bg(redis_pool.bump_stat("cache_hits", 1))
             return
 
-    # ۲) بررسی کش file_id
+    # ۲) بررسی کش file_id (با کنترل تطابق مدت‌زمان)
     cached_m = await redis_pool.get_music_file_cache(th, bot_tag=BOT_TAG)
-    if cached_m and cached_m.get("file_id"):
+    if (
+        cached_m
+        and cached_m.get("file_id")
+        and _is_track_duration_valid(int(cached_m.get("duration") or 0), exp_dur)
+    ):
         ok_c, _, _, _ = await _send_single_by_ref(
             chat_id=chat_id,
             media_type="audio",
@@ -3397,6 +3486,8 @@ async def _handle_inline_track_download(
             cover_url=cover_url,
             bot_tag=BOT_TAG,
             brand_tag=BOT_USERNAME,
+            bypass_cache=True,
+            expected_duration=exp_dur,
         )
         if not music_res.ok:
             if not is_adm:
@@ -3503,25 +3594,38 @@ async def _process_chosen_inline_result(cir: Dict[str, Any]) -> None:
     artist = str(meta.get("artist") or "").strip()
     title = str(meta.get("title") or "").strip()
     cover_url = str(meta.get("cover_url") or meta.get("thumb_url") or "").strip()
+    exp_dur = max(0, int(meta.get("duration") or 0))
     th = str(meta.get("track_hash") or compute_track_hash(artist, title))
     artist_kb = _build_music_artist_keyboard(artist) or {"inline_keyboard": []}
     is_adm = _is_admin(user_id)
 
     dl_fid = ""
+    from_cache = False
 
-    # ۱) بررسی کش file_id
+    # ۱) بررسی کش file_id (با کنترل مدت‌زمان)
     cached_m = await redis_pool.get_music_file_cache(th, bot_tag=BOT_TAG)
-    if cached_m and cached_m.get("file_id"):
+    if (
+        cached_m
+        and cached_m.get("file_id")
+        and _is_track_duration_valid(int(cached_m.get("duration") or 0), exp_dur)
+    ):
         dl_fid = str(cached_m["file_id"])
+        from_cache = True
 
-    # ۲) بررسی آرشیو دائمی و استخراج فوری file_id بدون دانلود روی سرور
+    # ۲) بررسی آرشیو دائمی و استخراج فوری file_id بدون دانلود روی سرور (با کنترل مدت‌زمان)
     if not dl_fid:
         arch = await redis_pool.lookup_music_archive(track_hash=th)
-        if arch and arch.get("channel_id") and arch.get("message_id"):
+        if (
+            arch
+            and arch.get("channel_id")
+            and arch.get("message_id")
+            and _is_track_duration_valid(int(arch.get("duration") or 0), exp_dur)
+        ):
             dl_fid = await _resolve_dl_audio_file_id_from_archive(
                 int(arch["channel_id"]), int(arch["message_id"])
             )
             if dl_fid:
+                from_cache = True
                 _spawn_bg(
                     redis_pool.save_music_file_cache(
                         th,
@@ -3529,14 +3633,14 @@ async def _process_chosen_inline_result(cir: Dict[str, Any]) -> None:
                             "file_id": dl_fid,
                             "artist": artist,
                             "title": title,
-                            "duration": int(arch.get("duration") or meta.get("duration") or 0),
+                            "duration": int(arch.get("duration") or exp_dur),
                             "cover_url": cover_url,
                         },
                         bot_tag=BOT_TAG,
                     )
                 )
 
-    # ۳) دانلود تازه با music_engine + آپلود با کاور به کانال آرشیو و دریافت file_id
+    # ۳) دانلود تازه با music_engine (با کنترل مدت‌زمان و عنوان) + آپلود با کاور به کانال آرشیو
     if not dl_fid:
         if user_id and not is_adm:
             allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
@@ -3558,6 +3662,8 @@ async def _process_chosen_inline_result(cir: Dict[str, Any]) -> None:
             cover_url=cover_url,
             bot_tag=BOT_TAG,
             brand_tag=BOT_USERNAME,
+            bypass_cache=True,
+            expected_duration=exp_dur,
         )
         if music_res.ok:
             if not music_res.cover_url and cover_url:
@@ -3600,7 +3706,7 @@ async def _process_chosen_inline_result(cir: Dict[str, Any]) -> None:
         timeout=30.0,
     )
     if edit_res.get("ok"):
-        _spawn_bg(redis_pool.bump_stat("downloads", 1))
+        _spawn_bg(redis_pool.bump_stat("cache_hits" if from_cache else "downloads", 1))
     else:
         log.warning(
             "editMessageMedia failed for inline %s (%s - %s): %s",
@@ -3700,6 +3806,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
                         artist=meta_tr["artist"],
                         title=meta_tr["title"],
                         cover_url=meta_tr.get("cover_url") or meta_tr.get("thumb_url") or "",
+                        expected_duration=int(meta_tr.get("duration") or 0),
                     )
                     return
 
@@ -3748,6 +3855,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
                 artist=cached_meta.get("artist") or tr_artist,
                 title=cached_meta.get("title") or tr_title,
                 cover_url=cached_meta.get("cover_url") or cached_meta.get("thumb_url") or "",
+                expected_duration=int(cached_meta.get("duration") or 0),
             )
             return
 
@@ -3823,6 +3931,7 @@ class WorkerMusicSearchRequest(BaseModel):
     lyrics_query: str = ""
     cover_url: str = ""
     shazam_key: str = ""
+    expected_duration: int = 0
     bot_tag: str = "main"
     brand_tag: str = MAIN_BOT_USERNAME
 
@@ -4948,6 +5057,7 @@ async def worker_music_search(
         lyrics_query=req.lyrics_query,
         cover_url=req.cover_url,
         shazam_key=req.shazam_key,
+        expected_duration=req.expected_duration,
         bot_tag=req.bot_tag,
         brand_tag=req.brand_tag,
     )
