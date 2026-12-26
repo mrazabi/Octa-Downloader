@@ -1,9 +1,9 @@
 """
-موتور پرسرعت جستجو، دانلود چندلایه، تگ‌گذاری ID3 و اتصال به آرشیو دائمی دوکلیدی موزیک:
+موتور پرسرعت جستجو، دانلود چندلایه، اعتبارسنجی دقیق عنوان/مدت‌زمان و اتصال به آرشیو دائمی دوکلیدی موزیک:
 - لایه ۰: بررسی فوری آرشیو دائمی دوکلیدی (Shazam Key + Artist|Title) و کش file_id در Redis
-- لایه ۱: اسکرپ موازی (Parallel) سایت‌های معتبر موزیک فارسی از طریق Serper با چرخش کلید و Cooldown
-- لایه ۲: جستجوی فوق‌سریع SoundCloud با yt-dlp (حالت extract_flat)
-- لایه ۳: پشتیبان YouTube Audio با yt-dlp (حالت extract_flat + کوکی)
+- اعتبارسنجی سخت‌گیرانه کلمه‌به‌کلمه (فارسی ↔ فینگلیش) برای جلوگیری از دانلود آهنگ اشتباه یا نسخه آکوستیک/کاور
+- کنترل دقیق مدت‌زمان (expected_duration) بر اساس متادیتای رسمی Deezer/iTunes پیش و پس از دانلود
+- تشخیص خودکار آهنگ‌های ایرانی (حتی با نام فینگلیش) + اسکرپ موازی سایت‌های فارسی با فیلتر ضد لینک‌های سایدبار
 - پشتیبانی کامل از تلاش مجدد ۳ مرحله‌ای «موزیک اشتباه بود؟» با لیست سیاه (excluded_urls) و دور زدن کش اشتباه
 - تگ‌گذاری تمیز ID3 + درج کاور رسمی بدون تبلیغات سایت‌های منبع
 """
@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import html
 import logging
-import os
 import re
 import shutil
 import tempfile
@@ -62,6 +62,47 @@ _JUNK_TITLE_RE = re.compile(
     r"audio|hd|hq|320|128|mp3|full\s*version|original\s*mix)[\)\]]",
     re.IGNORECASE,
 )
+
+# واژه‌های نشان‌دهنده نسخه غیراصلی (فقط وقتی خود کاربر درخواست نداده باشد رد می‌شوند)
+_UNWANTED_TAG_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("remix", "ریمیکس", "dj mix", "club mix"),
+    ("slowed", "reverb", "sped up", "nightcore", "8d audio", "8d"),
+    ("karaoke", "instrumental", "بیکلام", "بی کلام", "کارائوکه"),
+    ("acoustic", "unplugged", "آکوستیک", "اکوستیک", "آنپلاگد"),
+    ("guitar", "piano", "violin", "گیتار", "پیانو", "ویولن"),
+    ("cover", "کاور", "tribute", "type beat"),
+    ("live", "concert", "اجرای زنده", "کنسرت"),
+    ("mashup", "medley", "پادکست", "میکس", "megamix"),
+    ("demo", "teaser", "preview", "ringtone", "sample", "pishvaz", "دمو", "تیزر", "پیشواز"),
+)
+
+# کلمات بسیار کوتاه یا عمومی که نباید معیار تطبیق عنوان باشند
+_STOP_WORDS: Set[str] = {
+    "the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "by", "ft", "feat",
+    "official", "audio", "video", "music", "song", "track", "mp3", "hq", "hd", "320", "128",
+    "دانلود", "آهنگ", "اهنگ", "موزیک", "جدید", "کامل", "اصلی", "با", "از", "در", "به", "و", "که",
+}
+
+# مجموعه نشانه‌های خوانندگان مطرح ایرانی به لاتین/فینگلیش (برای فعال شدن سایت‌های فارسی)
+_IRANIAN_ARTIST_HINTS: Set[str] = {
+    "yeganeh", "chavoshi", "ebrahimzadeh", "ebrahimi", "lorestani", "shadmehr", "aghili",
+    "ghomayshi", "siavash", "dariush", "moein", "hayedeh", "mahasti", "homeyra", "googoosh",
+    "viguen", "sattar", "martik", "shamaeizadeh", "mortazavi", "mehrad", "foroughi", "aslani",
+    "shajarian", "ghorbani", "homay", "nazeri", "ashrafzadeh", "khosravi", "sirvan", "xaniar",
+    "pashaei", "khajeh", "sadeghi", "farzin", "jahanbakhsh", "yarrahi", "ahmadvand", "jahani",
+    "talischi", "bahram", "afshar", "garsha", "bani", "macan", "hoorosh", "masih", "haamim",
+    "ragheb", "zeynali", "razavi", "sarlak", "shabankhani", "derakhshande", "sadeghloo",
+    "benyamin", "bahadori", "fallahi", "etemadi", "ashvan", "yasini", "shervin", "hajipour",
+    "chaartaar", "pallett", "afagh", "beigi", "sasy", "tohi", "tataloo", "hichkas", "shayea",
+    "pishro", "sorena", "ho3ein", "putak", "sijal", "zedbazi", "wantons", "koorosh", "poobon",
+    "khalse", "leito", "sogand", "gdaal", "hiphopologist", "chvrsi", "dorcci", "fadaei",
+    "najafi", "hiraad", "safavi", "asraei", "yazdani", "golab", "askari", "abdolmaleki",
+    "mozaffari", "farokh", "farrokh", "rostami", "jalili", "zamani", "bayati", "roozegar",
+    "kharatha", "ehaam", "azimi", "rastak", "sefat", "zarei", "namjoo", "vakili", "hajili",
+    "pakzad", "parsian", "mohsen", "meisam", "meysam", "alireza", "behnam", "farzad", "morteza",
+    "ehsan", "babak", "masoud", "majid", "naser", "homayoun", "shahab", "saman", "yousef",
+    "reza", "hamid", "mehdi", "amirabbas", "khashayar", "fereydoun", "faramarz", "bijan",
+}
 
 _PREFERRED_FA_DOMAINS: Tuple[str, ...] = (
     "music-fa.com",
@@ -197,91 +238,341 @@ def _is_excluded(url: str, excluded_urls: Set[str]) -> bool:
 
 
 # =========================================================
-# ۲. تکمیل سریع متادیتا و کاور رسمی (iTunes + Deezer موازی)
+# ۲. موتور تطبیق آوایی فارسی ↔ فینگلیش و اعتبارسنجی کاندیداها
 # =========================================================
 
-async def _fetch_itunes_meta(term: str) -> Optional[Dict[str, Any]]:
+def _word_skeleton(word: str) -> str:
+    """تبدیل یک واژه فارسی یا لاتین/فینگلیش به اسکلت هم‌خوان مشترک (میثم ↔ Meysam ↔ Meisam -> msm)."""
+    w = normalize_persian_text(word or "")
+    if not w:
+        return ""
+    if _PERSIAN_CHAR_RE.search(w):
+        buf: List[str] = []
+        n = len(w)
+        i = 0
+        while i < n:
+            ch = w[i]
+            nxt = w[i + 1] if i + 1 < n else ""
+            nxt2 = w[i + 2] if i + 2 < n else ""
+            if ch == "خ" and nxt == "و" and nxt2 == "ا":
+                buf.append("X")
+                i += 3
+                continue
+            if ch == "و" and nxt == "و":
+                buf.append("v")
+                i += 2
+                continue
+            if ch in ("ا", "آ", "ع", "ء"):
+                i += 1
+                continue
+            if ch == "و":
+                if i == 0:
+                    buf.append("v")
+                i += 1
+                continue
+            if ch == "ی":
+                if i == 0:
+                    buf.append("y")
+                i += 1
+                continue
+            if ch == "ه":
+                if i < n - 1:
+                    buf.append("h")
+                i += 1
+                continue
+            p_map = {
+                "ب": "b", "پ": "p", "ت": "t", "ط": "t",
+                "ث": "s", "س": "s", "ص": "s", "ج": "j",
+                "چ": "C", "ح": "h", "خ": "X", "د": "d",
+                "ذ": "z", "ز": "z", "ض": "z", "ظ": "z",
+                "ر": "r", "ژ": "Z", "ش": "S", "غ": "G",
+                "ق": "G", "ف": "f", "ک": "k", "گ": "g",
+                "ل": "l", "م": "m", "ن": "n",
+            }
+            if ch in p_map:
+                buf.append(p_map[ch])
+            i += 1
+        return re.sub(r"(.)\1+", r"\1", "".join(buf))
+
+    lw = re.sub(r"[^a-z0-9]", "", w.lower())
+    if not lw:
+        return ""
+    lw = lw.replace("kh", "X").replace("gh", "G").replace("sh", "S")
+    lw = lw.replace("ch", "C").replace("zh", "Z").replace("ph", "f")
+    lw = lw.replace("q", "G").replace("w", "v").replace("x", "ks")
+    lw = re.sub(r"c(?=[eiy])", "s", lw).replace("c", "k")
+    lw = re.sub(r"(?<=[aeiou])h$", "", lw)
+    if lw.startswith("y"):
+        lw = "y" + lw[1:].replace("y", "")
+    else:
+        lw = lw.replace("y", "")
+    lw = re.sub(r"[aeiou]", "", lw)
+    return re.sub(r"(.)\1+", r"\1", lw)
+
+
+def _extract_tokens(text: str, drop_stopwords: bool = True) -> List[str]:
+    cleaned = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text or "")
+    norm = normalize_persian_text(cleaned)
+    raw_toks = re.findall(r"[a-z0-9\u0600-\u06ff]+", norm)
+    out: List[str] = []
+    seen: Set[str] = set()
+    for t in raw_toks:
+        if len(t) < 2:
+            continue
+        if drop_stopwords and t in _STOP_WORDS:
+            continue
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _tokens_match_ratio(
+    target_tokens: List[str],
+    cand_tokens: List[str],
+    cand_skeletons: Set[str],
+    cand_full_norm: str,
+) -> float:
+    """محاسبه نسبت تطبیق کلمات هدف (۰.۰ تا ۱.۰) با پشتیبانی از املای فینگلیش و فارسی."""
+    if not target_tokens:
+        return 1.0
+    if not cand_tokens and not cand_full_norm:
+        return 0.0
+
+    cand_set = set(cand_tokens)
+    matched = 0.0
+    for tok in target_tokens:
+        if tok in cand_set:
+            matched += 1.0
+            continue
+        sk = _word_skeleton(tok)
+        if sk and len(sk) >= 2 and sk in cand_skeletons:
+            matched += 0.95
+            continue
+        if len(tok) >= 4 and tok in cand_full_norm:
+            matched += 0.85
+            continue
+        best_sim = 0.0
+        for ct in cand_tokens:
+            if abs(len(ct) - len(tok)) <= 2:
+                sim = difflib.SequenceMatcher(None, tok, ct).ratio()
+                if sim > best_sim:
+                    best_sim = sim
+        if best_sim >= 0.82:
+            matched += 0.85
+    return min(1.0, matched / len(target_tokens))
+
+
+def _has_unwanted_version_tag(candidate_text: str, target_query: str) -> bool:
+    """بررسی وجود برچسب‌های نسخه غیراصلی (آکوستیک، گیتار، ریمیکس، کاور...) وقتی کاربر نخواسته است."""
+    c_low = (candidate_text or "").lower()
+    q_low = (target_query or "").lower()
+    for group in _UNWANTED_TAG_GROUPS:
+        if any(tag in q_low for tag in group):
+            continue
+        for tag in group:
+            if _PERSIAN_CHAR_RE.search(tag):
+                if tag in c_low:
+                    return True
+            else:
+                if re.search(rf"(?<![a-z0-9]){re.escape(tag)}(?![a-z0-9])", c_low):
+                    return True
+    return False
+
+
+def _is_duration_acceptable(actual_dur: int, expected_dur: int) -> bool:
+    if actual_dur <= 0:
+        return True
+    if actual_dur < MIN_DURATION_SEC or actual_dur > MAX_DURATION_SEC:
+        return False
+    if expected_dur > 0:
+        tol = max(25, int(expected_dur * 0.22))
+        if abs(actual_dur - expected_dur) > tol:
+            return False
+    return True
+
+
+def _looks_iranian_track(artist: str, title: str, query_text: str) -> bool:
+    """تشخیص اینکه آهنگ ایرانی است (چه با خط فارسی و چه با نام خواننده فینگلیش)."""
+    if _PERSIAN_CHAR_RE.search(query_text):
+        return True
+    a_toks = _extract_tokens(artist, drop_stopwords=False)
+    for tok in a_toks:
+        if tok in _IRANIAN_ARTIST_HINTS:
+            return True
+    return False
+
+
+def _score_candidate_match(
+    cand_title: str,
+    cand_uploader: str,
+    cand_dur: int,
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    target_query: str,
+    expected_duration: int,
+) -> Tuple[bool, float]:
+    """
+    ارزیابی سخت‌گیرانه یک نتیجه دانلودی (YouTube / SoundCloud):
+    - در صورت عدم تطبیق عنوان آهنگ یا اختلاف غیرعادی مدت‌زمان یا نسخه تقلبی/آکوستیک -> (False, -999)
+    """
+    if not _is_duration_acceptable(cand_dur, expected_duration):
+        return False, -999.0
+
+    combined_raw = f"{cand_title} {cand_uploader}"
+    if _has_unwanted_version_tag(combined_raw, target_query):
+        return False, -999.0
+
+    title_cand_toks = _extract_tokens(cand_title, drop_stopwords=True)
+    title_cand_skels = {_word_skeleton(t) for t in title_cand_toks if _word_skeleton(t)}
+    title_cand_norm = normalize_persian_text(cand_title)
+
+    comb_toks = _extract_tokens(combined_raw, drop_stopwords=True)
+    comb_skels = {_word_skeleton(t) for t in comb_toks if _word_skeleton(t)}
+    comb_norm = normalize_persian_text(combined_raw)
+
+    # شرط اجباری ۱: تطبیق عنوان آهنگ
+    t_ratio = _tokens_match_ratio(title_tokens, title_cand_toks, title_cand_skels, title_cand_norm)
+    if t_ratio < 0.50:
+        t_ratio_comb = _tokens_match_ratio(title_tokens, comb_toks, comb_skels, comb_norm)
+        if t_ratio_comb < 0.65:
+            return False, -999.0
+        t_ratio = t_ratio_comb * 0.85
+
+    # شرط اجباری ۲: تطبیق خواننده (اگر نام خواننده مشخص است)
+    a_ratio = 1.0
+    if artist_tokens:
+        a_ratio = _tokens_match_ratio(artist_tokens, comb_toks, comb_skels, comb_norm)
+        if a_ratio < 0.40:
+            exact_dur = (expected_duration > 0 and cand_dur > 0 and abs(cand_dur - expected_duration) <= 8)
+            if not (t_ratio >= 0.90 and exact_dur):
+                return False, -999.0
+
+    score = (t_ratio * 65.0) + (a_ratio * 35.0)
+
+    if expected_duration > 0 and cand_dur > 0:
+        diff = abs(cand_dur - expected_duration)
+        if diff <= 6:
+            score += 22.0
+        elif diff <= 14:
+            score += 12.0
+        elif diff <= 22:
+            score += 4.0
+    elif 110 <= cand_dur <= 380:
+        score += 5.0
+
+    t_low = cand_title.lower()
+    u_low = cand_uploader.lower()
+    if "topic" in u_low or "official audio" in t_low or "official music" in t_low:
+        score += 12.0
+    elif "official" in t_low:
+        score += 6.0
+
+    return True, score
+
+
+# =========================================================
+# ۳. تکمیل سریع متادیتا، کاور رسمی و مدت‌زمان دقیق (iTunes + Deezer موازی)
+# =========================================================
+
+async def _fetch_itunes_meta(term: str, title_tokens: List[str]) -> Optional[Dict[str, Any]]:
     if not term.strip():
         return None
     try:
-        url = f"https://itunes.apple.com/search?term={quote_plus(term)}&media=music&entity=song&limit=3"
+        url = f"https://itunes.apple.com/search?term={quote_plus(term)}&media=music&entity=song&limit=5"
         resp = await _get_http().get(url, timeout=4.0)
         if resp.status_code != 200:
             return None
         items = resp.json().get("results") or []
-        if not items:
-            return None
-        top = items[0]
-        art = str(top.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
-        return {
-            "artist": _clean_text(str(top.get("artistName") or "")),
-            "title": _clean_text(str(top.get("trackName") or "")),
-            "cover_url": art,
-            "duration": int((top.get("trackTimeMillis") or 0) / 1000),
-        }
+        for top in items:
+            t_name = _clean_text(str(top.get("trackName") or ""))
+            a_name = _clean_text(str(top.get("artistName") or ""))
+            if title_tokens:
+                ct = _extract_tokens(t_name, drop_stopwords=True)
+                cs = {_word_skeleton(x) for x in ct if _word_skeleton(x)}
+                if _tokens_match_ratio(title_tokens, ct, cs, normalize_persian_text(t_name)) < 0.50:
+                    continue
+            art = str(top.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+            return {
+                "artist": a_name,
+                "title": t_name,
+                "cover_url": art,
+                "duration": int((top.get("trackTimeMillis") or 0) / 1000),
+            }
+        return None
     except Exception:
         return None
 
 
-async def _fetch_deezer_meta(term: str) -> Optional[Dict[str, Any]]:
+async def _fetch_deezer_meta(term: str, title_tokens: List[str]) -> Optional[Dict[str, Any]]:
     if not term.strip():
         return None
     try:
-        url = f"https://api.deezer.com/search?q={quote_plus(term)}&limit=3"
+        url = f"https://api.deezer.com/search?q={quote_plus(term)}&limit=5"
         resp = await _get_http().get(url, timeout=4.0)
         if resp.status_code != 200:
             return None
         items = resp.json().get("data") or []
-        if not items:
-            return None
-        top = items[0]
-        album = top.get("album") or {}
-        art = str(album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or "")
-        return {
-            "artist": _clean_text(str((top.get("artist") or {}).get("name") or "")),
-            "title": _clean_text(str(top.get("title") or "")),
-            "cover_url": art,
-            "duration": int(top.get("duration") or 0),
-        }
+        for top in items:
+            t_name = _clean_text(str(top.get("title") or ""))
+            a_name = _clean_text(str((top.get("artist") or {}).get("name") or ""))
+            if title_tokens:
+                ct = _extract_tokens(t_name, drop_stopwords=True)
+                cs = {_word_skeleton(x) for x in ct if _word_skeleton(x)}
+                if _tokens_match_ratio(title_tokens, ct, cs, normalize_persian_text(t_name)) < 0.50:
+                    continue
+            album = top.get("album") or {}
+            art = str(album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium") or "")
+            return {
+                "artist": a_name,
+                "title": t_name,
+                "cover_url": art,
+                "duration": int(top.get("duration") or 0),
+            }
+        return None
     except Exception:
         return None
 
 
 async def _enrich_cover_and_meta(
-    artist: str, title: str, cover_url: str
+    artist: str, title: str, cover_url: str, expected_duration: int = 0
 ) -> Tuple[str, str, str, int]:
-    """دریافت سریع کاور رسمی در صورت نبود کاور (موازی با تایم‌اوت ۴ ثانیه)."""
-    if cover_url and artist and title:
-        return artist, title, cover_url, 0
+    """دریافت سریع کاور و مدت‌زمان دقیق در صورت نبود هر یک (موازی با تایم‌اوت ۴ ثانیه)."""
+    if cover_url and artist and title and expected_duration > 0:
+        return artist, title, cover_url, expected_duration
 
     term = f"{artist} {title}".strip()
     if not term:
-        return artist, title, cover_url, 0
+        return artist, title, cover_url, expected_duration
 
-    res_it, res_dz = await asyncio.gather(
-        _fetch_itunes_meta(term),
-        _fetch_deezer_meta(term),
+    t_tokens = _extract_tokens(title, drop_stopwords=True)
+    res_dz, res_it = await asyncio.gather(
+        _fetch_deezer_meta(term, t_tokens),
+        _fetch_itunes_meta(term, t_tokens),
         return_exceptions=True,
     )
-    picked = None
-    for cand in (res_it, res_dz):
-        if isinstance(cand, dict) and (cand.get("cover_url") or cand.get("title")):
-            picked = cand
-            break
+    picked_cover = cover_url
+    picked_dur = expected_duration
+    picked_artist = artist
+    picked_title = title
 
-    if not picked:
-        return artist, title, cover_url, 0
+    for cand in (res_dz, res_it):
+        if not isinstance(cand, dict):
+            continue
+        if not picked_artist and cand.get("artist"):
+            picked_artist = str(cand["artist"])
+        if not picked_title and cand.get("title"):
+            picked_title = str(cand["title"])
+        if not picked_cover and cand.get("cover_url"):
+            picked_cover = str(cand["cover_url"])
+        if picked_dur <= 0 and int(cand.get("duration") or 0) >= MIN_DURATION_SEC:
+            picked_dur = int(cand["duration"])
 
-    return (
-        artist or str(picked.get("artist") or ""),
-        title or str(picked.get("title") or ""),
-        cover_url or str(picked.get("cover_url") or ""),
-        int(picked.get("duration") or 0),
-    )
+    return picked_artist, picked_title, picked_cover, picked_dur
 
 
 # =========================================================
-# ۳. لایه ۱: جستجوی Serper با چرخش کلید و اسکرپ موازی سایت‌های فارسی
+# ۴. لایه ۱: جستجوی Serper با چرخش کلید + اسکرپ موازی با فیلتر ضد سایدبار
 # =========================================================
 
 def _ordered_serper_keys() -> List[str]:
@@ -299,15 +590,15 @@ def _ordered_serper_keys() -> List[str]:
     ]
 
 
-async def _serper_search(query: str, is_persian: bool) -> List[Dict[str, Any]]:
+async def _serper_search(query: str, is_persian_site: bool) -> List[Dict[str, Any]]:
     keys = _ordered_serper_keys()
     if not keys:
         return []
     payload = {
         "q": query,
         "num": 8,
-        "gl": "ir" if is_persian else "us",
-        "hl": "fa" if is_persian else "en",
+        "gl": "ir" if is_persian_site else "us",
+        "hl": "fa" if is_persian_site else "en",
     }
     client = _get_http()
     for key in keys:
@@ -329,34 +620,96 @@ async def _serper_search(query: str, is_persian: bool) -> List[Dict[str, Any]]:
     return []
 
 
-def _score_page_url(url: str) -> int:
-    low = (url or "").lower()
+def _score_serper_organic_item(
+    item: Dict[str, Any],
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    target_query: str,
+) -> int:
+    url = str(item.get("link") or "")
+    low = url.lower()
     if not low.startswith("http"):
         return -100
     if any(b in low for b in _BLOCKED_SCRAPE_DOMAINS):
         return -100
+
+    page_title = str(item.get("title") or "")
+    combined = f"{page_title} {unquote(url)}"
+    if _has_unwanted_version_tag(combined, target_query):
+        return -100
+
+    p_toks = _extract_tokens(combined, drop_stopwords=True)
+    p_skels = {_word_skeleton(t) for t in p_toks if _word_skeleton(t)}
+    p_norm = normalize_persian_text(combined)
+
+    t_ratio = _tokens_match_ratio(title_tokens, p_toks, p_skels, p_norm)
+    if t_ratio < 0.50:
+        return -100
+
+    a_ratio = (
+        _tokens_match_ratio(artist_tokens, p_toks, p_skels, p_norm)
+        if artist_tokens
+        else 1.0
+    )
+    if artist_tokens and a_ratio < 0.40:
+        return -100
+
+    dom_score = 10
     for idx, dom in enumerate(_PREFERRED_FA_DOMAINS):
         if dom in low:
-            return 60 - idx
-    return 10
+            dom_score = 60 - idx
+            break
+    return int(dom_score + t_ratio * 40 + a_ratio * 20)
 
 
-def _score_mp3_url(url: str, want_remix: bool) -> int:
-    low = unquote(url).lower()
-    if any(bad in low for bad in ("demo", "teaser", "preview", "ringtone", "sample", "30s", "pishvaz")):
+def _score_mp3_url(
+    url: str,
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    target_query: str,
+) -> int:
+    decoded = unquote(url)
+    low = decoded.lower()
+    if _has_unwanted_version_tag(low, target_query):
         return -100
-    if not want_remix and any(r in low for r in ("remix", "ریمیکس", "dj-", "dj_", "live", "concert")):
-        return -45
+
+    # استخراج نام فایل MP3 از انتهای آدرس برای جلوگیری از دانلود آهنگ‌های سایدبار صفحه
+    fname = decoded.rsplit("/", 1)[-1].split("?", 1)[0]
+    fname_clean = re.sub(r"\.mp3$", "", fname, flags=re.IGNORECASE)
+    f_toks = _extract_tokens(fname_clean, drop_stopwords=True)
+    f_skels = {_word_skeleton(t) for t in f_toks if _word_skeleton(t)}
+    f_norm = normalize_persian_text(fname_clean)
+
+    alpha_words = [t for t in f_toks if re.search(r"[a-z\u0600-\u06ff]", t)]
+    t_ratio = _tokens_match_ratio(title_tokens, f_toks, f_skels, f_norm) if alpha_words else 0.0
+    a_ratio = (
+        _tokens_match_ratio(artist_tokens, f_toks, f_skels, f_norm)
+        if (artist_tokens and alpha_words)
+        else 0.0
+    )
+
+    if len(alpha_words) >= 2 and t_ratio < 0.45:
+        return -100
+
     score = 10
+    if t_ratio >= 0.50:
+        score += int(t_ratio * 45)
+    if a_ratio >= 0.45:
+        score += int(a_ratio * 15)
     if "320" in low:
-        score += 20
+        score += 18
     elif "128" in low:
-        score += 14
+        score += 12
     return score
 
 
-async def _scrape_mp3_links_from_page(page_url: str, want_remix: bool) -> List[Tuple[int, str, str]]:
-    """استخراج و امتیازدهی لینک‌های MP3 یک صفحه وب."""
+async def _scrape_mp3_links_from_page(
+    page_url: str,
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    target_query: str,
+) -> List[Tuple[int, str, str]]:
+    """استخراج و امتیازدهی لینک‌های MP3 یک صفحه وب با فیلتر ضد لینک‌های نامرتبط سایدبار."""
     try:
         resp = await _get_http().get(page_url, timeout=6.5)
         if resp.status_code != 200 or not resp.text:
@@ -371,7 +724,7 @@ async def _scrape_mp3_links_from_page(page_url: str, want_remix: bool) -> List[T
             if clean_u in seen:
                 continue
             seen.add(clean_u)
-            sc = _score_mp3_url(clean_u, want_remix)
+            sc = _score_mp3_url(clean_u, artist_tokens, title_tokens, target_query)
             if sc >= 0:
                 scored.append((sc, clean_u, page_url))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -382,25 +735,33 @@ async def _scrape_mp3_links_from_page(page_url: str, want_remix: bool) -> List[T
 
 async def _download_via_serper_parallel(
     query: str,
-    is_persian: bool,
-    want_remix: bool,
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    is_persian_site: bool,
+    expected_duration: int,
     out_path: Path,
     excluded_urls: Set[str],
 ) -> Optional[Tuple[Path, str, str]]:
     """
-    جستجوی Serper + اسکرپ موازی ۳ صفحه اول هم‌زمان و دانلود اولین MP3 سالم غیرتکراری.
+    جستجوی Serper + اسکرپ موازی صفحات منطبق و دانلود اولین MP3 سالم با مدت‌زمان معتبر.
     خروجی: (path, source_label, mp3_url)
     """
     if not SERPER_API_KEYS or not query.strip():
         return None
 
-    search_q = f"دانلود آهنگ {query} mp3" if is_persian else f"download {query} mp3"
-    organic = await _serper_search(search_q, is_persian=is_persian)
+    search_q = f"دانلود آهنگ {query} mp3" if is_persian_site else f"download {query} mp3"
+    organic = await _serper_search(search_q, is_persian_site=is_persian_site)
     if not organic:
         return None
 
     pages = sorted(
-        [(_score_page_url(str(item.get("link") or "")), str(item.get("link") or "")) for item in organic],
+        [
+            (
+                _score_serper_organic_item(item, artist_tokens, title_tokens, query),
+                str(item.get("link") or ""),
+            )
+            for item in organic
+        ],
         key=lambda x: x[0],
         reverse=True,
     )
@@ -408,9 +769,11 @@ async def _download_via_serper_parallel(
     if not top_pages:
         return None
 
-    # اسکرپ موازی همه صفحات برتر هم‌زمان (~۱ ثانیه به‌جای ۴–۸ ثانیه سریال)
     scraped_batches = await asyncio.gather(
-        *(_scrape_mp3_links_from_page(u, want_remix) for u in top_pages),
+        *(
+            _scrape_mp3_links_from_page(u, artist_tokens, title_tokens, query)
+            for u in top_pages
+        ),
         return_exceptions=True,
     )
 
@@ -463,7 +826,6 @@ async def _download_via_serper_parallel(
                     out_path.unlink(missing_ok=True)
                     continue
 
-                # بررسی هدر معتبر MP3 (ID3 یا Frame Sync)
                 if len(head_bytes) < 3 or not (
                     head_bytes[:3] == b"ID3"
                     or (head_bytes[0] == 0xFF and (head_bytes[1] & 0xE0) == 0xE0)
@@ -472,7 +834,11 @@ async def _download_via_serper_parallel(
                     continue
 
                 dur = await _probe_duration(out_path)
-                if dur > 0 and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
+                if not _is_duration_acceptable(dur, expected_duration):
+                    log.debug(
+                        "Rejected Serper MP3 due to duration mismatch (actual=%ds, expected=%ds): %s",
+                        dur, expected_duration, mp3_url[:65],
+                    )
                     out_path.unlink(missing_ok=True)
                     continue
 
@@ -485,19 +851,21 @@ async def _download_via_serper_parallel(
 
 
 # =========================================================
-# ۴. لایه ۲ و ۳: جستجوی فوق‌سریع SoundCloud و YouTube (extract_flat)
+# ۵. لایه ۲ و ۳: جستجوی فوق‌سریع YouTube و SoundCloud با اعتبارسنجی دقیق
 # =========================================================
 
 def _ytdlp_flat_search_and_download_sync(
     search_prefix: str,
     query: str,
-    target_tokens: Set[str],
-    want_remix: bool,
+    artist_tokens: List[str],
+    title_tokens: List[str],
+    target_query: str,
+    expected_duration: int,
     tmp_dir: Path,
     excluded_urls: Set[str],
 ) -> Optional[Tuple[Path, str, str]]:
     """
-    جستجوی سبک با extract_flat=True (زیر ۱ ثانیه) و دانلود فقط بهترین نتیجه غیرتکراری.
+    جستجوی سبک با extract_flat و فیلتر سخت‌گیرانه عنوان + خواننده + مدت‌زمان.
     خروجی: (downloaded_path, thumb_url, webpage_url)
     """
     is_yt = search_prefix.startswith("yt")
@@ -534,7 +902,7 @@ def _ytdlp_flat_search_and_download_sync(
         log.debug("yt-dlp flat search (%s) failed: %s", search_prefix, exc)
         return None
 
-    scored_entries: List[Tuple[int, Dict[str, Any], str]] = []
+    scored_entries: List[Tuple[float, Dict[str, Any], str]] = []
     for entry in entries:
         url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
         if not url:
@@ -550,25 +918,22 @@ def _ytdlp_flat_search_and_download_sync(
             continue
 
         dur = int(float(entry.get("duration") or 0))
-        if dur > 0 and (dur < MIN_DURATION_SEC or dur > MAX_DURATION_SEC):
+        entry_title = str(entry.get("title") or "").strip()
+        entry_uploader = str(entry.get("uploader") or entry.get("channel") or "").strip()
+
+        ok_match, sc = _score_candidate_match(
+            cand_title=entry_title,
+            cand_uploader=entry_uploader,
+            cand_dur=dur,
+            artist_tokens=artist_tokens,
+            title_tokens=title_tokens,
+            target_query=target_query,
+            expected_duration=expected_duration,
+        )
+        if not ok_match:
             continue
 
-        title_low = str(entry.get("title") or "").lower()
-        uploader_low = str(entry.get("uploader") or entry.get("channel") or "").lower()
-        combined = f"{title_low} {uploader_low}"
-
-        if not want_remix and any(
-            bad in title_low
-            for bad in ("remix", "slowed", "reverb", "8d audio", "karaoke", "instrumental", "sped up", "nightcore")
-        ):
-            continue
-
-        score = sum(3 for tok in target_tokens if len(tok) >= 2 and tok in combined)
-        if 110 <= dur <= 400:
-            score += 3
-        if "official" in title_low or "topic" in uploader_low:
-            score += 2
-        scored_entries.append((score, entry, url))
+        scored_entries.append((sc, entry, url))
 
     scored_entries.sort(key=lambda x: x[0], reverse=True)
     if not scored_entries:
@@ -586,6 +951,13 @@ def _ytdlp_flat_search_and_download_sync(
         try:
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
                 dl_info = ydl.extract_info(target_url, download=True)
+
+            real_dur = int(float((dl_info or {}).get("duration") or chosen.get("duration") or 0))
+            if not _is_duration_acceptable(real_dur, expected_duration):
+                for p in tmp_dir.glob("track.*"):
+                    p.unlink(missing_ok=True)
+                continue
+
             thumb = str((dl_info or {}).get("thumbnail") or chosen.get("thumbnail") or "")
             for p in tmp_dir.iterdir():
                 if p.is_file() and p.name.startswith("track.") and p.stat().st_size >= MIN_MUSIC_BYTES:
@@ -602,7 +974,7 @@ def _ytdlp_flat_search_and_download_sync(
 
 
 # =========================================================
-# ۵. سنجش مدت، دانلود کاور و بازنویسی تمیز ID3 با ffmpeg
+# ۶. سنجش مدت، دانلود کاور و بازنویسی تمیز ID3 با ffmpeg
 # =========================================================
 
 async def _probe_duration(path: Path) -> int:
@@ -711,7 +1083,7 @@ async def _tag_and_convert_mp3(
 
 
 # =========================================================
-# ۶. نقاط ورود اصلی (پشتیبانی کامل از آرشیو دوکلیدی و تلاش مجدد ۳ مرحله‌ای)
+# ۷. نقاط ورود اصلی (پشتیبانی کامل از آرشیو دوکلیدی، مدت‌زمان دقیق و تلاش مجدد ۳ مرحله‌ای)
 # =========================================================
 
 async def resolve_and_download_music(
@@ -726,17 +1098,20 @@ async def resolve_and_download_music(
     retry_step: int = 0,
     excluded_urls: Optional[Set[str]] = None,
     bypass_cache: bool = False,
+    expected_duration: int = 0,
 ) -> MusicResult:
     """
-    یافتن و آماده‌سازی فایل MP3 تگ‌گذاری‌شده:
+    یافتن و آماده‌سازی فایل MP3 تگ‌گذاری‌شده با اعتبارسنجی دقیق عنوان، خواننده و مدت‌زمان:
     - در حالت عادی ابتدا آرشیو دائمی دوکلیدی (shazam_key + track_hash) و سپس کش file_id را چک می‌کند (<200ms).
-    - در حالت retry با bypass_cache=True، کش را دور می‌زند و با حذف excluded_urls فایل جایگزین پیدا می‌کند.
+    - برای آهنگ‌های ایرانی (حتی با اسم فینگلیش مثل Meysam Ebrahimi): اولویت با سایت‌های فارسی Serper -> یوتیوب -> SoundCloud.
+    - برای آهنگ‌های خارجی: اولویت با یوتیوب -> SoundCloud -> Serper.
     """
     clean_artist = _clean_text(artist)
     clean_title = _clean_text(title)
     clean_shz = str(shazam_key or "").strip()
     query_text = f"{clean_artist} {clean_title}".strip() or _clean_text(raw_query) or _clean_text(lyrics_query)
     excl = {_normalize_url_key(u) for u in (excluded_urls or set()) if u}
+    exp_dur = max(0, int(expected_duration or 0))
 
     if not query_text:
         return MusicResult(ok=False, error="عنوان یا کلیدواژه معتبری برای جستجوی موزیک مشخص نیست.")
@@ -751,14 +1126,15 @@ async def resolve_and_download_music(
         )
         if archive_hit:
             arch_ref = f"archive:{archive_hit['channel_id']}:{archive_hit['message_id']}"
-            if not _is_excluded(arch_ref, excl):
+            arch_dur = int(archive_hit.get("duration") or 0)
+            if not _is_excluded(arch_ref, excl) and _is_duration_acceptable(arch_dur, exp_dur):
                 return MusicResult(
                     ok=True,
                     artist=str(archive_hit.get("artist") or clean_artist),
                     title=str(archive_hit.get("title") or clean_title or query_text),
                     shazam_key=str(archive_hit.get("shazam_key") or clean_shz),
                     track_hash=track_hash,
-                    duration=int(archive_hit.get("duration") or 0),
+                    duration=arch_dur,
                     cover_url=str(archive_hit.get("cover_url") or cover_url),
                     source="music_archive",
                     source_url=arch_ref,
@@ -769,30 +1145,33 @@ async def resolve_and_download_music(
         fid_hit = await redis_pool.get_music_file_cache(track_hash, bot_tag=bot_tag)
         if fid_hit and fid_hit.get("file_id"):
             fid_ref = f"fid:{bot_tag}:{track_hash}"
-            if not _is_excluded(fid_ref, excl):
+            fid_dur = int(fid_hit.get("duration") or 0)
+            if not _is_excluded(fid_ref, excl) and _is_duration_acceptable(fid_dur, exp_dur):
                 return MusicResult(
                     ok=True,
                     artist=str(fid_hit.get("artist") or clean_artist),
                     title=str(fid_hit.get("title") or clean_title or query_text),
                     shazam_key=clean_shz,
                     track_hash=track_hash,
-                    duration=int(fid_hit.get("duration") or 0),
+                    duration=fid_dur,
                     cover_url=str(fid_hit.get("cover_url") or cover_url),
                     source="redis_file_cache",
                     source_url=fid_ref,
                     cached_file_id=str(fid_hit["file_id"]),
                 )
 
-    # تکمیل موازی کاور در صورت نیاز
+    # تکمیل موازی کاور و مدت‌زمان دقیق از Deezer/iTunes در صورت نبود هر یک
     clean_artist, clean_title, cover_url, est_dur = await _enrich_cover_and_meta(
-        clean_artist, clean_title, cover_url
+        clean_artist, clean_title, cover_url, expected_duration=exp_dur
     )
     if not clean_title:
         clean_title = query_text
+    if exp_dur <= 0 and est_dur > 0:
+        exp_dur = est_dur
 
-    is_persian = bool(_PERSIAN_CHAR_RE.search(query_text))
-    want_remix = bool(re.search(r"(?:remix|ریمیکس|dj\b)", query_text, re.IGNORECASE))
-    tokens = set(re.findall(r"[\w\u0600-\u06ff]+", normalize_persian_text(query_text)))
+    artist_tokens = _extract_tokens(clean_artist, drop_stopwords=True)
+    title_tokens = _extract_tokens(clean_title, drop_stopwords=True) or _extract_tokens(query_text, drop_stopwords=True)
+    is_iranian = _looks_iranian_track(clean_artist, clean_title, query_text)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="octa_mus_", dir=str(temp_store.base_dir)))
     try:
@@ -802,26 +1181,48 @@ async def resolve_and_download_music(
             source_url = ""
             extra_thumb = ""
 
-            # لایه ۱: برای آهنگ‌های فارسی (یا در تلاش مجدد) اسکرپ موازی Serper
-            if is_persian and SERPER_API_KEYS:
+            # لایه ۱ (برای آهنگ‌های ایرانی — فارسی یا فینگلیش): اسکرپ موازی سایت‌های معتبر فارسی
+            if is_iranian and SERPER_API_KEYS:
                 serper_hit = await _download_via_serper_parallel(
                     query=query_text,
-                    is_persian=True,
-                    want_remix=want_remix,
+                    artist_tokens=artist_tokens,
+                    title_tokens=title_tokens,
+                    is_persian_site=True,
+                    expected_duration=exp_dur,
                     out_path=tmp_dir / "serper.mp3",
                     excluded_urls=excl,
                 )
                 if serper_hit:
                     raw_audio, source_used, source_url = serper_hit
 
-            # لایه ۲: SoundCloud (جستجوی فوق‌سریع extract_flat)
+            # لایه ۲: YouTube Audio (دقیق‌ترین نسخه استودیویی با اولویت کانال رسمی/Topic و کنترل مدت‌زمان)
+            if raw_audio is None:
+                yt_q = f"{query_text} official audio" if retry_step == 0 else f"{query_text} original song"
+                yt_hit = await asyncio.to_thread(
+                    _ytdlp_flat_search_and_download_sync,
+                    "ytsearch8",
+                    yt_q,
+                    artist_tokens,
+                    title_tokens,
+                    query_text,
+                    exp_dur,
+                    tmp_dir,
+                    excl,
+                )
+                if yt_hit:
+                    raw_audio, extra_thumb, source_url = yt_hit
+                    source_used = "youtube_audio"
+
+            # لایه ۳: SoundCloud (با فیلتر سخت‌گیرانه عنوان، خواننده و مدت‌زمان)
             if raw_audio is None:
                 sc_hit = await asyncio.to_thread(
                     _ytdlp_flat_search_and_download_sync,
-                    "scsearch6",
+                    "scsearch8",
                     query_text,
-                    tokens,
-                    want_remix,
+                    artist_tokens,
+                    title_tokens,
+                    query_text,
+                    exp_dur,
                     tmp_dir,
                     excl,
                 )
@@ -829,33 +1230,19 @@ async def resolve_and_download_music(
                     raw_audio, extra_thumb, source_url = sc_hit
                     source_used = "soundcloud"
 
-            # لایه ۲.۵: برای آهنگ‌های غیرایرانی شانس Serper
-            if raw_audio is None and not is_persian and SERPER_API_KEYS:
+            # لایه ۴ (برای آهنگ‌های غیرایرانی): پشتیبان Serper
+            if raw_audio is None and not is_iranian and SERPER_API_KEYS:
                 serper_hit = await _download_via_serper_parallel(
                     query=query_text,
-                    is_persian=False,
-                    want_remix=want_remix,
+                    artist_tokens=artist_tokens,
+                    title_tokens=title_tokens,
+                    is_persian_site=False,
+                    expected_duration=exp_dur,
                     out_path=tmp_dir / "serper_en.mp3",
                     excluded_urls=excl,
                 )
                 if serper_hit:
                     raw_audio, source_used, source_url = serper_hit
-
-            # لایه ۳: YouTube Audio (جستجوی فوق‌سریع extract_flat)
-            if raw_audio is None:
-                yt_q = f"{query_text} audio" if retry_step == 0 else f"{query_text} original song"
-                yt_hit = await asyncio.to_thread(
-                    _ytdlp_flat_search_and_download_sync,
-                    "ytsearch6",
-                    yt_q,
-                    tokens,
-                    want_remix,
-                    tmp_dir,
-                    excl,
-                )
-                if yt_hit:
-                    raw_audio, extra_thumb, source_url = yt_hit
-                    source_used = "youtube_audio"
 
             if raw_audio is None or not raw_audio.exists():
                 return MusicResult(
@@ -864,7 +1251,7 @@ async def resolve_and_download_music(
                     title=clean_title,
                     shazam_key=clean_shz,
                     track_hash=track_hash,
-                    error="فایل کامل و جایگزینی برای این موزیک در منابع پیدا نشد.",
+                    error="فایل کامل و معتبر این موزیک در منابع پیدا نشد.",
                 )
 
             final_cover_url = cover_url or extra_thumb
@@ -901,7 +1288,7 @@ async def resolve_and_download_music(
                     error="حجم فایل صوتی بیش از سقف مجاز است.",
                 )
 
-            dur_final = await _probe_duration(final_mp3_path) or est_dur
+            dur_final = await _probe_duration(final_mp3_path) or exp_dur
             safe_fn = re.sub(r'[\\/:*?"<>|]+', "_", f"{clean_artist} - {clean_title}".strip(" -"))[:80]
             safe_fn = safe_fn.strip(" ._") or f"music_{fid}"
 
