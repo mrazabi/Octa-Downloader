@@ -3223,9 +3223,26 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
         )
         return
 
+    inline_mid_cb = str(cq.get("inline_message_id") or "").strip()
+    if data.startswith("inlget:") and inline_mid_cb:
+        th_short_cb = data.split(":", 1)[1].strip()
+        if inline_mid_cb in _inflight_inline_mids:
+            await tg_api(
+                "answerCallbackQuery",
+                {"callback_query_id": cq_id, "text": "⏳ در حال دانلود نسخه کامل، چند ثانیه صبر کنید..."},
+            )
+            return
+        await tg_api(
+            "answerCallbackQuery",
+            {"callback_query_id": cq_id, "text": "⏳ شروع دریافت نسخه کامل..."},
+        )
+        await _fulfill_inline_audio_message(inline_mid_cb, th_short_cb, user_id)
+        return
+
     if not chat_id or not data:
         await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
         return
+
 
     if data.startswith("adm_cfg:"):
         await _handle_admin_panel_callback(cq_id, chat_id, reply_to_id, user_id, data)
