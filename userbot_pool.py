@@ -1,8 +1,10 @@
 """
 استخر چنداکانتی Userbot (MTProto / Telethon) جهت اتصال فوق‌سریع به @VoiceShazamBot به‌عنوان لایه ۰:
-- بارگذاری یک‌باره دیالوگ‌ها در اتصال اول برای دریافت access_hash واقعی کانال‌های خصوصی روی StringSession
+- کش مستقیم شیء پیام ویدیو (bot_msg) در RAM و کلیک آنی بدون درخواست اضافه get_messages و بدون مکث ۱.۲ ثانیه‌ای
+- موتور پیش‌واکشی خودکار پس‌زمینه (Background Music Pre-Fetch) با جلوگیری از کلیک تکراری و کنترل از طریق /panel
+- ترکیب Event Listener با خوانش پشتیبان get_messages (رفع کامل تایم‌اوت‌های کاذب StringSession مثل ub-1)
+- ثبت متن دقیق آخرین پاسخ ربات مقصد در /debug هنگام تایم‌اوت برای عیب‌یابی شفاف
 - انتقال فوق‌سریع سمت سرور تلگرام با forward_messages(drop_author=True) (~80ms و ۰ بایت ترافیک Railway)
-- نادیده گرفتن دقیق دکمه‌های نامربوط («آهنگ اشتباه»، «جستجو بر اساس هنرمند»، «متن ترانه») و پیام‌های تبلیغاتی
 - اتصال گرم با قطع خودکار پس از بیکاری (Idle Disconnect) جهت سازگاری کامل با Enable Serverless در Railway
 """
 
@@ -14,7 +16,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from config import (
     BRIDGE_CHANNEL_ID,
@@ -99,6 +101,9 @@ _MUSIC_BTN_RE = re.compile(
 
 _MAX_REF_CACHE = 400
 _REF_TTL_SEC = 1800.0
+_MAX_PREFETCH_CACHE = 300
+_PREFETCH_TTL_SEC = 1800.0
+_FALLBACK_POLL_INTERVAL = 2.8
 
 
 @dataclass
@@ -124,6 +129,7 @@ class UserbotMusicResult:
     title: str = ""
     duration: int = 0
     account_index: int = -1
+    from_prefetch: bool = False
     error: str = ""
 
 
@@ -288,7 +294,6 @@ class _UserbotSlot:
         except Exception:
             pass
 
-        # بارگذاری مجدد دیالوگ‌ها برای یافتن access_hash واقعی کانال خصوصی
         await self._load_dialogs_cache(force=True)
         if channel_id in self._channel_cache:
             return self._channel_cache[channel_id]
@@ -493,7 +498,7 @@ async def _transfer_media_server_side(
 
 
 # =========================================================
-# مدیر استخر چنداکانتی Userbot
+# مدیر استخر چنداکانتی Userbot (با پیش‌واکشی پس‌زمینه)
 # =========================================================
 
 class UserbotPool:
@@ -501,7 +506,11 @@ class UserbotPool:
         self._slots: List[_UserbotSlot] = []
         self._rr_index: int = 0
         self._watchdog_task: Optional[asyncio.Task] = None
-        self._msg_refs: OrderedDict[str, Tuple[int, int, float]] = OrderedDict()
+        # url_hash -> (slot_idx, bot_msg_id, bot_msg_obj, monotonic_ts)
+        self._msg_refs: OrderedDict[str, Tuple[int, int, Any, float]] = OrderedDict()
+        # پیش‌واکشی پس‌زمینه موزیک (جلوگیری از کلیک تکراری + تحویل آنی)
+        self._prefetch_tasks: Dict[str, asyncio.Task] = {}
+        self._prefetch_results: OrderedDict[str, Tuple[UserbotMusicResult, float]] = OrderedDict()
 
         if _TELETHON_AVAILABLE and TG_API_ID and TG_API_HASH and USERBOT_STRING_SESSIONS:
             for idx, sess in enumerate(USERBOT_STRING_SESSIONS):
@@ -545,6 +554,11 @@ class UserbotPool:
                 log.debug("Userbot watchdog error: %s", exc)
 
     async def close(self) -> None:
+        for task in list(self._prefetch_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._prefetch_tasks.clear()
+
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
             try:
@@ -553,24 +567,106 @@ class UserbotPool:
                 pass
         await asyncio.gather(*(s.disconnect() for s in self._slots), return_exceptions=True)
 
-    def _save_msg_ref(self, url_hash: str, slot_idx: int, bot_msg_id: int) -> None:
+    # ---------- کش پیام ویدیو و کش پیش‌واکشی موزیک ----------
+
+    def _save_msg_ref(self, url_hash: str, slot_idx: int, bot_msg_id: int, bot_msg: Any = None) -> None:
         if not url_hash or not bot_msg_id:
             return
-        self._msg_refs[url_hash] = (slot_idx, bot_msg_id, time.monotonic())
+        self._msg_refs[url_hash] = (slot_idx, bot_msg_id, bot_msg, time.monotonic())
         self._msg_refs.move_to_end(url_hash)
         while len(self._msg_refs) > _MAX_REF_CACHE:
             self._msg_refs.popitem(last=False)
 
-    def _get_msg_ref(self, url_hash: str) -> Optional[Tuple[int, int]]:
+    def _get_msg_ref(self, url_hash: str) -> Optional[Tuple[int, int, Any]]:
         item = self._msg_refs.get(url_hash)
         if not item:
             return None
-        slot_idx, bot_msg_id, ts = item
+        slot_idx, bot_msg_id, bot_msg, ts = item
         if (time.monotonic() - ts) > _REF_TTL_SEC:
             self._msg_refs.pop(url_hash, None)
             return None
         self._msg_refs.move_to_end(url_hash)
-        return slot_idx, bot_msg_id
+        return slot_idx, bot_msg_id, bot_msg
+
+    def _save_prefetched_music(self, url_hash: str, res: UserbotMusicResult) -> None:
+        if not url_hash:
+            return
+        cached_copy = UserbotMusicResult(
+            ok=res.ok,
+            not_found=res.not_found,
+            channel_id=res.channel_id,
+            message_id=res.message_id,
+            artist=res.artist,
+            title=res.title,
+            duration=res.duration,
+            account_index=res.account_index,
+            from_prefetch=True,
+            error=res.error,
+        )
+        self._prefetch_results[url_hash] = (cached_copy, time.monotonic())
+        self._prefetch_results.move_to_end(url_hash)
+        while len(self._prefetch_results) > _MAX_PREFETCH_CACHE:
+            self._prefetch_results.popitem(last=False)
+
+    def _get_prefetched_music(self, url_hash: str) -> Optional[UserbotMusicResult]:
+        item = self._prefetch_results.get(url_hash)
+        if not item:
+            return None
+        res, ts = item
+        if (time.monotonic() - ts) > _PREFETCH_TTL_SEC:
+            self._prefetch_results.pop(url_hash, None)
+            return None
+        self._prefetch_results.move_to_end(url_hash)
+        return res
+
+    def schedule_music_prefetch(
+        self,
+        url: str,
+        url_hash: str,
+        archive_channel_id: int = 0,
+        on_complete: Optional[Callable[[UserbotMusicResult], Awaitable[None]]] = None,
+    ) -> bool:
+        """
+        زمان‌بندی غیرمسدودکننده پیش‌واکشی موزیک در پس‌زمینه بلافاصله پس از تحویل ویدیو:
+        - اگر قبلاً پیش‌واکشی شده یا در حال اجرا باشد، کار تکراری انجام نمی‌دهد.
+        - هنگام کلیک کاربر روی دکمه «🎵 تشخیص موزیک»، متد fetch_music خودکار از نتیجه آماده استفاده می‌کند.
+        """
+        if not self.is_configured or not url or not url_hash:
+            return False
+        if self._get_prefetched_music(url_hash) is not None:
+            return False
+        existing = self._prefetch_tasks.get(url_hash)
+        if existing and not existing.done():
+            return False
+
+        async def _runner() -> UserbotMusicResult:
+            try:
+                res = await self.fetch_music(
+                    url=url,
+                    url_hash=url_hash,
+                    archive_channel_id=archive_channel_id,
+                    _from_prefetch=True,
+                )
+                if res.ok or res.not_found:
+                    self._save_prefetched_music(url_hash, res)
+                if res.ok and on_complete is not None:
+                    try:
+                        await on_complete(res)
+                    except Exception as cb_exc:
+                        log.debug("Prefetch on_complete callback warning: %s", cb_exc)
+                return res
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug("Background prefetch failed for %s: %s", url_hash[:10], exc)
+                return UserbotMusicResult(ok=False, error=str(exc)[:100])
+            finally:
+                self._prefetch_tasks.pop(url_hash, None)
+
+        self._prefetch_tasks[url_hash] = asyncio.create_task(_runner())
+        return True
+
+    # ---------- انتخاب اکانت و کنترل فاصله ----------
 
     def _pick_slot_order(self, preferred_idx: Optional[int] = None) -> List[_UserbotSlot]:
         if not self._slots:
@@ -597,6 +693,8 @@ class UserbotPool:
         if gap < USERBOT_MIN_GAP_SECONDS:
             await asyncio.sleep(USERBOT_MIN_GAP_SECONDS - gap)
 
+    # ---------- ارتباط ترکیبی (Event + Fallback Poll) با ربات مقصد ----------
+
     async def _send_url_and_collect_media(
         self,
         slot: _UserbotSlot,
@@ -614,6 +712,55 @@ class UserbotPool:
             deadline = time.monotonic() + timeout_sec
             settle_deadline: Optional[float] = None
             limit_err = ""
+            not_found_hit = False
+            last_bot_text = ""
+
+            def _inspect_message(msg: Any) -> str:
+                nonlocal settle_deadline, limit_err, not_found_hit, last_bot_text
+                if getattr(msg, "out", False):
+                    return "continue"
+                mid = int(getattr(msg, "id", 0) or 0)
+                if mid <= sent_id:
+                    return "continue"
+
+                mtype, _, _, _, _, _ = _classify_tg_message_media(msg)
+                txt = str(getattr(msg, "raw_text", "") or "").strip()
+
+                if mtype == "none" and _AD_TEXT_RE.search(txt):
+                    return "continue"
+
+                if mtype in ("video", "photo"):
+                    collected[mid] = msg
+                    gid = getattr(msg, "grouped_id", None)
+                    if gid:
+                        settle_deadline = time.monotonic() + 0.85
+                    elif _find_music_button_coords(msg) is not None:
+                        return "break_ok"
+                    else:
+                        settle_deadline = time.monotonic() + 0.30
+                    return "continue"
+
+                if txt and not collected:
+                    if _LIMIT_OR_SUB_RE.search(txt):
+                        limit_err = f"LIMIT_OR_SUB:{txt[:100]}"
+                        return "break_err"
+                    if _NOT_FOUND_RE.search(txt):
+                        not_found_hit = True
+                        return "break_not_found"
+                    if not _PROGRESS_TEXT_RE.search(txt):
+                        last_bot_text = txt[:100]
+                return "continue"
+
+            async def _poll_history_fallback() -> str:
+                try:
+                    hist = await slot.client.get_messages(slot._target_entity, min_id=sent_id, limit=6)
+                    for hmsg in reversed(hist or []):
+                        st = _inspect_message(hmsg)
+                        if st != "continue":
+                            return st
+                except Exception as p_exc:
+                    log.debug("Userbot [%s] fallback poll error: %s", slot.name, p_exc)
+                return "continue"
 
             while True:
                 now = time.monotonic()
@@ -622,45 +769,33 @@ class UserbotPool:
                 if rem <= 0:
                     break
 
+                wait_slice = min(rem, _FALLBACK_POLL_INTERVAL) if not collected else rem
                 try:
-                    msg = await asyncio.wait_for(q.get(), timeout=rem)
+                    msg = await asyncio.wait_for(q.get(), timeout=wait_slice)
+                    st = _inspect_message(msg)
+                    if st != "continue":
+                        break
                 except asyncio.TimeoutError:
-                    break
-
-                mid = int(getattr(msg, "id", 0) or 0)
-                if mid <= sent_id:
-                    continue
-
-                mtype, _, _, _, _, _ = _classify_tg_message_media(msg)
-                txt = str(getattr(msg, "raw_text", "") or "").strip()
-
-                if mtype == "none" and _AD_TEXT_RE.search(txt):
-                    continue
-
-                if mtype in ("video", "photo"):
-                    collected[mid] = msg
-                    gid = getattr(msg, "grouped_id", None)
-                    if gid:
-                        settle_deadline = time.monotonic() + 0.85
-                    elif _find_music_button_coords(msg) is not None:
+                    if collected:
                         break
-                    else:
-                        settle_deadline = time.monotonic() + 0.30
-                    continue
+                    # اگر در ۲.۸ ثانیه رویدادی نیامد، مستقیماً تاریخچه چت را چک کن (رفع باگ StringSession)
+                    st = await _poll_history_fallback()
+                    if st != "continue" or collected:
+                        if st == "break_ok" or (settle_deadline and time.monotonic() >= settle_deadline):
+                            break
 
-                if txt and not collected:
-                    if _LIMIT_OR_SUB_RE.search(txt):
-                        limit_err = f"LIMIT_OR_SUB:{txt[:100]}"
-                        break
-                    if _NOT_FOUND_RE.search(txt):
-                        return [], "NOT_FOUND"
-                    if _PROGRESS_TEXT_RE.search(txt):
-                        continue
+            # یک چک نهایی سریع در صورت خالی بودن خروجی قبل از اعلام تایم‌اوت
+            if not collected and not limit_err and not not_found_hit:
+                await _poll_history_fallback()
 
             if limit_err:
                 return [], limit_err
+            if not_found_hit:
+                return [], "NOT_FOUND"
 
             items = [collected[k] for k in sorted(collected.keys())]
+            if not items and last_bot_text:
+                return [], f"BOT_REPLY:{last_bot_text}"
             return items, ""
         finally:
             slot._active_queue = None
@@ -678,6 +813,7 @@ class UserbotPool:
 
         bot_msg_id = int(getattr(bot_msg, "id", 0) or 0)
         edited_hint: Tuple[str, str] = ("", "")
+        last_bot_text = ""
 
         q: asyncio.Queue = asyncio.Queue()
         slot._active_queue = q
@@ -690,44 +826,47 @@ class UserbotPool:
 
             deadline = time.monotonic() + timeout_sec
             clicked_extra = False
+            found_audio: Optional[Any] = None
+            err_code = ""
 
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    break
-                try:
-                    msg = await asyncio.wait_for(q.get(), timeout=rem)
-                except asyncio.TimeoutError:
-                    break
+            async def _inspect_audio_msg(msg: Any) -> bool:
+                nonlocal edited_hint, last_bot_text, clicked_extra, found_audio, err_code
+                if getattr(msg, "out", False):
+                    return False
 
                 mid = int(getattr(msg, "id", 0) or 0)
                 mtype, _, _, _, _, _ = _classify_tg_message_media(msg)
                 txt = str(getattr(msg, "raw_text", "") or "").strip()
 
                 if mtype == "audio" and mid > bot_msg_id:
-                    return msg, "", edited_hint
+                    found_audio = msg
+                    return True
 
                 if mtype == "none" and _AD_TEXT_RE.search(txt):
-                    continue
+                    return False
 
                 if mid <= bot_msg_id or mtype in ("video", "photo"):
                     if txt:
                         if _LIMIT_OR_SUB_RE.search(txt):
-                            return None, f"LIMIT_OR_SUB:{txt[:100]}", edited_hint
+                            err_code = f"LIMIT_OR_SUB:{txt[:100]}"
+                            return True
                         if _NOT_FOUND_RE.search(txt):
-                            return None, "NOT_FOUND", edited_hint
+                            err_code = "NOT_FOUND"
+                            return True
                         hint = _extract_hint_from_edited_caption(txt)
                         if hint[0] or hint[1]:
                             edited_hint = hint
-                    continue
+                    return False
 
                 if txt:
                     if _LIMIT_OR_SUB_RE.search(txt):
-                        return None, f"LIMIT_OR_SUB:{txt[:100]}", edited_hint
+                        err_code = f"LIMIT_OR_SUB:{txt[:100]}"
+                        return True
                     if _NOT_FOUND_RE.search(txt):
-                        return None, "NOT_FOUND", edited_hint
-                    if _PROGRESS_TEXT_RE.search(txt):
-                        continue
+                        err_code = "NOT_FOUND"
+                        return True
+                    if not _PROGRESS_TEXT_RE.search(txt):
+                        last_bot_text = txt[:100]
 
                 if not clicked_extra and mtype == "none" and mid > bot_msg_id and getattr(msg, "buttons", None):
                     first_btn = _find_music_button_coords(msg, allow_fallback=True)
@@ -737,10 +876,45 @@ class UserbotPool:
                             await msg.click(first_btn[0], first_btn[1])
                         except Exception:
                             pass
+                return False
 
+            async def _poll_audio_fallback() -> bool:
+                try:
+                    hist = await slot.client.get_messages(slot._target_entity, min_id=bot_msg_id, limit=8)
+                    for hmsg in reversed(hist or []):
+                        if await _inspect_audio_msg(hmsg):
+                            return True
+                except Exception as p_exc:
+                    log.debug("Userbot [%s] audio fallback poll error: %s", slot.name, p_exc)
+                return False
+
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                wait_slice = min(rem, _FALLBACK_POLL_INTERVAL)
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=wait_slice)
+                    if await _inspect_audio_msg(msg):
+                        break
+                except asyncio.TimeoutError:
+                    if await _poll_audio_fallback():
+                        break
+
+            if not found_audio and not err_code:
+                await _poll_audio_fallback()
+
+            if found_audio:
+                return found_audio, "", edited_hint
+            if err_code:
+                return None, err_code, edited_hint
+            if last_bot_text:
+                return None, f"TIMEOUT:{last_bot_text}", edited_hint
             return None, "TIMEOUT", edited_hint
         finally:
             slot._active_queue = None
+
+    # ---------- متدهای اصلی: دریافت رسانه و دریافت موزیک ----------
 
     async def fetch_media(
         self,
@@ -779,7 +953,8 @@ class UserbotPool:
                     slot.mark_success()
                     return UserbotMediaResult(ok=False, error="NOT_FOUND")
                 if not msgs:
-                    slot.mark_cooldown(90, "No media response (timeout)")
+                    reason = err if err else "No media response (timeout)"
+                    slot.mark_cooldown(90, reason)
                     continue
 
                 bridge_items: List[Dict[str, Any]] = []
@@ -787,6 +962,7 @@ class UserbotPool:
                 max_dur = 0
                 has_music_btn = False
                 main_bot_msg_id = 0
+                main_bot_msg: Any = None
                 last_transfer_err = ""
 
                 for m in msgs:
@@ -815,9 +991,11 @@ class UserbotPool:
                         max_dur = max(max_dur, dur)
                         if not main_bot_msg_id:
                             main_bot_msg_id = int(m.id)
+                            main_bot_msg = m
                     if _find_music_button_coords(m) is not None:
                         has_music_btn = True
                         main_bot_msg_id = int(m.id)
+                        main_bot_msg = m
 
                 if not bridge_items:
                     slot.mark_cooldown(120, f"Transfer failed: {last_transfer_err}")
@@ -825,7 +1003,7 @@ class UserbotPool:
 
                 slot.mark_success()
                 if main_bot_msg_id:
-                    self._save_msg_ref(url_hash, slot.index, main_bot_msg_id)
+                    self._save_msg_ref(url_hash, slot.index, main_bot_msg_id, main_bot_msg)
 
                 log.info(
                     "Userbot [%s] delivered %d item(s) for %s (music_btn=%s)",
@@ -868,23 +1046,47 @@ class UserbotPool:
         url_hash: str,
         archive_channel_id: int = 0,
         timeout_sec: Optional[float] = None,
+        _from_prefetch: bool = False,
     ) -> UserbotMusicResult:
         target_ch = int(archive_channel_id or MUSIC_ARCHIVE_CHANNEL_ID or BRIDGE_CHANNEL_ID or 0)
         if not self.is_configured or not target_ch:
             return UserbotMusicResult(ok=False, error="USERBOT_NOT_CONFIGURED")
 
         eff_timeout = float(timeout_sec or max(12.0, USERBOT_TIMEOUT_SECONDS + 4.0))
+
+        # اگر درخواست از سمت کاربر واقعی است، ابتدا کش یا تسک پیش‌واکشی در حال اجرا را چک کن
+        if not _from_prefetch:
+            cached_pf = self._get_prefetched_music(url_hash)
+            if cached_pf is not None:
+                return cached_pf
+
+            pending_task = self._prefetch_tasks.get(url_hash)
+            if pending_task is not None and not pending_task.done():
+                try:
+                    pf_res = await asyncio.wait_for(asyncio.shield(pending_task), timeout=eff_timeout)
+                    if isinstance(pf_res, UserbotMusicResult) and (pf_res.ok or pf_res.not_found):
+                        return pf_res
+                except Exception:
+                    pass
+                cached_pf = self._get_prefetched_music(url_hash)
+                if cached_pf is not None:
+                    return cached_pf
+
         ref = self._get_msg_ref(url_hash)
         preferred_idx = ref[0] if ref else None
         cached_bot_msg_id = ref[1] if ref else 0
+        cached_bot_msg = ref[2] if ref else None
 
         candidates = self._pick_slot_order(preferred_idx=preferred_idx)
         if not candidates:
             return UserbotMusicResult(ok=False, error="NO_HEALTHY_USERBOT")
 
-        for slot in candidates[:2]:
+        lock_wait = 0.8 if _from_prefetch else 2.5
+        max_tries = 1 if _from_prefetch else 2
+
+        for slot in candidates[:max_tries]:
             try:
-                await asyncio.wait_for(slot.lock.acquire(), timeout=2.5)
+                await asyncio.wait_for(slot.lock.acquire(), timeout=lock_wait)
             except asyncio.TimeoutError:
                 continue
 
@@ -893,18 +1095,29 @@ class UserbotPool:
                     continue
                 if not await slot.ensure_connected():
                     continue
-                await self._respect_min_gap(slot)
 
                 bot_msg = None
-                if cached_bot_msg_id and slot.index == preferred_idx:
-                    try:
-                        fetched = await slot.client.get_messages(slot._target_entity, ids=cached_bot_msg_id)
-                        if fetched and _find_music_button_coords(fetched) is not None:
-                            bot_msg = fetched
-                    except Exception:
-                        bot_msg = None
+                if cached_bot_msg is not None and slot.index == preferred_idx:
+                    # پیام ویدیو از قبل در RAM آماده است: بدون get_messages و بدون مکث ۱.۲ ثانیه‌ای
+                    bot_msg = cached_bot_msg
+                    gap = time.monotonic() - slot.last_request_end
+                    if slot.last_request_end > 0 and gap < 0.15:
+                        await asyncio.sleep(0.15 - gap)
+                else:
+                    await self._respect_min_gap(slot)
+                    if cached_bot_msg_id and slot.index == preferred_idx:
+                        try:
+                            fetched = await slot.client.get_messages(slot._target_entity, ids=cached_bot_msg_id)
+                            if fetched and _find_music_button_coords(fetched) is not None:
+                                bot_msg = fetched
+                        except Exception:
+                            bot_msg = None
 
                 if bot_msg is None:
+                    if _from_prefetch:
+                        # پیش‌واکشی نباید دوباره لینک را ارسال کند؛ فقط روی پیام ویدیوی آماده کلیک می‌کند
+                        return UserbotMusicResult(ok=False, error="PREFETCH_NO_MSG_REF")
+
                     msgs, err = await self._send_url_and_collect_media(slot, url, timeout_sec=eff_timeout)
                     if err.startswith("LIMIT_OR_SUB:"):
                         slot.mark_cooldown(6 * 3600, err)
@@ -953,16 +1166,7 @@ class UserbotPool:
                     continue
 
                 slot.mark_success()
-                log.info(
-                    "Userbot [%s] fetched music for %s -> ch=%s mid=%s (%s - %s)",
-                    slot.name,
-                    url_hash[:10],
-                    target_ch,
-                    ch_mid,
-                    artist,
-                    title,
-                )
-                return UserbotMusicResult(
+                res = UserbotMusicResult(
                     ok=True,
                     channel_id=target_ch,
                     message_id=ch_mid,
@@ -970,7 +1174,21 @@ class UserbotPool:
                     title=title,
                     duration=dur,
                     account_index=slot.index,
+                    from_prefetch=_from_prefetch,
                 )
+                self._save_prefetched_music(url_hash, res)
+
+                log.info(
+                    "Userbot [%s] %s music for %s -> ch=%s mid=%s (%s - %s)",
+                    slot.name,
+                    "prefetched" if _from_prefetch else "fetched",
+                    url_hash[:10],
+                    target_ch,
+                    ch_mid,
+                    artist,
+                    title,
+                )
+                return res
 
             except FloodWaitError as fw:
                 wait_s = max(60, int(getattr(fw, "seconds", 300) or 300) + 15)
@@ -997,6 +1215,8 @@ class UserbotPool:
             "target_bot": f"@{USERBOT_TARGET_BOT}",
             "total_accounts": len(self._slots),
             "healthy_accounts": self.healthy_count(),
+            "prefetch_cached": len(self._prefetch_results),
+            "prefetch_inflight": len(self._prefetch_tasks),
             "accounts": [s.snapshot() for s in self._slots],
         }
 
