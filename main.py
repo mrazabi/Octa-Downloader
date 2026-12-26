@@ -1,10 +1,10 @@
 """
 سرویس مرکزی Octa-Downloader (FastAPI):
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot)
-- لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + Fallback بومی مسابقه‌ای
+- لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + پیش‌واکشی خودکار موزیک + Fallback بومی مسابقه‌ای
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
 - دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
-- پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلید زنده Userbot
+- پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلیدهای زنده Userbot و پیش‌واکشی موزیک
 - Worker API امن و کامل برای @AIOctabot (شامل /api/download، /api/recognize، /api/music_retry و Lazy Caption)
 - استخراج تنبل کپشن (Lazy Caption)، Pipeline یکجای Redis و آپلود استریم ۵۱۲KB روی IPv4
 """
@@ -256,6 +256,46 @@ def _can_use_userbot_for_media(
         and userbot_pool.is_configured
         and quality == "standard"
         and platform in ("instagram", "tiktok")
+    )
+
+
+def _trigger_userbot_music_prefetch(
+    settings: CreditSettings,
+    ub_res: Any,
+    canonical: str,
+    url_hash: str,
+) -> None:
+    """زمان‌بندی غیرمسدودکننده پیش‌واکشی موزیک در پس‌زمینه بلافاصله پس از دریافت ویدیو از Userbot."""
+    if not (
+        getattr(settings, "userbot_prefetch_music", True)
+        and ub_res.has_video
+        and ub_res.has_music_button
+    ):
+        return
+
+    async def _on_pf_done(pf_res: Any) -> None:
+        if (
+            pf_res.ok
+            and pf_res.channel_id
+            and pf_res.message_id
+            and (pf_res.artist or pf_res.title)
+        ):
+            await redis_pool.save_music_archive(
+                channel_id=pf_res.channel_id,
+                message_id=pf_res.message_id,
+                artist=pf_res.artist,
+                title=pf_res.title,
+                track_hash=compute_track_hash(pf_res.artist, pf_res.title),
+                duration=pf_res.duration,
+                source="userbot_prefetch",
+            )
+            await redis_pool.bump_stat("archive_indexed", 1)
+
+    userbot_pool.schedule_music_prefetch(
+        url=canonical,
+        url_hash=url_hash,
+        archive_channel_id=MUSIC_ARCHIVE_CHANNEL_ID,
+        on_complete=_on_pf_done,
     )
 
 
@@ -1361,7 +1401,7 @@ async def _execute_music_recognize_core(
 ) -> Tuple[Optional[RecognizedTrack], Optional[music_engine.MusicResult], str]:
     """
     هسته مشترک تشخیص و دریافت موزیک (برای هر دو ربات و تلاش مجدد ۳ مرحله‌ای):
-    - در تلاش اولیه (retry_step == 0): ابتدا استخر فوق‌سریع Userbot (اگر فعال باشد) را امتحان می‌کند (~۱.۵s).
+    - در تلاش اولیه (retry_step == 0): ابتدا استخر فوق‌سریع Userbot (و نتیجه پیش‌واکشی آماده) را امتحان می‌کند.
     - در صورت نبود/خطای Userbot یا در تلاش‌های مجدد (retry_step >= 1): اسکن دقیق Shazam روی پنجره زمانی مربوطه + آرشیو دوکلیدی + موتور موازی موزیک.
     """
     canonical = normalize_social_url(raw_url)
@@ -1370,7 +1410,7 @@ async def _execute_music_recognize_core(
     excl_t = {s.strip().lower() for s in (excluded_tracks or []) if s}
     excl_u = {s.strip().lower() for s in (excluded_urls or []) if s}
 
-    # لایه ۰: در تلاش اولیه، استفاده از استخر Userbot (@VoiceShazamBot) برای سرعت ۱ تا ۲ ثانیه‌ای
+    # لایه ۰: در تلاش اولیه، استفاده از استخر Userbot (@VoiceShazamBot) یا نتیجه پیش‌واکشی آماده
     if (
         allow_userbot
         and retry_step == 0
@@ -1388,7 +1428,7 @@ async def _execute_music_recognize_core(
                 ok=True,
                 artist=ub_mus.artist,
                 title=ub_mus.title or "Music",
-                source="userbot_shazam",
+                source="userbot_prefetch" if ub_mus.from_prefetch else "userbot_shazam",
             )
             mus_obj = music_engine.MusicResult(
                 ok=True,
@@ -1396,13 +1436,13 @@ async def _execute_music_recognize_core(
                 title=ub_mus.title or "Music",
                 track_hash=th,
                 duration=ub_mus.duration,
-                source="userbot_archive",
+                source="userbot_prefetch" if ub_mus.from_prefetch else "userbot_archive",
                 source_url=f"archive:{ub_mus.channel_id}:{ub_mus.message_id}",
                 archive_channel_id=ub_mus.channel_id,
                 archive_message_id=ub_mus.message_id,
             )
-            # پیش‌گرم ارگانیک: ثبت در آرشیو دائمی Redis
-            if ub_mus.title:
+            # پیش‌گرم ارگانیک: ثبت در آرشیو دائمی Redis (در حالت پیش‌واکشی قبلاً ثبت شده است)
+            if ub_mus.title and not ub_mus.from_prefetch:
                 _spawn_bg(
                     redis_pool.save_music_archive(
                         channel_id=ub_mus.channel_id,
@@ -1417,10 +1457,9 @@ async def _execute_music_recognize_core(
             return rec_obj, mus_obj, ""
 
         if ub_mus.not_found:
-            # حتی اگر ربات مقصد گفت پیدا نشد، روی ویدیوهای کوتاه یک شانس سریع به Shazam بومی می‌دهیم
             log.debug("Userbot reported not_found for %s; falling back to native Shazam", url_hash[:10])
 
-    # لایه ۱: موتور بومی پرسرعت (Shazam ۶ ثانیه‌ای بدون موزیک رندوم + اسکن چندپنجره‌ای در Retry)
+    # لایه ۱: موتور بومی پرسرعت (Shazam دقیق بدون موزیک رندوم + اسکن چندپنجره‌ای در Retry)
     recognized: RecognizedTrack = await recognize_music_for_social_url(
         raw_url=canonical,
         slide_index=slide_index,
@@ -1512,7 +1551,6 @@ async def _run_dl_music_flow(
             if not is_adm and not is_retry:
                 await redis_pool.refund_quota(user_id, action="rec")
             if is_retry and retry_step < MAX_MUSIC_RETRIES and retry_token:
-                # فرصت بررسی بخش بعدی ویدیو در مرحله بعدی
                 next_state = {
                     "url": canonical,
                     "url_hash": url_hash,
@@ -1591,7 +1629,7 @@ async def _run_dl_music_flow(
                 )
             return
 
-        caption_audio = f"🎵 <b>{html.escape(display)}</b>\n{_brand_footer()}"
+        caption_audio = _brand_footer()
         sent_ok = False
         sent_msg_id: Optional[int] = None
         new_fid = ""
@@ -1610,7 +1648,6 @@ async def _run_dl_music_flow(
                 caption=caption_audio,
                 reply_markup=retry_kb,
                 reply_to_id=reply_to_id,
-                parse_mode="HTML",
             )
             if ok_ar:
                 sent_ok = True
@@ -1626,7 +1663,6 @@ async def _run_dl_music_flow(
                 caption=caption_audio,
                 reply_markup=retry_kb,
                 reply_to_id=reply_to_id,
-                parse_mode="HTML",
             )
             if ok_c:
                 sent_ok = True
@@ -1644,7 +1680,6 @@ async def _run_dl_music_flow(
                 duration=int(music_res.duration or 0),
                 title=music_res.title or display,
                 performer=music_res.artist or BOT_USERNAME,
-                parse_mode="HTML",
             )
             if ok_up:
                 sent_ok = True
@@ -2123,7 +2158,7 @@ async def _handle_user_social_link(
 
     _spawn_bg(_tg_chat_action(chat_id, "upload_video"))
 
-    # ۴) لایه ۰ فوق‌سریع (استخر Userbot): بدون ارسال پیام وضعیت اضافی، تحویل زیر ۲ ثانیه
+    # ۴) لایه ۰ فوق‌سریع (استخر Userbot): بدون ارسال پیام وضعیت اضافی، تحویل زیر ۲ ثانیه + پیش‌واکشی موزیک
     if _can_use_userbot_for_media(settings, platform, q):
         try:
             ub_res = await userbot_pool.fetch_media(
@@ -2152,6 +2187,7 @@ async def _handle_user_social_link(
                 )
                 if ok_ub_send:
                     job_registry.finish(job.job_id, "done")
+                    _trigger_userbot_music_prefetch(settings, ub_res, canonical, url_hash)
                     _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": ub_res.bridge_items}))
                     _spawn_bg(
                         redis_pool.save_callback_ref(
@@ -2848,11 +2884,16 @@ async def _handle_admin_command(
             if (ub_report["configured"] and s_cfg.userbot_enabled)
             else ("⚪ خاموش در پنل" if ub_report["configured"] else "⚪ تنظیم‌نشده")
         )
+        pf_state = (
+            f"✅ روشن (cached={ub_report.get('prefetch_cached', 0)}, inflight={ub_report.get('prefetch_inflight', 0)})"
+            if getattr(s_cfg, "userbot_prefetch_music", True)
+            else "⚪ خاموش در پنل"
+        )
         lines = [
             f"🛠 <b>وضعیت سیستم {html.escape(BOT_USERNAME)}</b>",
             f"⏱ آپتایم: <code>{uptime_min}</code> دقیقه | 👥 کاربران: <code>{users_cnt}</code>",
             f"⚡ استخر Userbot: <b>{ub_state}</b> ({html.escape(ub_report['target_bot'])})",
-            f"🔎 Userbot Diag: telethon={ub_report['telethon_installed']} | api_id={bool(cfg.TG_API_ID)} | api_hash={bool(cfg.TG_API_HASH)} | sessions={len(cfg.USERBOT_STRING_SESSIONS)}",
+            f"🎵 پیش‌واکشی موزیک: <b>{pf_state}</b>",
             f"🎵 کانال آرشیو موزیک: {'✅ فعال' if MUSIC_ARCHIVE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🌉 کانال پل: {'✅ فعال' if BRIDGE_CHANNEL_ID else '⚪ غیرفعال'}",
             f"🚀 سرویس MTProto (>50MB): {'✅ آماده' if is_mtproto_ready(s_cfg) else '⚪ غیرفعال/تنظیم‌نشده'}",
@@ -3843,7 +3884,7 @@ async def worker_download(
         if job_registry.is_cancelled(job_id):
             raise DownloadCancelledError("CANCELLED_BY_USER")
 
-        # لایه ۰ فوق‌سریع Userbot برای @AIOctabot (اینستاگرام و تیک‌تاک استاندارد)
+        # لایه ۰ فوق‌سریع Userbot برای @AIOctabot (اینستاگرام و تیک‌تاک استاندارد) + پیش‌واکشی موزیک
         if req.use_bridge and not force_set and _can_use_userbot_for_media(settings, platform, q):
             try:
                 ub_res = await userbot_pool.fetch_media(
@@ -3865,6 +3906,7 @@ async def worker_download(
                         "slides_count": len(ub_res.bridge_items),
                         "has_caption_btn": (platform in ("instagram", "x", "threads")),
                     }
+                    _trigger_userbot_music_prefetch(settings, ub_res, canonical, url_hash)
                     _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": ub_res.bridge_items}))
                     _spawn_bg(
                         redis_pool.save_callback_ref(url_hash, {"url": canonical}, ttl_seconds=CALLBACK_REF_TTL)
