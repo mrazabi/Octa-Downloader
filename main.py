@@ -3580,158 +3580,210 @@ async def _handle_inline_track_download(
         await credits_manager.release_general_lock(user_id, is_admin=is_adm)
 
 
+_inflight_inline_mids: Set[str] = set()
+
+
+async def _fulfill_inline_audio_message(
+    inline_mid: str, th_short: str, user_id: int
+) -> None:
+    """تبدیل ایمن پیش‌نمایش صوتی به فایل کامل MP3 با قفل ضدتکرار، سقف زمانی و مدیریت کامل خطا."""
+    if not inline_mid or not th_short or inline_mid in _inflight_inline_mids:
+        return
+
+    _inflight_inline_mids.add(inline_mid)
+    uname_clean = BOT_USERNAME.lstrip("@")
+    fallback_kb = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "📥 دریافت مستقیم در ربات",
+                    "url": f"https://t.me/{uname_clean}?start=tr_{th_short}",
+                }
+            ]
+        ]
+    }
+    try:
+        meta = get_cached_track_meta(th_short)
+        if not meta:
+            await tg_api(
+                "editMessageCaption",
+                {
+                    "inline_message_id": inline_mid,
+                    "caption": "❌ اطلاعات این آهنگ منقضی شده؛ لطفاً دوباره جستجو کنید.",
+                    "reply_markup": {"inline_keyboard": []},
+                },
+                timeout=15.0,
+            )
+            return
+
+        artist = str(meta.get("artist") or "").strip()
+        title = str(meta.get("title") or "").strip()
+        cover_url = str(meta.get("cover_url") or meta.get("thumb_url") or "").strip()
+        exp_dur = max(0, int(meta.get("duration") or 0))
+        th = str(meta.get("track_hash") or compute_track_hash(artist, title))
+        artist_kb = _build_music_artist_keyboard(artist) or {"inline_keyboard": []}
+        is_adm = _is_admin(user_id)
+
+        dl_fid = ""
+        from_cache = False
+
+        # ۱) بررسی کش file_id (با کنترل مدت‌زمان)
+        cached_m = await redis_pool.get_music_file_cache(th, bot_tag=BOT_TAG)
+        if (
+            cached_m
+            and cached_m.get("file_id")
+            and _is_track_duration_valid(int(cached_m.get("duration") or 0), exp_dur)
+        ):
+            dl_fid = str(cached_m["file_id"])
+            from_cache = True
+
+        # ۲) بررسی آرشیو دائمی و استخراج فوری file_id بدون دانلود روی سرور
+        if not dl_fid:
+            arch = await redis_pool.lookup_music_archive(track_hash=th)
+            if (
+                arch
+                and arch.get("channel_id")
+                and arch.get("message_id")
+                and _is_track_duration_valid(int(arch.get("duration") or 0), exp_dur)
+            ):
+                dl_fid = await _resolve_dl_audio_file_id_from_archive(
+                    int(arch["channel_id"]), int(arch["message_id"])
+                )
+                if dl_fid:
+                    from_cache = True
+                    _spawn_bg(
+                        redis_pool.save_music_file_cache(
+                            th,
+                            {
+                                "file_id": dl_fid,
+                                "artist": artist,
+                                "title": title,
+                                "duration": int(arch.get("duration") or exp_dur),
+                                "cover_url": cover_url,
+                            },
+                            bot_tag=BOT_TAG,
+                        )
+                    )
+
+        # ۳) دانلود تازه با سقف زمانی ۴۰ ثانیه + آپلود با کاور به کانال آرشیو
+        if not dl_fid:
+            if user_id and not is_adm:
+                allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
+                if not allowed:
+                    await tg_api(
+                        "editMessageCaption",
+                        {
+                            "inline_message_id": inline_mid,
+                            "caption": f"⚠️ سقف روزانه دریافت موزیک شما ({used}/{limit}) پر شده است.",
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                        timeout=15.0,
+                    )
+                    return
+
+            try:
+                music_res = await asyncio.wait_for(
+                    music_engine.resolve_and_download_music(
+                        artist=artist,
+                        title=title,
+                        cover_url=cover_url,
+                        bot_tag=BOT_TAG,
+                        brand_tag=BOT_USERNAME,
+                        bypass_cache=True,
+                        expected_duration=exp_dur,
+                    ),
+                    timeout=40.0,
+                )
+            except asyncio.TimeoutError:
+                log.warning("Inline download timed out for %s - %s", artist, title)
+                music_res = music_engine.MusicResult(ok=False, error="زمان جستجو به پایان رسید.")
+
+            if music_res.ok:
+                if not music_res.cover_url and cover_url:
+                    music_res.cover_url = cover_url
+                if music_res.cached_file_id:
+                    dl_fid = music_res.cached_file_id
+                elif music_res.archive_channel_id and music_res.archive_message_id:
+                    dl_fid = await _resolve_dl_audio_file_id_from_archive(
+                        music_res.archive_channel_id, music_res.archive_message_id
+                    )
+                elif music_res.local_path and Path(music_res.local_path).exists():
+                    _, dl_fid = await _upload_music_to_archive_channel(music_res)
+
+            if not dl_fid and user_id and not is_adm:
+                await redis_pool.refund_quota(user_id, action="rec")
+
+        if not dl_fid:
+            await tg_api(
+                "editMessageCaption",
+                {
+                    "inline_message_id": inline_mid,
+                    "caption": f"❌ فایل کامل «{title[:60]}» در منابع پیدا نشد.",
+                    "reply_markup": fallback_kb,
+                },
+                timeout=15.0,
+            )
+            return
+
+        edit_res = await tg_api(
+            "editMessageMedia",
+            {
+                "inline_message_id": inline_mid,
+                "media": {
+                    "type": "audio",
+                    "media": dl_fid,
+                    "caption": _brand_footer(),
+                },
+                "reply_markup": artist_kb,
+            },
+            timeout=30.0,
+        )
+        if edit_res.get("ok"):
+            _spawn_bg(redis_pool.bump_stat("cache_hits" if from_cache else "downloads", 1))
+        else:
+            log.warning(
+                "editMessageMedia failed for inline %s (%s - %s): %s",
+                th_short,
+                artist,
+                title,
+                edit_res.get("description"),
+            )
+            await tg_api(
+                "editMessageCaption",
+                {
+                    "inline_message_id": inline_mid,
+                    "caption": f"⚠️ خطا در جایگزینی فایل کامل «{title[:50]}»؛ از دکمه زیر دریافت کنید:",
+                    "reply_markup": fallback_kb,
+                },
+                timeout=15.0,
+            )
+    except Exception as exc:
+        log.exception("Unhandled error in _fulfill_inline_audio_message (%s): %s", th_short, exc)
+        await tg_api(
+            "editMessageCaption",
+            {
+                "inline_message_id": inline_mid,
+                "caption": "⚠️ خطای موقت در آماده‌سازی فایل صوتی؛ دوباره تلاش کنید.",
+                "reply_markup": fallback_kb,
+            },
+            timeout=15.0,
+        )
+    finally:
+        _inflight_inline_mids.discard(inline_mid)
+
+
 async def _process_chosen_inline_result(cir: Dict[str, Any]) -> None:
-    """
-    تبدیل آنی پیش‌نمایش صوتی به فایل MP3 واقعی با کاور در پی‌وی‌های دیگر و گروه‌ها
-    بلافاصله پس از انتخاب کاربر (نیازمند فعال بودن Inline Feedback = 100% در BotFather).
-    """
     res_id = str(cir.get("result_id") or "").strip()
     inline_mid = str(cir.get("inline_message_id") or "").strip()
     from_user = cir.get("from") or {}
     user_id = int(from_user.get("id") or 0)
+    log.info("chosen_inline_result received: res_id=%s has_mid=%s", res_id, bool(inline_mid))
 
     if not res_id.startswith("au_") or not inline_mid:
         return
-
     parts = res_id.split("_")
     th_short = parts[1] if len(parts) >= 2 else ""
-    meta = get_cached_track_meta(th_short)
-    if not meta:
-        await tg_api(
-            "editMessageCaption",
-            {
-                "inline_message_id": inline_mid,
-                "caption": "❌ اطلاعات این آهنگ منقضی شده؛ لطفاً دوباره جستجو کنید.",
-                "reply_markup": {"inline_keyboard": []},
-            },
-            timeout=15.0,
-        )
-        return
-
-    artist = str(meta.get("artist") or "").strip()
-    title = str(meta.get("title") or "").strip()
-    cover_url = str(meta.get("cover_url") or meta.get("thumb_url") or "").strip()
-    exp_dur = max(0, int(meta.get("duration") or 0))
-    th = str(meta.get("track_hash") or compute_track_hash(artist, title))
-    artist_kb = _build_music_artist_keyboard(artist) or {"inline_keyboard": []}
-    is_adm = _is_admin(user_id)
-
-    dl_fid = ""
-    from_cache = False
-
-    # ۱) بررسی کش file_id (با کنترل مدت‌زمان)
-    cached_m = await redis_pool.get_music_file_cache(th, bot_tag=BOT_TAG)
-    if (
-        cached_m
-        and cached_m.get("file_id")
-        and _is_track_duration_valid(int(cached_m.get("duration") or 0), exp_dur)
-    ):
-        dl_fid = str(cached_m["file_id"])
-        from_cache = True
-
-    # ۲) بررسی آرشیو دائمی و استخراج فوری file_id بدون دانلود روی سرور (با کنترل مدت‌زمان)
-    if not dl_fid:
-        arch = await redis_pool.lookup_music_archive(track_hash=th)
-        if (
-            arch
-            and arch.get("channel_id")
-            and arch.get("message_id")
-            and _is_track_duration_valid(int(arch.get("duration") or 0), exp_dur)
-        ):
-            dl_fid = await _resolve_dl_audio_file_id_from_archive(
-                int(arch["channel_id"]), int(arch["message_id"])
-            )
-            if dl_fid:
-                from_cache = True
-                _spawn_bg(
-                    redis_pool.save_music_file_cache(
-                        th,
-                        {
-                            "file_id": dl_fid,
-                            "artist": artist,
-                            "title": title,
-                            "duration": int(arch.get("duration") or exp_dur),
-                            "cover_url": cover_url,
-                        },
-                        bot_tag=BOT_TAG,
-                    )
-                )
-
-    # ۳) دانلود تازه با music_engine (با کنترل مدت‌زمان و عنوان) + آپلود با کاور به کانال آرشیو
-    if not dl_fid:
-        if user_id and not is_adm:
-            allowed, used, limit = await redis_pool.check_and_consume_quota(user_id, action="rec")
-            if not allowed:
-                await tg_api(
-                    "editMessageCaption",
-                    {
-                        "inline_message_id": inline_mid,
-                        "caption": f"⚠️ سقف روزانه دریافت موزیک شما ({used}/{limit}) پر شده است.",
-                        "reply_markup": {"inline_keyboard": []},
-                    },
-                    timeout=15.0,
-                )
-                return
-
-        music_res = await music_engine.resolve_and_download_music(
-            artist=artist,
-            title=title,
-            cover_url=cover_url,
-            bot_tag=BOT_TAG,
-            brand_tag=BOT_USERNAME,
-            bypass_cache=True,
-            expected_duration=exp_dur,
-        )
-        if music_res.ok:
-            if not music_res.cover_url and cover_url:
-                music_res.cover_url = cover_url
-            if music_res.cached_file_id:
-                dl_fid = music_res.cached_file_id
-            elif music_res.archive_channel_id and music_res.archive_message_id:
-                dl_fid = await _resolve_dl_audio_file_id_from_archive(
-                    music_res.archive_channel_id, music_res.archive_message_id
-                )
-            elif music_res.local_path and Path(music_res.local_path).exists():
-                _, dl_fid = await _upload_music_to_archive_channel(music_res)
-
-        if not dl_fid and user_id and not is_adm:
-            await redis_pool.refund_quota(user_id, action="rec")
-
-    if not dl_fid:
-        await tg_api(
-            "editMessageCaption",
-            {
-                "inline_message_id": inline_mid,
-                "caption": f"❌ فایل کامل «{title[:60]}» در منابع پیدا نشد.",
-                "reply_markup": {"inline_keyboard": []},
-            },
-            timeout=15.0,
-        )
-        return
-
-    edit_res = await tg_api(
-        "editMessageMedia",
-        {
-            "inline_message_id": inline_mid,
-            "media": {
-                "type": "audio",
-                "media": dl_fid,
-                "caption": _brand_footer(),
-            },
-            "reply_markup": artist_kb,
-        },
-        timeout=30.0,
-    )
-    if edit_res.get("ok"):
-        _spawn_bg(redis_pool.bump_stat("cache_hits" if from_cache else "downloads", 1))
-    else:
-        log.warning(
-            "editMessageMedia failed for inline %s (%s - %s): %s",
-            th_short,
-            artist,
-            title,
-            edit_res.get("description"),
-        )
+    await _fulfill_inline_audio_message(inline_mid, th_short, user_id)
 
 
 async def _process_inline_query(iq: Dict[str, Any]) -> None:
