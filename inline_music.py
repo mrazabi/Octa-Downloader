@@ -2,6 +2,7 @@
 ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه نهایی):
 - پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای روی تمام نتایج (حتی آهنگ‌های کش‌شده) با لینک مستقیم Deezer + تبدیل آنی M4A از iTunes/Shazam
 - دکمه فعال inlget:{th_short} برای جلوگیری از قفل شدن پیام روی حالت انتظار در پی‌وی‌ها و گروه‌ها
+- پشتیبان Redis ۲۴ ساعته برای متادیتای Inline جهت بقا پس از خواب کانتینر Serverless
 - حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
 - موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تشخیص دقیق «و» هم‌خوان و کسره اضافه + فامیلی‌های خوانندگان مطرح ایرانی)
 - رتبه‌بندی دقیق فارسی و لاتین/فینگلیش با یکسان‌سازی املایی (Farrokh == Farokh)، اولویت قطعی به تطابق عنوان+خواننده و جریمه نسخه‌های AI/تقلبی
@@ -34,10 +35,13 @@ _QUERY_CACHE: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict
 _TRACK_META_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
 
 _QUERY_CACHE_TTL = 600.0        # ۱۰ دقیقه (برای جلوگیری از انقضای لینک پیش‌نمایش Deezer)
-_TRACK_META_TTL = 7200.0        # ۲ ساعت
+_TRACK_META_TTL = 7200.0        # ۲ ساعت در RAM
+_TRACK_META_REDIS_TTL = 86400   # ۲۴ ساعت در Redis (بقا پس از خواب Serverless)
 _MAX_QUERY_CACHE = 300
 _MAX_TRACK_META = 5000
 _PAGE_SIZE = 15
+_PERSISTED_META_TS: OrderedDict[str, float] = OrderedDict()
+_INLINE_BG_TASKS: Set[asyncio.Task] = set()
 
 _HAS_PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
 _JUNK_ARTIST_RE = re.compile(
@@ -970,7 +974,7 @@ def _parse_smart_query(raw_query: str) -> Dict[str, Any]:
 
 
 # =========================================================
-# ۳. مدیریت کلاینت HTTP و کش‌های RAM
+# ۳. مدیریت کلاینت HTTP و کش‌های RAM + Redis (مقاوم در برابر خواب Serverless)
 # =========================================================
 
 def _get_http() -> httpx.AsyncClient:
@@ -990,6 +994,10 @@ def _get_http() -> httpx.AsyncClient:
 
 async def close_inline_music() -> None:
     global _http, _http_loop_id
+    for task in list(_INLINE_BG_TASKS):
+        if not task.done():
+            task.cancel()
+    _INLINE_BG_TASKS.clear()
     if _http and not _http.is_closed:
         try:
             await _http.aclose()
@@ -1066,6 +1074,80 @@ def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
         return None
     _TRACK_META_CACHE.move_to_end(key if key in _TRACK_META_CACHE else key[:16])
     return dict(data)
+
+
+async def _persist_page_track_metas(tracks: List[Dict[str, Any]]) -> None:
+    """ذخیره غیرمسدودکننده متادیتای صفحه نمایش‌داده‌شده در Redis برای بقا پس از خواب Serverless."""
+    if not tracks or not redis_pool.is_configured:
+        return
+    now = time.monotonic()
+    to_write: List[Tuple[str, Dict[str, Any]]] = []
+    for tr in tracks:
+        th = str(tr.get("track_hash") or "").strip()
+        th_short = th[:16]
+        if not th_short:
+            continue
+        prev_ts = _PERSISTED_META_TS.get(th_short, 0.0)
+        if prev_ts and (now - prev_ts) < 3600.0:
+            continue
+        _PERSISTED_META_TS[th_short] = now
+        _PERSISTED_META_TS.move_to_end(th_short)
+        while len(_PERSISTED_META_TS) > _MAX_TRACK_META:
+            _PERSISTED_META_TS.popitem(last=False)
+        compact = {
+            "track_hash": th,
+            "artist": str(tr.get("artist") or "").strip(),
+            "title": str(tr.get("title") or "").strip(),
+            "duration": int(tr.get("duration") or 0),
+            "thumb_url": str(tr.get("thumb_url") or ""),
+            "cover_url": str(tr.get("cover_url") or ""),
+            "preview_mp3": str(tr.get("preview_mp3") or ""),
+            "preview_m4a": str(tr.get("preview_m4a") or ""),
+        }
+        to_write.append((f"octa:inl_meta:{th_short}", compact))
+
+    if not to_write:
+        return
+    await asyncio.gather(
+        *(
+            redis_pool.set_json(
+                k, payload, ttl=_TRACK_META_REDIS_TTL, use_core=False, ram_ttl=3600.0
+            )
+            for k, payload in to_write
+        ),
+        return_exceptions=True,
+    )
+
+
+def _schedule_persist_page_metas(tracks: List[Dict[str, Any]]) -> None:
+    if not tracks or not redis_pool.is_configured:
+        return
+    try:
+        task = asyncio.create_task(_persist_page_track_metas(list(tracks)))
+        _INLINE_BG_TASKS.add(task)
+        task.add_done_callback(_INLINE_BG_TASKS.discard)
+    except RuntimeError:
+        pass
+
+
+async def get_cached_track_meta_async(track_hash: str) -> Optional[Dict[str, Any]]:
+    """خواندن متادیتای ترک از RAM و در صورت خوابیدن کانتینر Serverless، بازیابی خودکار از Redis."""
+    hit = get_cached_track_meta(track_hash)
+    if hit is not None:
+        return hit
+    key = (track_hash or "").strip()[:16]
+    if not key or not redis_pool.is_configured:
+        return None
+    try:
+        data = await redis_pool.get_json(f"octa:inl_meta:{key}", use_core=False, ram_ttl=3600.0)
+        if isinstance(data, dict) and data.get("title"):
+            if not data.get("track_hash"):
+                data["track_hash"] = track_hash.strip()
+            _save_track_meta(data)
+            return dict(data)
+    except Exception as exc:
+        log.debug("Inline meta Redis fallback failed for %s: %s", key, exc)
+    return None
 
 
 # =========================================================
@@ -1537,6 +1619,7 @@ async def build_inline_query_results(
     page = all_tracks[offset : offset + _PAGE_SIZE]
     next_offset = str(offset + _PAGE_SIZE) if (offset + _PAGE_SIZE) < len(all_tracks) else ""
     in_bot_chat = (chat_type == "sender")
+    _schedule_persist_page_metas(page)
 
     # در پی‌وی‌های دیگر و گروه‌ها، همه نتایج به‌صورت یکدست از نوع audio برمی‌گردند
     cached_fids: Dict[str, str] = {}
