@@ -3,7 +3,7 @@ Weekly & On-Demand Chart Pre-Warm Seeder for Octa Music Archive (Method 2).
 - Collects trending tracks from Shazam Charts, Deezer Chart, Apple Music RSS, and Persian music portals.
 - Skips tracks already archived in Redis (dual-key: shazam_key + track_hash).
 - Downloads & tags via music_engine, fingerprints with Shazam to ensure shazam_key is indexed,
-  uploads to MUSIC_ARCHIVE_CHANNEL_ID, and indexes permanently in Redis.
+  uploads to MUSIC_ARCHIVE_CHANNEL_ID with album cover thumbnail, and indexes permanently in Redis.
 - 100% English console logs for clean GitHub Actions & Windows CMD output.
 """
 
@@ -254,19 +254,83 @@ async def _fingerprint_local_mp3(mp3_path: Path, duration: int) -> Tuple[str, st
             pass
 
 
+async def _fetch_cover_thumb_bytes(
+    client: httpx.AsyncClient, cover_url: str
+) -> Optional[bytes]:
+    """Download album cover and ensure a Telegram-compliant JPEG thumbnail (<= 195 KB)."""
+    u = (cover_url or "").strip()
+    if not u.startswith(("https://", "http://")):
+        return None
+    u_opt = (
+        u.replace("1000x1000", "250x250")
+        .replace("600x600bb", "250x250bb")
+        .replace("500x500", "250x250")
+    )
+    raw: Optional[bytes] = None
+    try:
+        resp = await client.get(u_opt, timeout=6.0, follow_redirects=True)
+        if resp.status_code != 200 and u_opt != u:
+            resp = await client.get(u, timeout=6.0, follow_redirects=True)
+        if resp.status_code == 200 and 1024 <= len(resp.content) <= 5 * 1024 * 1024:
+            raw = resp.content
+    except Exception as exc:
+        log.debug("Cover thumbnail download skipped: %s", exc)
+        return None
+
+    if not raw:
+        return None
+    if len(raw) <= 195 * 1024 and raw[:2] == b"\xff\xd8":
+        return raw
+
+    in_p, out_p = "", ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".img", dir=str(temp_store.base_dir), delete=False) as tf:
+            tf.write(raw)
+            in_p = tf.name
+        out_p = f"{in_p}_thumb.jpg"
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", in_p,
+            "-vf", "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+            "-q:v", "4", "-frames:v", "1", out_p,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        if proc.returncode == 0 and os.path.exists(out_p) and os.path.getsize(out_p) <= 195 * 1024:
+            return Path(out_p).read_bytes()
+    except Exception as exc:
+        log.debug("Cover thumbnail resize skipped: %s", exc)
+    finally:
+        for p in (in_p, out_p):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    return None
+
+
 async def _upload_audio_to_archive(
     client: httpx.AsyncClient,
     file_path: Path,
     artist: str,
     title: str,
     duration: int,
+    cover_url: str = "",
 ) -> Optional[int]:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendAudio"
     caption = f"🎵 {artist} - {title}".strip(" -")[:1024]
+    thumb_bytes = await _fetch_cover_thumb_bytes(client, cover_url)
 
     for attempt in range(3):
         try:
             with file_path.open("rb") as fp:
+                files_payload: Dict[str, Any] = {
+                    "audio": (file_path.name, fp, "audio/mpeg"),
+                }
+                if thumb_bytes:
+                    files_payload["thumbnail"] = ("thumb.jpg", thumb_bytes, "image/jpeg")
                 resp = await client.post(
                     url,
                     data={
@@ -276,7 +340,7 @@ async def _upload_audio_to_archive(
                         "performer": artist[:120] or BRAND_TAG,
                         "duration": str(int(duration or 0)),
                     },
-                    files={"audio": (file_path.name, fp, "audio/mpeg")},
+                    files=files_payload,
                     timeout=120.0,
                 )
             data = resp.json()
@@ -413,12 +477,14 @@ async def main() -> None:
                             log.info("  -> Linked alias to existing archive entry (shz=%s)", final_shz)
                             continue
 
+                final_cover = res.cover_url or shz_cover or tr.cover_url
                 arch_mid = await _upload_audio_to_archive(
                     client=client,
                     file_path=local_p,
                     artist=res.artist or tr.artist,
                     title=res.title or tr.title,
                     duration=res.duration,
+                    cover_url=final_cover,
                 )
                 if not arch_mid:
                     failed += 1
@@ -433,7 +499,7 @@ async def main() -> None:
                     shazam_key=final_shz,
                     track_hash=th,
                     duration=res.duration,
-                    cover_url=res.cover_url or shz_cover or tr.cover_url,
+                    cover_url=final_cover,
                     source=f"prewarm:{tr.source}",
                 )
 
