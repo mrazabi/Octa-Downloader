@@ -1,9 +1,9 @@
 """
 ماژول جستجوی Inline خواننده و آهنگ برای @octadownloaderbot (نسخه نهایی):
-- پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای روی تمام نتایج (حتی آهنگ‌های کش‌شده) با لینک مستقیم Deezer + تبدیل آنی M4A از iTunes/Shazam
+- پخش پیش‌نمایش واقعی ۳۰ ثانیه‌ای روی تمام نتایج (حتی آهنگ‌های کش‌شده و آرشیوشده) همراه با بررسی اعتبار زمانی (exp) لینک Deezer
+- استعلام دسته‌ای یکپارچه (get_many_json) روی کش file_id و آرشیو دائمی مشترک (octa:m_arch:txt:*) در یک رفت‌وبرگشت
 - دکمه فعال inlget:{th_short} برای جلوگیری از قفل شدن پیام روی حالت انتظار در پی‌وی‌ها و گروه‌ها
-- پشتیبان Redis ۲۴ ساعته برای متادیتای Inline جهت بقا پس از خواب کانتینر Serverless
-- حذف کامل آیکون زشت پیش‌فرض روی پیام‌های راهنما، خطا و آهنگ‌های بدون کاور
+- پشتیبان Redis ۲۴ ساعته برای متادیتای Inline جهت بقا پس از خواب کانتینر Serverless + پاک‌سازی ایمن تسک‌های لغوشده
 - موتور هوشمند فارسی ← فینگلیش (واژه‌نامه پرتکرار + تشخیص دقیق «و» هم‌خوان و کسره اضافه + فامیلی‌های خوانندگان مطرح ایرانی)
 - رتبه‌بندی دقیق فارسی و لاتین/فینگلیش با یکسان‌سازی املایی (Farrokh == Farokh)، اولویت قطعی به تطابق عنوان+خواننده و جریمه نسخه‌های AI/تقلبی
 """
@@ -34,7 +34,7 @@ _QUERY_CACHE: OrderedDict[str, Tuple[float, List[Dict[str, Any]]]] = OrderedDict
 # کش متادیتای آهنگ‌های نمایش‌داده‌شده (track_hash و track_hash[:16] -> track_dict)
 _TRACK_META_CACHE: OrderedDict[str, Tuple[float, Dict[str, Any]]] = OrderedDict()
 
-_QUERY_CACHE_TTL = 600.0        # ۱۰ دقیقه (برای جلوگیری از انقضای لینک پیش‌نمایش Deezer)
+_QUERY_CACHE_TTL = 300.0        # ۵ دقیقه (حفظ تازگی لینک‌های امضاشده پیش‌نمایش Deezer)
 _TRACK_META_TTL = 7200.0        # ۲ ساعت در RAM
 _TRACK_META_REDIS_TTL = 86400   # ۲۴ ساعت در Redis (بقا پس از خواب Serverless)
 _MAX_QUERY_CACHE = 300
@@ -44,6 +44,7 @@ _PERSISTED_META_TS: OrderedDict[str, float] = OrderedDict()
 _INLINE_BG_TASKS: Set[asyncio.Task] = set()
 
 _HAS_PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")
+_PREVIEW_EXP_RE = re.compile(r"(?:[?&~;=]|^)exp=(\d{9,12})(?:\D|$)", re.IGNORECASE)
 _JUNK_ARTIST_RE = re.compile(
     r"^(?:unknown|various\s*artists?|music|audio|track|song|@?\w*bot)$",
     re.IGNORECASE,
@@ -994,9 +995,11 @@ def _get_http() -> httpx.AsyncClient:
 
 async def close_inline_music() -> None:
     global _http, _http_loop_id
-    for task in list(_INLINE_BG_TASKS):
-        if not task.done():
-            task.cancel()
+    pending = [t for t in list(_INLINE_BG_TASKS) if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
     _INLINE_BG_TASKS.clear()
     if _http and not _http.is_closed:
         try:
@@ -1021,6 +1024,21 @@ def _valid_http_url(url: str) -> str:
     return u if u.startswith(("https://", "http://")) else ""
 
 
+def _is_preview_url_fresh(url: str, margin_sec: float = 60.0) -> bool:
+    """بررسی اعتبار زمانی لینک‌های امضاشده پیش‌نمایش (مانند پارامتر exp در توکن hdnea دیزر)."""
+    u = _valid_http_url(url)
+    if not u:
+        return False
+    m = _PREVIEW_EXP_RE.search(u)
+    if not m:
+        return True
+    try:
+        exp_ts = int(m.group(1))
+        return exp_ts > (time.time() + margin_sec)
+    except (TypeError, ValueError):
+        return True
+
+
 def _fmt_dur(sec: int) -> str:
     s = max(0, int(sec or 0))
     if s <= 0:
@@ -1043,6 +1061,12 @@ def _get_query_cache(q_norm: str) -> Optional[List[Dict[str, Any]]]:
     if (time.monotonic() - ts) > _QUERY_CACHE_TTL:
         _QUERY_CACHE.pop(q_norm, None)
         return None
+    # اگر لینک پیش‌نمایش امضاشده Deezer در نتایج کش‌شده منقضی شده باشد، کش را ابطال کن تا لینک تازه بگیرد
+    for tr in data[:5]:
+        pmp3 = str(tr.get("preview_mp3") or "")
+        if pmp3 and not _is_preview_url_fresh(pmp3, margin_sec=60.0):
+            _QUERY_CACHE.pop(q_norm, None)
+            return None
     _QUERY_CACHE.move_to_end(q_norm)
     return data
 
@@ -1065,14 +1089,15 @@ def get_cached_track_meta(track_hash: str) -> Optional[Dict[str, Any]]:
     key = (track_hash or "").strip()
     if not key:
         return None
-    item = _TRACK_META_CACHE.get(key) or _TRACK_META_CACHE.get(key[:16])
+    actual_key = key if key in _TRACK_META_CACHE else key[:16]
+    item = _TRACK_META_CACHE.get(actual_key)
     if not item:
         return None
     ts, data = item
     if (time.monotonic() - ts) > _TRACK_META_TTL:
-        _TRACK_META_CACHE.pop(key, None)
+        _TRACK_META_CACHE.pop(actual_key, None)
         return None
-    _TRACK_META_CACHE.move_to_end(key if key in _TRACK_META_CACHE else key[:16])
+    _TRACK_META_CACHE.move_to_end(actual_key)
     return dict(data)
 
 
@@ -1119,13 +1144,19 @@ async def _persist_page_track_metas(tracks: List[Dict[str, Any]]) -> None:
     )
 
 
+def _on_bg_task_done(task: asyncio.Task) -> None:
+    _INLINE_BG_TASKS.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
 def _schedule_persist_page_metas(tracks: List[Dict[str, Any]]) -> None:
     if not tracks or not redis_pool.is_configured:
         return
     try:
         task = asyncio.create_task(_persist_page_track_metas(list(tracks)))
         _INLINE_BG_TASKS.add(task)
-        task.add_done_callback(_INLINE_BG_TASKS.discard)
+        task.add_done_callback(_on_bg_task_done)
     except RuntimeError:
         pass
 
@@ -1509,6 +1540,8 @@ async def search_artist_or_tracks(query: str) -> List[Dict[str, Any]]:
     done, pending = await asyncio.wait(task_objs, timeout=3.5)
     for p in pending:
         p.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
     batches: List[Any] = []
     for d in done:
@@ -1621,16 +1654,28 @@ async def build_inline_query_results(
     in_bot_chat = (chat_type == "sender")
     _schedule_persist_page_metas(page)
 
-    # در پی‌وی‌های دیگر و گروه‌ها، همه نتایج به‌صورت یکدست از نوع audio برمی‌گردند
+    # استعلام دسته‌ای یکپارچه (Pipeline روی نودها) برای هر دو لایه کش file_id و آرشیو دائمی مشترک
     cached_fids: Dict[str, str] = {}
+    archived_hashes: Set[str] = set()
     if not in_bot_chat and page:
-        checks = await asyncio.gather(
-            *(redis_pool.get_music_file_cache(tr["track_hash"], bot_tag=bot_tag) for tr in page),
-            return_exceptions=True,
-        )
-        for tr, chk in zip(page, checks):
-            if isinstance(chk, dict) and chk.get("file_id"):
-                cached_fids[tr["track_hash"]] = str(chk["file_id"])
+        keys_to_fetch: List[str] = []
+        for tr in page:
+            th_i = str(tr["track_hash"])
+            keys_to_fetch.append(f"octa:music_fid:{bot_tag}:{th_i}")
+            keys_to_fetch.append(f"octa:m_arch:txt:{th_i}")
+        fetched = await redis_pool.get_many_json(keys_to_fetch, ram_ttl=600.0)
+        for tr in page:
+            th_i = str(tr["track_hash"])
+            fid_entry = fetched.get(f"octa:music_fid:{bot_tag}:{th_i}")
+            if isinstance(fid_entry, dict) and fid_entry.get("file_id"):
+                cached_fids[th_i] = str(fid_entry["file_id"])
+            arch_entry = fetched.get(f"octa:m_arch:txt:{th_i}")
+            if (
+                isinstance(arch_entry, dict)
+                and arch_entry.get("channel_id")
+                and arch_entry.get("message_id")
+            ):
+                archived_hashes.add(th_i)
 
     results: List[Dict[str, Any]] = []
     for idx, tr in enumerate(page):
@@ -1660,10 +1705,11 @@ async def build_inline_query_results(
             results.append(article)
             continue
 
-        # حالت ۲: در پی‌وی دیگران یا گروه -> اولویت با پیش‌نمایش واقعی ۳۰ ثانیه‌ای (حتی برای فایل‌های کش‌شده)
-        # تا دکمه پخش پیش‌نمایش روی همه نتایج یکدست نمایش داده شود و پس از ارسال، کش‌شده‌ها زیر ۰.۳ ثانیه به فایل کامل تبدیل شوند
-        is_cached = th in cached_fids
-        prev_mp3 = _valid_http_url(str(tr.get("preview_mp3") or ""))
+        # حالت ۲: در پی‌وی دیگران یا گروه -> اولویت با پیش‌نمایش واقعی ۳۰ ثانیه‌ای (با بررسی تازگی لینک امضاشده)
+        has_fid_cache = th in cached_fids
+        is_instant_ready = has_fid_cache or (th in archived_hashes)
+        raw_prev_mp3 = str(tr.get("preview_mp3") or "")
+        prev_mp3 = _valid_http_url(raw_prev_mp3) if _is_preview_url_fresh(raw_prev_mp3) else ""
         prev_m4a = _valid_http_url(str(tr.get("preview_m4a") or ""))
 
         if prev_mp3:
@@ -1679,10 +1725,10 @@ async def build_inline_query_results(
         if audio_src:
             cap_wait = (
                 f"⚡ در حال ارسال نسخه کامل «{title[:60]}»..."
-                if is_cached
+                if is_instant_ready
                 else f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»..."
             )
-            btn_wait = "⚡ در حال ارسال نسخه کامل..." if is_cached else "⏳ در حال دریافت نسخه کامل..."
+            btn_wait = "⚡ در حال ارسال نسخه کامل..." if is_instant_ready else "⏳ در حال دریافت نسخه کامل..."
             item_preview: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"au_{th_short}_{offset + idx}",
@@ -1702,7 +1748,7 @@ async def build_inline_query_results(
             continue
 
         # حالت ۳: نبود لینک پیش‌نمایش ولی فایل در کش file_id موجود است -> ارسال آنی MP3 واقعی
-        if is_cached:
+        if has_fid_cache:
             item_audio: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"ca_{th_short}_{offset + idx}",
@@ -1723,18 +1769,24 @@ async def build_inline_query_results(
             results.append(item_audio)
             continue
 
-        # حالت ۴: نبود لینک پیش‌نمایش و نبود کش -> صوت موقت loading.mp3 و تبدیل آنی به نسخه کامل
+        # حالت ۴: نبود لینک پیش‌نمایش و نبود کش file_id -> صوت موقت loading.mp3 و تبدیل آنی به نسخه کامل
         if base_url:
+            cap_load = (
+                f"⚡ در حال ارسال نسخه کامل «{title[:60]}»..."
+                if is_instant_ready
+                else f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»..."
+            )
+            btn_load = "⚡ در حال ارسال نسخه کامل..." if is_instant_ready else "⏳ در حال دریافت نسخه کامل..."
             item_pending: Dict[str, Any] = {
                 "type": "audio",
                 "id": f"au_{th_short}_{offset + idx}",
                 "audio_url": f"{base_url}/inline/loading.mp3",
                 "title": title[:80],
                 "performer": artist[:80],
-                "caption": f"⏳ در حال آماده‌سازی نسخه کامل «{title[:60]}»...",
+                "caption": cap_load,
                 "reply_markup": {
                     "inline_keyboard": [
-                        [{"text": "⏳ در حال دریافت نسخه کامل...", "callback_data": f"inlget:{th_short}"}]
+                        [{"text": btn_load, "callback_data": f"inlget:{th_short}"}]
                     ]
                 },
             }
