@@ -8,6 +8,7 @@
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
 - دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
 - پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلیدهای زنده Userbot و پیش‌واکشی موزیک
+- Fallback خودکار به میکروسرویس MTProto در صورت عبور حجم واقعی فایل‌های HD از سقف ۵۰ مگابایت
 - Worker API امن و کامل برای @AIOctabot (شامل /api/download، /api/recognize، /api/music_retry، /api/music_archive/save و Lazy Caption)
 """
 
@@ -2529,13 +2530,54 @@ async def _handle_user_social_link(
                         job_id=job.job_id,
                     )
                     if s0.too_large:
-                        await _stop_progress_ui()
-                        if not is_hd_tier and not is_adm:
-                            await redis_pool.refund_quota(user_id, action="dl")
-                        await credits_manager.refund_credits(reservation)
-                        await _reply_or_edit_error("❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت است.")
-                        return
-                    if rec and rec.path.exists():
+                        if is_hd_tier and is_mtproto_ready(settings) and BRIDGE_CHANNEL_ID:
+                            cap_ok, used_mb, cap_mb = await credits_manager.check_global_daily_cap(
+                                estimated_mb=65, is_admin=is_adm
+                            )
+                            if not cap_ok:
+                                await _stop_progress_ui()
+                                await credits_manager.refund_credits(reservation)
+                                await _reply_or_edit_error(
+                                    f"⚠️ ظرفیت روزانه سرور دانلود فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
+                                    f"• فایل‌های زیر ۵۰ مگابایت، 480p، MP3 و آرشیو کش‌شده همچنان فعال هستند.\n"
+                                    f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
+                                )
+                                return
+
+                            max_mb_cfg = (
+                                int(settings.max_1080_mb) if q == "1080" else int(settings.max_720_mb)
+                            )
+                            ok_mt, br_mt, err_mt = await delegate_to_mtproto_uploader(
+                                source_url=result.canonical_url,
+                                quality=q,
+                                max_mb=max_mb_cfg,
+                                bridge_channel_id=BRIDGE_CHANNEL_ID,
+                                format_selector=s0.format_selector,
+                                width=s0.width,
+                                height=s0.height,
+                                duration=s0.duration,
+                                job_id=job.job_id,
+                            )
+                            if ok_mt and br_mt:
+                                _spawn_bg(redis_pool.save_bridge_cache(cache_hash, {"items": [br_mt]}))
+                                _spawn_bg(
+                                    credits_manager.record_global_upload_mb(
+                                        int(br_mt.get("size_bytes") or s0.size_bytes or 0)
+                                    )
+                                )
+                                sent_ok, _, last_err = await _deliver_from_bridge(
+                                    chat_id, [br_mt], footer, kb, message_id
+                                )
+                            else:
+                                last_err = err_mt or "آپلود فایل سنگین توسط سرویس کمکی ناموفق بود."
+                        else:
+                            await _stop_progress_ui()
+                            if not is_hd_tier and not is_adm:
+                                await redis_pool.refund_quota(user_id, action="dl")
+                            await credits_manager.refund_credits(reservation)
+                            await _reply_or_edit_error("❌ حجم فایل بیش از سقف مجاز ۵۰ مگابایت است.")
+                            return
+                    elif rec and rec.path.exists():
                         try:
                             if s0.needs_bridge and BRIDGE_CHANNEL_ID:
                                 br = await _upload_slide_to_bridge(
@@ -4889,6 +4931,59 @@ async def worker_download(
                 quality=q,
                 job_id=job_id,
             )
+            if sl.too_large and is_hd_tier and req.use_bridge and is_mtproto_ready(settings) and BRIDGE_CHANNEL_ID:
+                cap_ok, used_mb, cap_mb = await credits_manager.check_global_daily_cap(
+                    estimated_mb=65, is_admin=is_adm
+                )
+                if not cap_ok:
+                    await credits_manager.refund_credits(reservation)
+                    job_registry.finish(job_id, "error")
+                    return {
+                        "ok": False,
+                        "url_hash": url_hash,
+                        "error": (
+                            f"⚠️ ظرفیت روزانه سرور فایل‌های سنگین ({used_mb}/{cap_mb} MB) تکمیل شده است.\n"
+                            f"• دانلود 480p، MP3 و آرشیو کش‌شده همچنان فعال است.\n"
+                            f"🕒 ریست خودکار: {credits_manager.time_until_reset_fa()} دیگر"
+                        ),
+                    }
+
+                max_mb_cfg = (
+                    int(settings.max_1080_mb) if q == "1080" else int(settings.max_720_mb)
+                )
+                ok_mt, br_mt, err_mt = await delegate_to_mtproto_uploader(
+                    source_url=result.canonical_url,
+                    quality=q,
+                    max_mb=max_mb_cfg,
+                    bridge_channel_id=BRIDGE_CHANNEL_ID,
+                    format_selector=sl.format_selector,
+                    width=sl.width,
+                    height=sl.height,
+                    duration=sl.duration,
+                    job_id=job_id,
+                )
+                if not ok_mt or not br_mt:
+                    await credits_manager.refund_credits(reservation)
+                    job_registry.finish(job_id, "error")
+                    return {
+                        "ok": False,
+                        "url_hash": url_hash,
+                        "error": err_mt or "آپلود فایل سنگین توسط سرویس کمکی ناموفق بود.",
+                    }
+
+                _spawn_bg(
+                    credits_manager.record_global_upload_mb(
+                        int(br_mt.get("size_bytes") or sl.size_bytes or 0)
+                    )
+                )
+                bridge_items_all.append(br_mt)
+                sdict["too_large"] = False
+                sdict["delivery"] = "bridge"
+                sdict["bridge"] = br_mt
+                sdict["size_bytes"] = int(br_mt.get("size_bytes") or sl.size_bytes or 0)
+                out_slides.append(sdict)
+                continue
+
             if sl.too_large or not rec:
                 sdict["too_large"] = sl.too_large
                 sdict["delivery"] = "too_large" if sl.too_large else "direct_url"
