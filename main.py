@@ -8,7 +8,7 @@
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
 - دکمه هوشمند ۳ مرحله‌ای «❌ موزیک اشتباه بود؟» با لیست سیاه و اسکن پنجره‌های زمانی مختلف
 - پنل مدیریتی خوانا و تمام‌عرض (/panel) + صفحه ویرایش اختصاصی + کلیدهای زنده Userbot و پیش‌واکشی موزیک
-- Worker API امن و کامل برای @AIOctabot (شامل /api/download، /api/recognize، /api/music_retry و Lazy Caption)
+- Worker API امن و کامل برای @AIOctabot (شامل /api/download، /api/recognize، /api/music_retry، /api/music_archive/save و Lazy Caption)
 """
 
 from __future__ import annotations
@@ -3997,12 +3997,28 @@ class WorkerMusicSearchRequest(BaseModel):
     query: str = ""
     artist: str = ""
     title: str = ""
+    alt_artist: str = ""
+    alt_title: str = ""
     lyrics_query: str = ""
     cover_url: str = ""
     shazam_key: str = ""
     expected_duration: int = 0
+    bypass_cache: bool = False
     bot_tag: str = "main"
     brand_tag: str = MAIN_BOT_USERNAME
+
+
+class WorkerMusicArchiveSaveRequest(BaseModel):
+    channel_id: int
+    message_id: int
+    artist: str = ""
+    title: str = ""
+    alt_artist: str = ""
+    alt_title: str = ""
+    shazam_key: str = ""
+    duration: int = 0
+    cover_url: str = ""
+    source: str = "organic_main"
 
 
 class WorkerRefundRequest(BaseModel):
@@ -4348,6 +4364,53 @@ async def worker_lookup_music_archive(
     if hit:
         return {"ok": True, "found": True, "entry": hit}
     return {"ok": True, "found": False, "entry": None}
+
+
+@app.post("/api/music_archive/save")
+async def worker_save_music_archive(
+    req: WorkerMusicArchiveSaveRequest,
+    x_worker_secret: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """ثبت دائمی دوکلیدی (انگلیسی + فارسی + Shazam) روی استخر ۱۲ نودی Redis."""
+    _verify_worker_secret(x_worker_secret)
+    if not req.channel_id or not req.message_id:
+        return {"ok": False}
+
+    primary_th = compute_track_hash(req.artist, req.title) if (req.artist or req.title) else ""
+    alt_th = compute_track_hash(req.alt_artist, req.alt_title) if (req.alt_artist or req.alt_title) else ""
+
+    tasks = []
+    if primary_th:
+        tasks.append(
+            redis_pool.save_music_archive(
+                channel_id=req.channel_id,
+                message_id=req.message_id,
+                artist=req.artist,
+                title=req.title,
+                shazam_key=req.shazam_key,
+                track_hash=primary_th,
+                duration=req.duration,
+                cover_url=req.cover_url,
+                source=req.source,
+            )
+        )
+    if alt_th and alt_th != primary_th:
+        tasks.append(
+            redis_pool.save_music_archive(
+                channel_id=req.channel_id,
+                message_id=req.message_id,
+                artist=req.alt_artist or req.artist,
+                title=req.alt_title or req.title,
+                shazam_key=req.shazam_key,
+                track_hash=alt_th,
+                duration=req.duration,
+                cover_url=req.cover_url,
+                source=f"{req.source}_alias",
+            )
+        )
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return {"ok": bool(tasks)}
 
 
 @app.post("/api/temp/delete")
@@ -5136,6 +5199,7 @@ async def worker_music_search(
         cover_url=req.cover_url,
         shazam_key=req.shazam_key,
         expected_duration=req.expected_duration,
+        bypass_cache=req.bypass_cache,
         bot_tag=req.bot_tag,
         brand_tag=req.brand_tag,
     )
@@ -5146,6 +5210,35 @@ async def worker_music_search(
         and music_res.local_path
     ):
         await _upload_music_to_archive_channel(music_res)
+
+    # ثبت هم‌زمان کلید فارسی/جایگزین و کلید غنی‌شده در استخر ۱۲ نودی Redis
+    if music_res.ok and music_res.archive_channel_id and music_res.archive_message_id:
+        extra_hashes: Set[str] = set()
+        base_th = music_res.track_hash
+        if req.alt_artist or req.alt_title:
+            alt_th = compute_track_hash(req.alt_artist, req.alt_title)
+            if alt_th and alt_th != base_th:
+                extra_hashes.add(alt_th)
+        if music_res.artist or music_res.title:
+            enr_th = compute_track_hash(music_res.artist, music_res.title)
+            if enr_th and enr_th != base_th:
+                extra_hashes.add(enr_th)
+
+        for eh in extra_hashes:
+            _spawn_bg(
+                redis_pool.save_music_archive(
+                    channel_id=music_res.archive_channel_id,
+                    message_id=music_res.archive_message_id,
+                    artist=music_res.artist or req.artist or req.alt_artist,
+                    title=music_res.title or req.title or req.alt_title,
+                    shazam_key=music_res.shazam_key,
+                    track_hash=eh,
+                    duration=music_res.duration,
+                    cover_url=music_res.cover_url,
+                    source="worker_alias",
+                )
+            )
+
     return music_res.to_public_dict()
 
 
