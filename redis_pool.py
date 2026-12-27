@@ -3,10 +3,10 @@
 
 مسئولیت‌ها:
 1. یکسان‌سازی کامل لینک‌های سوشال و محاسبه هش یکتا.
-2. آرشیو دائمی دوکلیدی موزیک (بر اساس Shazam Track Key و Artist|Title) بدون انقضا و مشترک بین هر دو ربات.
-3. خواندن یکجای اطلاعات پست در یک Pipeline واحد جهت کاهش ۵ برابری تأخیر Upstash.
-4. مدیریت وضعیت تلاش مجدد ۳ مرحله‌ای دکمه «موزیک اشتباه بود؟» و ابطال کش اشتباه.
-5. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core) و Sharding هوشمند روی اکانت‌های اضافه.
+2. آرشیو دائمی دوکلیدی موزیک (بر اساس Shazam Track Key و Artist|Title + هش جایگزین) بدون انقضا و مشترک بین هر دو ربات.
+3. خواندن یکجای اطلاعات پست با گروه‌بندی Pipeline روی نودها جهت کاهش چشمگیر تأخیر Upstash.
+4. مدیریت وضعیت تلاش مجدد ۳ مرحله‌ای دکمه «موزیک اشتباه بود؟» و ابطال کامل کش و پیوند آرشیوی اشتباه.
+5. نگهداری داده‌های حیاتی (کاربران، سهمیه روزانه، آمار) روی اکانت اصلی (Core) با حداقل مصرف دستور و Sharding هوشمند روی اکانت‌های اضافه.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
+import config as _cfg
 from config import (
     ADMIN_USER_ID,
     BOT_CACHE_TAG,
@@ -41,6 +42,14 @@ from config import (
 log = logging.getLogger("octa.redis_pool")
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+
+_ADMIN_ID_SET: Set[int] = set(getattr(_cfg, "ADMIN_USER_IDS", []) or [])
+if ADMIN_USER_ID:
+    _ADMIN_ID_SET.add(int(ADMIN_USER_ID))
+
+_DEFAULT_REDIS_TIMEOUT: float = float(getattr(_cfg, "REDIS_TIMEOUT_SECONDS", 6.0) or 6.0)
+_MAX_SEEN_USERS = 10000
+_MAX_META_LOCKS = 500
 
 QUOTA_HINTS: Tuple[str, ...] = (
     "max requests",
@@ -76,7 +85,7 @@ _IG_MEDIA_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _X_STATUS_PATH_RE = re.compile(
-    r"^/([^/]+)/status/(\d+)/?$",
+    r"^/([^/]+)/status/(\d+)(?:/(?:photo|video)/\d+)?/?$",
     re.IGNORECASE,
 )
 
@@ -151,6 +160,10 @@ def normalize_social_url(raw_url: str) -> str:
             short_id = path.split("/shorts/", 1)[1].strip("/").split("/")[0]
             if short_id:
                 return f"https://youtube.com/shorts/{short_id}"
+        if path.startswith("/live/"):
+            live_id = path.split("/live/", 1)[1].strip("/").split("/")[0]
+            if live_id:
+                return f"https://youtube.com/watch?v={live_id}"
         query_map = dict(parse_qsl(parts.query, keep_blank_values=False))
         if query_map.get("v"):
             return f"https://youtube.com/watch?v={query_map['v']}"
@@ -305,14 +318,15 @@ class MultiAccountRedisPool:
         self,
         core_account: Optional[RedisAccount],
         extra_accounts: Sequence[RedisAccount],
-        request_timeout: float = 6.0,
+        request_timeout: float = _DEFAULT_REDIS_TIMEOUT,
     ) -> None:
         self._core: Optional[RedisNode] = RedisNode(core_account) if core_account else None
         self._pool: List[RedisNode] = [RedisNode(acc) for acc in extra_accounts]
         self._timeout = request_timeout
 
         self._ram = MemoryCache(RAM_CACHE_MAX_ITEMS)
-        self._seen_users: Set[int] = set()
+        self._seen_users: OrderedDict[int, None] = OrderedDict()
+        self._meta_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._fallback_quotas: Dict[str, int] = {}
         self._fallback_stats: Dict[str, int] = {}
         self._quota_day: str = today_tehran_str()
@@ -328,6 +342,20 @@ class MultiAccountRedisPool:
     def is_single_node(self) -> bool:
         total = (1 if self._core else 0) + len(self._pool)
         return total == 1
+
+    def _get_meta_lock(self, url_hash: str) -> asyncio.Lock:
+        lock = self._meta_locks.get(url_hash)
+        if lock is not None:
+            self._meta_locks.move_to_end(url_hash)
+            return lock
+        lock = asyncio.Lock()
+        self._meta_locks[url_hash] = lock
+        while len(self._meta_locks) > _MAX_META_LOCKS:
+            oldest_k, oldest_lock = next(iter(self._meta_locks.items()))
+            if oldest_lock.locked():
+                break
+            self._meta_locks.pop(oldest_k, None)
+        return lock
 
     def _client(self) -> httpx.AsyncClient:
         current_loop = id(asyncio.get_running_loop())
@@ -388,29 +416,37 @@ class MultiAccountRedisPool:
             "Authorization": f"Bearer {node.account.token}",
             "Content-Type": "application/json",
         }
-        started = time.monotonic()
-        try:
-            resp = await self._client().post(node.account.url, headers=headers, json=cmd)
-            ms = (time.monotonic() - started) * 1000.0
-            raw = resp.text or ""
+        for attempt in range(2):
+            started = time.monotonic()
+            try:
+                resp = await self._client().post(node.account.url, headers=headers, json=cmd)
+                ms = (time.monotonic() - started) * 1000.0
+                raw = resp.text or ""
 
-            if resp.status_code != 200:
-                err = f"HTTP {resp.status_code}: {raw[:140]}"
-                node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                if resp.status_code != 200:
+                    err = f"HTTP {resp.status_code}: {raw[:140]}"
+                    node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                    return False, None, err
+
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("error"):
+                    err = str(payload["error"])
+                    node.record_error(err, self._detect_quota_error(200, err))
+                    return False, None, err
+
+                node.record_ok(ms)
+                return True, (payload.get("result") if isinstance(payload, dict) else None), ""
+            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                if attempt == 0:
+                    continue
+                err = f"{type(exc).__name__}: {exc}"
+                node.record_error(err, quota_exceeded=False)
                 return False, None, err
-
-            payload = resp.json()
-            if isinstance(payload, dict) and payload.get("error"):
-                err = str(payload["error"])
-                node.record_error(err, self._detect_quota_error(200, err))
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                node.record_error(err, quota_exceeded=False)
                 return False, None, err
-
-            node.record_ok(ms)
-            return True, (payload.get("result") if isinstance(payload, dict) else None), ""
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            node.record_error(err, quota_exceeded=False)
-            return False, None, err
+        return False, None, "retry_exhausted"
 
     async def _send_pipeline(
         self, node: RedisNode, cmds: List[List[Any]]
@@ -419,42 +455,50 @@ class MultiAccountRedisPool:
             "Authorization": f"Bearer {node.account.token}",
             "Content-Type": "application/json",
         }
-        started = time.monotonic()
-        try:
-            resp = await self._client().post(f"{node.account.url}/pipeline", headers=headers, json=cmds)
-            ms = (time.monotonic() - started) * 1000.0
-            raw = resp.text or ""
+        for attempt in range(2):
+            started = time.monotonic()
+            try:
+                resp = await self._client().post(f"{node.account.url}/pipeline", headers=headers, json=cmds)
+                ms = (time.monotonic() - started) * 1000.0
+                raw = resp.text or ""
 
-            if resp.status_code != 200:
-                err = f"HTTP {resp.status_code}: {raw[:140]}"
-                node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                if resp.status_code != 200:
+                    err = f"HTTP {resp.status_code}: {raw[:140]}"
+                    node.record_error(err, self._detect_quota_error(resp.status_code, raw))
+                    return False, [], err
+
+                items = resp.json()
+                if not isinstance(items, list):
+                    err = str(items)[:150]
+                    node.record_error(err, self._detect_quota_error(200, err))
+                    return False, [], err
+
+                parsed: List[Any] = []
+                for item in items:
+                    if isinstance(item, dict) and item.get("error"):
+                        err = str(item["error"])
+                        if self._detect_quota_error(200, err):
+                            node.record_error(err, quota_exceeded=True)
+                            return False, [], err
+                        parsed.append(None)
+                    elif isinstance(item, dict):
+                        parsed.append(item.get("result"))
+                    else:
+                        parsed.append(None)
+
+                node.record_ok(ms)
+                return True, parsed, ""
+            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                if attempt == 0:
+                    continue
+                err = f"{type(exc).__name__}: {exc}"
+                node.record_error(err, quota_exceeded=False)
                 return False, [], err
-
-            items = resp.json()
-            if not isinstance(items, list):
-                err = str(items)[:150]
-                node.record_error(err, self._detect_quota_error(200, err))
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                node.record_error(err, quota_exceeded=False)
                 return False, [], err
-
-            parsed: List[Any] = []
-            for item in items:
-                if isinstance(item, dict) and item.get("error"):
-                    err = str(item["error"])
-                    if self._detect_quota_error(200, err):
-                        node.record_error(err, quota_exceeded=True)
-                        return False, [], err
-                    parsed.append(None)
-                elif isinstance(item, dict):
-                    parsed.append(item.get("result"))
-                else:
-                    parsed.append(None)
-
-            node.record_ok(ms)
-            return True, parsed, ""
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"
-            node.record_error(err, quota_exceeded=False)
-            return False, [], err
+        return False, [], "retry_exhausted"
 
     async def execute(
         self, cmd: List[Any], route_key: str = "", use_core: bool = False
@@ -512,16 +556,34 @@ class MultiAccountRedisPool:
         ok, _ = await self.execute(cmd, route_key=key, use_core=use_core)
         return ok
 
+    @staticmethod
+    def _deleted_count(val: Any) -> int:
+        try:
+            return int(val or 0)
+        except (TypeError, ValueError):
+            return 0
+
     async def delete_key(self, key: str, use_core: bool = False) -> bool:
         self._ram.remove(key)
         if self._core and self._pool and not use_core:
-            (ok_pool, _), (ok_core, _, _) = await asyncio.gather(
-                self.execute(["DEL", key], route_key=key, use_core=False),
-                self._send_command(self._core, ["DEL", key]),
-            )
-            return bool(ok_pool or ok_core)
-        ok, _ = await self.execute(["DEL", key], route_key=key, use_core=use_core)
-        return ok
+            tasks: List[Any] = [self.execute(["DEL", key], route_key=key, use_core=False)]
+            check_core = not self._core.is_blocked
+            if check_core:
+                tasks.append(self._send_command(self._core, ["DEL", key]))
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            deleted_any = False
+            pool_res = results[0]
+            if isinstance(pool_res, tuple) and pool_res[0] and self._deleted_count(pool_res[1]) > 0:
+                deleted_any = True
+            if check_core and len(results) > 1:
+                core_res = results[1]
+                if isinstance(core_res, tuple) and core_res[0] and self._deleted_count(core_res[1]) > 0:
+                    deleted_any = True
+            return deleted_any
+
+        ok, res = await self.execute(["DEL", key], route_key=key, use_core=use_core)
+        return bool(ok and self._deleted_count(res) > 0)
 
     async def get_json(
         self, key: str, use_core: bool = False, ram_ttl: float = 300.0
@@ -551,15 +613,16 @@ class MultiAccountRedisPool:
         return await self.set_str(key, encoded, ttl=ttl, use_core=use_core, ram_ttl=ram_ttl)
 
     # ---------------------------------------------------------
-    # خواندن یکجا در یک Pipeline واحد (کاهش چشمگیر تأخیر Upstash)
+    # خواندن یکجا با گروه‌بندی Pipeline روی نودهای استخر
     # ---------------------------------------------------------
 
     async def get_many_json(
         self, keys: List[str], ram_ttl: float = 600.0
     ) -> Dict[str, Optional[Dict[str, Any]]]:
-        """خواندن هم‌زمان چند کلید کش در یک درخواست Pipeline (در حالت تک‌اکانت) یا موازی (در حالت Sharding)."""
+        """خواندن هم‌زمان چند کلید کش با گروه‌بندی بر اساس نود مقصد و اجرای Pipeline در هر نود."""
         out: Dict[str, Optional[Dict[str, Any]]] = {}
         missing: List[str] = []
+        seen_missing: Set[str] = set()
 
         for k in keys:
             hit = self._ram.read(k)
@@ -568,18 +631,44 @@ class MultiAccountRedisPool:
                     val = json.loads(hit)
                     out[k] = val if isinstance(val, dict) else None
                 except Exception:
+                    self._ram.remove(k)
                     out[k] = None
-            else:
+            elif k not in seen_missing:
+                seen_missing.add(k)
                 missing.append(k)
 
         if not missing:
             return out
 
-        if self.is_single_node:
-            cmds = [["GET", k] for k in missing]
-            ok, results = await self.execute_pipeline(cmds, route_key=missing[0], use_core=False)
-            if ok and len(results) == len(missing):
-                for k, raw in zip(missing, results):
+        # گروه‌بندی کلیدهای خواندنی بر اساس نود اولِ هر کلید (۱۰۰٪ منطبق با Sharding)
+        by_node: Dict[int, Tuple[RedisNode, List[str]]] = {}
+        unrouted: List[str] = []
+        for k in missing:
+            nodes = self._select_nodes(k, prefer_core=False)
+            if not nodes:
+                unrouted.append(k)
+                continue
+            primary = nodes[0]
+            nid = id(primary)
+            if nid not in by_node:
+                by_node[nid] = (primary, [k])
+            else:
+                by_node[nid][1].append(k)
+
+        for k in unrouted:
+            out[k] = None
+
+        async def _fetch_node_group(node: RedisNode, group_keys: List[str]) -> None:
+            if len(group_keys) == 1:
+                k0 = group_keys[0]
+                val = await self.get_json(k0, use_core=False, ram_ttl=ram_ttl)
+                out[k0] = val if isinstance(val, dict) else None
+                return
+
+            cmds = [["GET", k] for k in group_keys]
+            ok, results, _ = await self._send_pipeline(node, cmds)
+            if ok and len(results) == len(group_keys):
+                for k, raw in zip(group_keys, results):
                     if isinstance(raw, str) and raw.strip():
                         if ram_ttl > 0:
                             self._ram.write(k, raw, ttl_sec=ram_ttl)
@@ -590,14 +679,24 @@ class MultiAccountRedisPool:
                             out[k] = None
                     else:
                         out[k] = None
-                return out
+                return
 
-        fetched = await asyncio.gather(
-            *(self.get_json(k, use_core=False, ram_ttl=ram_ttl) for k in missing),
-            return_exceptions=True,
-        )
-        for k, val in zip(missing, fetched):
-            out[k] = val if isinstance(val, dict) else None
+            # در صورت خطای نود اصلی، fallback روی سایر نودهای سالم برای هر کلید
+            fallback_vals = await asyncio.gather(
+                *(self.get_json(k, use_core=False, ram_ttl=ram_ttl) for k in group_keys),
+                return_exceptions=True,
+            )
+            for k, val in zip(group_keys, fallback_vals):
+                out[k] = val if isinstance(val, dict) else None
+
+        if by_node:
+            await asyncio.gather(
+                *(_fetch_node_group(n, gk) for n, gk in by_node.values()),
+                return_exceptions=True,
+            )
+
+        for k in missing:
+            out.setdefault(k, None)
         return out
 
     async def get_social_bundle(
@@ -663,40 +762,51 @@ class MultiAccountRedisPool:
         return data if isinstance(data, dict) else None
 
     async def save_social_meta(self, url_hash: str, updates: Dict[str, Any]) -> bool:
-        current = await self.get_social_meta(url_hash) or {}
-        merged = dict(current)
-        for k, v in updates.items():
-            if v not in (None, ""):
-                merged[k] = v
-            elif k not in merged:
-                merged[k] = v
-        merged["updated_at"] = int(time.time())
-        return await self.set_json(
-            f"octa:socmeta:{url_hash}",
-            merged,
-            ttl=SOCIAL_CACHE_TTL_SECONDS,
-            use_core=False,
-            ram_ttl=900.0,
-        )
+        async with self._get_meta_lock(url_hash):
+            current = await self.get_social_meta(url_hash) or {}
+            merged = dict(current)
+            for k, v in updates.items():
+                if v not in (None, ""):
+                    merged[k] = v
+                elif k not in merged:
+                    merged[k] = v
+            merged["updated_at"] = int(time.time())
+            return await self.set_json(
+                f"octa:socmeta:{url_hash}",
+                merged,
+                ttl=SOCIAL_CACHE_TTL_SECONDS,
+                use_core=False,
+                ram_ttl=900.0,
+            )
 
     async def invalidate_social_music_meta(self, url_hash: str) -> None:
-        """پاک کردن نام موزیک اشتباه کش‌شده برای یک پست تا تلاش مجدد نتیجه جدید بگیرد."""
-        current = await self.get_social_meta(url_hash)
-        if not isinstance(current, dict):
-            return
-        for k in ("music_artist", "music_title", "music_cover", "music_source", "shazam_key"):
-            current.pop(k, None)
-        current["has_music"] = False
-        if current.get("music_button_mode") == "official":
-            current["music_button_mode"] = "detect"
-        current["updated_at"] = int(time.time())
-        await self.set_json(
-            f"octa:socmeta:{url_hash}",
-            current,
-            ttl=SOCIAL_CACHE_TTL_SECONDS,
-            use_core=False,
-            ram_ttl=900.0,
-        )
+        """پاک کردن نام و پیوند آرشیوی موزیک اشتباه کش‌شده برای یک پست تا تلاش مجدد نتیجه جدید بگیرد."""
+        async with self._get_meta_lock(url_hash):
+            current = await self.get_social_meta(url_hash)
+            if not isinstance(current, dict):
+                return
+            for k in (
+                "music_artist",
+                "music_title",
+                "music_cover",
+                "music_source",
+                "shazam_key",
+                "music_archive_channel_id",
+                "music_archive_message_id",
+                "music_duration",
+            ):
+                current.pop(k, None)
+            current["has_music"] = False
+            if current.get("music_button_mode") == "official":
+                current["music_button_mode"] = "detect"
+            current["updated_at"] = int(time.time())
+            await self.set_json(
+                f"octa:socmeta:{url_hash}",
+                current,
+                ttl=SOCIAL_CACHE_TTL_SECONDS,
+                use_core=False,
+                ram_ttl=900.0,
+            )
 
     async def get_bridge_cache(self, url_hash: str) -> Optional[Dict[str, Any]]:
         data = await self.get_json(f"octa:bridge:{url_hash}", use_core=False, ram_ttl=900.0)
@@ -751,20 +861,27 @@ class MultiAccountRedisPool:
     # ---------------------------------------------------------
 
     async def lookup_music_archive(
-        self, shazam_key: str = "", track_hash: str = ""
+        self,
+        shazam_key: str = "",
+        track_hash: str = "",
+        alt_track_hash: str = "",
     ) -> Optional[Dict[str, Any]]:
         """
         جستجوی فوری در آرشیو دائمی موزیک:
         ۱) اول با Shazam Track Key (دقیق‌ترین تطابق، مستقل از املای فارسی/انگلیسی)
-        ۲) سپس با Track Hash متنی نرمال‌شده
+        ۲) سپس با Track Hash متنی اصلی و هش جایگزین (فارسی/فینگلیش) در یک درخواست یکپارچه
         """
         clean_shz = str(shazam_key or "").strip()
         clean_th = str(track_hash or "").strip()
+        clean_alt = str(alt_track_hash or "").strip()
+
         keys: List[str] = []
         if clean_shz:
             keys.append(f"octa:m_arch:shz:{clean_shz}")
         if clean_th:
             keys.append(f"octa:m_arch:txt:{clean_th}")
+        if clean_alt and clean_alt != clean_th:
+            keys.append(f"octa:m_arch:txt:{clean_alt}")
         if not keys:
             return None
 
@@ -812,7 +929,7 @@ class MultiAccountRedisPool:
             )
         results = await asyncio.gather(*tasks, return_exceptions=True)
         saved = any(r is True for r in results)
-        if saved:
+        if saved and "alias" not in (source or "").lower():
             await self.bump_stat("archive_indexed", 1)
         return saved
 
@@ -867,8 +984,11 @@ class MultiAccountRedisPool:
         if not user_id or user_id <= 0:
             return False
         if user_id in self._seen_users:
+            self._seen_users.move_to_end(user_id)
             return True
-        self._seen_users.add(user_id)
+        self._seen_users[user_id] = None
+        while len(self._seen_users) > _MAX_SEEN_USERS:
+            self._seen_users.popitem(last=False)
         ok, _ = await self.execute(
             ["SADD", "octa:dl:users", str(user_id)],
             route_key="octa:dl:users",
@@ -879,7 +999,7 @@ class MultiAccountRedisPool:
     async def remove_user(self, user_id: int) -> bool:
         if not user_id or user_id <= 0:
             return False
-        self._seen_users.discard(user_id)
+        self._seen_users.pop(user_id, None)
         ok, _ = await self.execute(
             ["SREM", "octa:dl:users", str(user_id)],
             route_key="octa:dl:users",
@@ -910,7 +1030,7 @@ class MultiAccountRedisPool:
                 except (TypeError, ValueError):
                     continue
             return ids
-        return list(self._seen_users)
+        return list(self._seen_users.keys())
 
     @staticmethod
     def _limit_of(action: str) -> int:
@@ -920,7 +1040,7 @@ class MultiAccountRedisPool:
         self, user_id: int, action: str = "dl"
     ) -> Tuple[bool, int, int]:
         limit = self._limit_of(action)
-        if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
+        if limit <= 0 or (user_id and user_id in _ADMIN_ID_SET):
             return True, 0, limit
 
         day = today_tehran_str()
@@ -929,17 +1049,15 @@ class MultiAccountRedisPool:
             self._quota_day = day
 
         key = f"octa:dl:quota:{action}:{day}:{user_id}"
-        ok, res = await self.execute_pipeline(
-            [["INCR", key], ["EXPIRE", key, 172800]],
-            route_key=key,
-            use_core=True,
-        )
+        ok, raw_used = await self.execute(["INCR", key], route_key=key, use_core=True)
 
-        if ok and res and res[0] is not None:
+        if ok and raw_used is not None:
             try:
-                used = int(res[0])
+                used = int(raw_used)
             except (TypeError, ValueError):
                 used = 1
+            if used == 1:
+                await self.execute(["EXPIRE", key, 172800], route_key=key, use_core=True)
             self._fallback_quotas[key] = used
             if used > limit:
                 await self.execute(["DECR", key], route_key=key, use_core=True)
@@ -955,7 +1073,7 @@ class MultiAccountRedisPool:
 
     async def refund_quota(self, user_id: int, action: str = "dl") -> None:
         limit = self._limit_of(action)
-        if limit <= 0 or (ADMIN_USER_ID and user_id == ADMIN_USER_ID):
+        if limit <= 0 or (user_id and user_id in _ADMIN_ID_SET):
             return
         key = f"octa:dl:quota:{action}:{today_tehran_str()}:{user_id}"
         if self._fallback_quotas.get(key, 0) > 0:
