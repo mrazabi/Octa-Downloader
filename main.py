@@ -2,7 +2,7 @@
 سرویس مرکزی Octa-Downloader (FastAPI):
 - وب‌هوک ربات دانلودر تلگرام (@octadownloaderbot) با پشتیبانی کامل از inline_query و chosen_inline_result
 - لایه ۰ فوق‌سریع با استخر چنداکانتی Userbot (اتصال موازی به @VoiceShazamBot) + پیش‌واکشی خودکار موزیک + Fallback بومی مسابقه‌ای
-- جستجوی Inline هوشمند فارسی ← فینگلیش + پیش‌نمایش واقعی ۳۰ ثانیه‌ای (/inline/preview.mp3) + ارسال مستقیم MP3 در پی‌وی‌ها و گروه‌ها
+- جستجوی Inline هوشمند فارسی ← فینگلیش + پیش‌نمایش واقعی ۳۰ ثانیه‌ای (/inline/preview.mp3) + پشتیبان Redis مقاوم در برابر خواب Serverless
 - کنترل مدت‌زمان دقیق (expected_duration) در بازیابی کش و دانلود موزیک + دستور ادمین /clearmusic
 - ضمیمه خودکار کاور آلبوم (thumbnail) در آپلود فایل‌های MP3
 - آرشیو دائمی دوکلیدی موزیک (روش ۱ پیش‌گرم خودکار ارگانیک روی MUSIC_ARCHIVE_CHANNEL_ID)
@@ -63,6 +63,7 @@ from inline_music import (
     clean_artist_for_button,
     close_inline_music,
     get_cached_track_meta,
+    get_cached_track_meta_async,
     parse_inline_track_message,
 )
 from redis_pool import compute_track_hash, compute_url_hash, normalize_social_url, redis_pool
@@ -131,6 +132,12 @@ if MAIN_BOT_USERNAME and not MAIN_BOT_USERNAME.startswith("@"):
 PUBLIC_BASE_URL: str = str(getattr(cfg, "PUBLIC_BASE_URL", "") or "").strip().rstrip("/")
 WORKER_API_SECRET: str = str(getattr(cfg, "WORKER_API_SECRET", "") or "").strip()
 WEBHOOK_SECRET_TOKEN: str = str(getattr(cfg, "WEBHOOK_SECRET_TOKEN", "") or "").strip()
+SYNC_WEBHOOK_ON_STARTUP: bool = os.getenv("SYNC_WEBHOOK_ON_STARTUP", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 BRIDGE_CHANNEL_ID: int = _to_int(getattr(cfg, "BRIDGE_CHANNEL_ID", 0), 0)
 MUSIC_ARCHIVE_CHANNEL_ID: int = _to_int(
     getattr(cfg, "MUSIC_ARCHIVE_CHANNEL_ID", BRIDGE_CHANNEL_ID), BRIDGE_CHANNEL_ID
@@ -3243,7 +3250,6 @@ async def _process_callback_query(cq: Dict[str, Any]) -> None:
         await tg_api("answerCallbackQuery", {"callback_query_id": cq_id})
         return
 
-
     if data.startswith("adm_cfg:"):
         await _handle_admin_panel_callback(cq_id, chat_id, reply_to_id, user_id, data)
         return
@@ -3603,7 +3609,7 @@ async def _fulfill_inline_audio_message(
         ]
     }
     try:
-        meta = get_cached_track_meta(th_short)
+        meta = await get_cached_track_meta_async(th_short)
         if not meta:
             await tg_api(
                 "editMessageCaption",
@@ -3866,7 +3872,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
             start_parts = text.split(maxsplit=1)
             if len(start_parts) > 1 and start_parts[1].strip().startswith("tr_"):
                 th_arg = start_parts[1].strip()[3:]
-                meta_tr = get_cached_track_meta(th_arg)
+                meta_tr = await get_cached_track_meta_async(th_arg)
                 if meta_tr:
                     await _handle_inline_track_download(
                         chat_id=chat_id,
@@ -3916,7 +3922,7 @@ async def _process_telegram_update(update: Dict[str, Any]) -> None:
         inline_track = parse_inline_track_message(text)
         if inline_track:
             tr_artist, tr_title = inline_track
-            cached_meta = get_cached_track_meta(compute_track_hash(tr_artist, tr_title)) or {}
+            cached_meta = await get_cached_track_meta_async(compute_track_hash(tr_artist, tr_title)) or {}
             await _handle_inline_track_download(
                 chat_id=chat_id,
                 user_id=user_id,
@@ -4092,7 +4098,7 @@ async def lifespan(app: FastAPI):
     _cleanup_task = asyncio.create_task(_temp_cleanup_loop())
     userbot_pool.start_watchdog()
 
-    if BOT_TOKEN and PUBLIC_BASE_URL:
+    if SYNC_WEBHOOK_ON_STARTUP and BOT_TOKEN and PUBLIC_BASE_URL:
         wh_url = f"{PUBLIC_BASE_URL}/webhook/telegram"
         res = await tg_api(
             "setWebhook",
@@ -4155,7 +4161,7 @@ async def serve_inline_loading_mp3() -> Response:
 @app.get("/inline/preview.mp3")
 async def serve_inline_preview_mp3(t: str = Query(default="")) -> Response:
     """سرو پیش‌نمایش ۳۰ ثانیه‌ای MP3 برای آهنگ‌های اختصاصی iTunes/Shazam که لینک MP3 مستقیم ندارند."""
-    meta = get_cached_track_meta(t)
+    meta = await get_cached_track_meta_async(t)
     if not meta:
         return Response(content=_SILENT_MP3_BYTES, media_type="audio/mpeg")
 
