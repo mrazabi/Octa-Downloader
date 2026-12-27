@@ -5,9 +5,11 @@
 ویژگی‌های کلیدی:
 - ریست روزانه ساعت ۰۰:۰۰ به وقت رسمی تهران (UTC+03:30)
 - اشتراک کامل کردیت و تنظیمات بین @octadownloaderbot و @AIOctabot از طریق Upstash Redis
+- سیاست Core-First همراه با Retry آنی و ردیابی نود مبدأ (حذف قطعی Split-Brain در قفل‌ها و Refund کردیت)
+- مصرف حداقلی دستورات Core Redis با پیش‌بررسی MGET، اجرای EXPIRE فقط در اولین ثبت روز و حذف کلیدهای منفی hd_bonus
 - پنل دو مرحله‌ای کاملاً خوانا: دکمه‌های تمام‌عرض در هر تب + صفحه ویرایش اختصاصی با دکمه‌های بزرگ ۵۰/۵۰
 - کلید زنده روشن/خاموش کردن لایه سریع Userbot و پیش‌واکشی خودکار موزیک در تب حفاظت سرور
-- محدوده‌های امن سخت‌کدشده (Hard Guardrails) و قفل هم‌زمانی فردی (HD و دانلود رایگان)
+- محدوده‌های امن سخت‌کدشده (Hard Guardrails) و پاک‌سازی خودکار دیکشنری‌های پشتیبان روزانه در RAM
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ CONFIG_CACHE_TTL_SEC = 60.0
 DAILY_KEY_EXPIRE_SEC = 48 * 3600
 USER_LOCK_TTL_SEC = 360
 GENERAL_LOCK_TTL_SEC = 240
+QUOTA_COOLDOWN_SEC = 1800.0
+MAX_MEM_TRACKED = 2000
 
 
 # =========================================================
@@ -166,7 +170,7 @@ def sanitize_settings(data: Dict[str, Any]) -> CreditSettings:
 
 
 # =========================================================
-# ۲. لایه ارتباط ایمن و همگام با تمام اکانت‌های Upstash Redis
+# ۲. لایه ارتباط Core-First و ضد-Split-Brain با Upstash Redis
 # =========================================================
 
 def _discover_upstash_endpoints() -> List[Tuple[str, str]]:
@@ -219,6 +223,7 @@ class CreditReservation:
     daily_limit: int = 4
     is_admin: bool = False
     error: str = ""
+    endpoint_idx: int = 0
 
 
 class CreditsManager:
@@ -228,17 +233,20 @@ class CreditsManager:
         self._http: Optional[httpx.AsyncClient] = None
         self._http_loop_id: Optional[int] = None
         self._endpoints: List[Tuple[str, str]] = []
-        self._endpoint_cooldowns: Dict[int, float] = {}
+        self._quota_blocked_until: Dict[int, float] = {}
 
         self._cached_settings: CreditSettings = build_default_settings()
         self._cache_loaded_at: float = 0.0
         self._config_lock = asyncio.Lock()
 
+        self._mem_date: str = self.today_str()
         self._mem_daily: Dict[str, int] = {}
         self._mem_global_mb: Dict[str, int] = {}
         self._mem_locks: Dict[int, Tuple[str, float]] = {}
         self._mem_gen_locks: Dict[int, Tuple[str, float]] = {}
         self._mem_cooldowns: Dict[int, float] = {}
+        self._hd_lock_nodes: Dict[int, int] = {}
+        self._gen_lock_nodes: Dict[int, int] = {}
 
     def _get_http(self) -> httpx.AsyncClient:
         loop_id = id(asyncio.get_running_loop())
@@ -265,6 +273,26 @@ class CreditsManager:
             self._endpoints = _discover_upstash_endpoints()
         return self._endpoints
 
+    def _prune_mem_caches(self, today: str) -> None:
+        """پاک‌سازی خودکار کش‌های روزانه و منقضی در RAM برای جلوگیری از نشت حافظه."""
+        if today != self._mem_date:
+            self._mem_daily.clear()
+            self._mem_global_mb.clear()
+            self._mem_date = today
+
+        now = time.time()
+        if len(self._mem_locks) > MAX_MEM_TRACKED:
+            for uid in [u for u, (_, exp) in self._mem_locks.items() if exp <= now]:
+                self._mem_locks.pop(uid, None)
+                self._hd_lock_nodes.pop(uid, None)
+        if len(self._mem_gen_locks) > MAX_MEM_TRACKED:
+            for uid in [u for u, (_, exp) in self._mem_gen_locks.items() if exp <= now]:
+                self._mem_gen_locks.pop(uid, None)
+                self._gen_lock_nodes.pop(uid, None)
+        if len(self._mem_cooldowns) > MAX_MEM_TRACKED:
+            for uid in [u for u, exp in self._mem_cooldowns.items() if exp <= now]:
+                self._mem_cooldowns.pop(uid, None)
+
     @staticmethod
     def _is_quota_err(status_code: int, text: str) -> bool:
         if status_code in (402, 429):
@@ -272,85 +300,131 @@ class CreditsManager:
         low = (text or "").lower()
         return any(
             k in low
-            for k in ("max requests", "limit exceeded", "quota", "rate limit", "too many requests", "over limit")
+            for k in (
+                "max requests",
+                "limit exceeded",
+                "daily request",
+                "monthly request",
+                "quota",
+                "rate limit",
+                "too many requests",
+                "over limit",
+                "readonly",
+            )
         )
 
-    async def _redis_cmd(self, cmd: List[Any]) -> Tuple[bool, Any]:
-        """اولویت همیشگی با اکانت Core (اندیس ۰) و Fallback موقت روی Extra فقط هنگام Cooldown کوتاه."""
+    def _is_quota_blocked(self, idx: int) -> bool:
+        return time.monotonic() < self._quota_blocked_until.get(idx, 0.0)
+
+    def _active_primary_idx(self) -> int:
         endpoints = self._ensure_endpoints()
         if not endpoints:
-            return False, None
+            return -1
+        for i in range(len(endpoints)):
+            if not self._is_quota_blocked(i):
+                return i
+        return min(range(len(endpoints)), key=lambda i: self._quota_blocked_until.get(i, 0.0))
 
+    async def _send_to_endpoint(
+        self, idx: int, cmd: List[Any]
+    ) -> Tuple[bool, Any, bool]:
+        """ارسال یک دستور به نود مشخص همراه با یک Retry آنی برای خطاهای موقت کانکشن.
+        خروجی: (ok, result, quota_tripped)
+        """
+        endpoints = self._ensure_endpoints()
+        if idx < 0 or idx >= len(endpoints):
+            return False, None, False
+
+        url, token = endpoints[idx]
         client = self._get_http()
-        now = time.monotonic()
-        indices = list(range(len(endpoints)))
-        ready = [i for i in indices if self._endpoint_cooldowns.get(i, 0.0) <= now]
-        cooling = sorted(
-            (i for i in indices if self._endpoint_cooldowns.get(i, 0.0) > now),
-            key=lambda i: (self._endpoint_cooldowns.get(i, 0.0), i),
-        )
-        # همیشه ابتدا نودهای آماده به ترتیب اولویت (Core=0 اول) و در صورت اختلال همگی، نزدیک‌ترین به آزادشدن
-        order = ready if ready else cooling
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
 
-        for idx in order:
-            url, token = endpoints[idx]
+        for attempt in range(2):
             try:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    json=cmd,
-                    timeout=6.0,
-                )
+                resp = await client.post(url, headers=headers, json=cmd, timeout=6.0)
                 if resp.status_code == 200:
                     data = resp.json()
                     if isinstance(data, dict) and not data.get("error"):
-                        self._endpoint_cooldowns.pop(idx, None)
-                        return True, data.get("result")
+                        self._quota_blocked_until.pop(idx, None)
+                        return True, data.get("result"), False
                     err_txt = str((data or {}).get("error") or "")
-                    cd = 1800.0 if self._is_quota_err(200, err_txt) else 45.0
-                    self._endpoint_cooldowns[idx] = time.monotonic() + cd
-                    log.warning("Credits Redis endpoint #%d error (cd=%ds): %s", idx, int(cd), err_txt[:120])
-                else:
-                    cd = 1800.0 if self._is_quota_err(resp.status_code, resp.text) else 45.0
-                    self._endpoint_cooldowns[idx] = time.monotonic() + cd
-                    log.warning("Credits Redis endpoint #%d HTTP %d (cd=%ds)", idx, resp.status_code, int(cd))
-            except Exception as exc:
-                self._endpoint_cooldowns[idx] = time.monotonic() + 45.0
-                log.debug("Upstash endpoint #%d error (cd=45s): %s", idx, exc)
-                continue
-        return False, None
+                    if self._is_quota_err(200, err_txt):
+                        self._quota_blocked_until[idx] = time.monotonic() + QUOTA_COOLDOWN_SEC
+                        log.warning("Credits Redis endpoint #%d quota exceeded: %s", idx, err_txt[:120])
+                        return False, None, True
+                    log.warning("Credits Redis endpoint #%d error: %s", idx, err_txt[:120])
+                    return False, None, False
 
-    async def _redis_broadcast_set(self, key: str, value: str) -> int:
+                if self._is_quota_err(resp.status_code, resp.text):
+                    self._quota_blocked_until[idx] = time.monotonic() + QUOTA_COOLDOWN_SEC
+                    log.warning("Credits Redis endpoint #%d HTTP %d (quota)", idx, resp.status_code)
+                    return False, None, True
+
+                if attempt == 0 and resp.status_code >= 500:
+                    await asyncio.sleep(0.15)
+                    continue
+                log.warning("Credits Redis endpoint #%d HTTP %d", idx, resp.status_code)
+                return False, None, False
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.TimeoutException) as exc:
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+                    continue
+                log.debug("Credits Redis endpoint #%d transient error: %s", idx, exc)
+                return False, None, False
+            except Exception as exc:
+                log.debug("Credits Redis endpoint #%d unexpected error: %s", idx, exc)
+                return False, None, False
+
+        return False, None, False
+
+    async def _redis_cmd_with_node(
+        self,
+        cmd: List[Any],
+        preferred_idx: Optional[int] = None,
+        failover_only_on_quota: bool = True,
+    ) -> Tuple[bool, Any, int]:
+        """
+        اجرای ایمن دستور Redis با جلوگیری از Split-Brain:
+        - اگر preferred_idx داده شده باشد (مثل آزادسازی قفل یا Refund)، مستقیماً روی همان نود اجرا می‌شود.
+        - در حالت عادی همیشه نود فعال اصلی (Core=0) را با یک Retry آنی می‌زند و فقط هنگام خطای واقعی سهمیه (Quota)
+          روی نود پشتیبان سوییچ می‌کند تا در خطاهای لحظه‌ای شبکه، داده بین دو دیتابیس دوپاره نشود.
+        """
         endpoints = self._ensure_endpoints()
         if not endpoints:
-            return 0
-        client = self._get_http()
+            return False, None, -1
 
-        async def _write_one(url: str, token: str) -> bool:
-            try:
-                resp = await client.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    json=["SET", key, value],
-                    timeout=6.0,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return isinstance(data, dict) and not data.get("error")
-            except Exception:
-                pass
-            return False
+        if preferred_idx is not None and 0 <= preferred_idx < len(endpoints):
+            ok, res, quota_hit = await self._send_to_endpoint(preferred_idx, cmd)
+            if ok:
+                return True, res, preferred_idx
+            if not quota_hit:
+                return False, None, -1
 
-        results = await asyncio.gather(
-            *(_write_one(u, t) for u, t in endpoints), return_exceptions=True
-        )
-        return sum(1 for r in results if r is True)
+        start_idx = self._active_primary_idx()
+        if start_idx < 0:
+            return False, None, -1
+
+        order = [start_idx] + [i for i in range(len(endpoints)) if i != start_idx]
+        for idx in order:
+            if idx == preferred_idx:
+                continue
+            if idx != start_idx and self._is_quota_blocked(idx):
+                continue
+            ok, res, quota_hit = await self._send_to_endpoint(idx, cmd)
+            if ok:
+                return True, res, idx
+            if failover_only_on_quota and not quota_hit:
+                # خطای لحظه‌ای شبکه روی نود اصلی: به نود دیگری سوییچ نکن تا Split-Brain رخ ندهد
+                return False, None, -1
+
+        return False, None, -1
+
+    async def _redis_cmd(self, cmd: List[Any]) -> Tuple[bool, Any]:
+        ok, res, _ = await self._redis_cmd_with_node(cmd)
+        return ok, res
 
     @staticmethod
     def tehran_now() -> datetime:
@@ -412,12 +486,13 @@ class CreditsManager:
             return self._cached_settings
 
     async def save_settings(self, new_settings: CreditSettings) -> Tuple[CreditSettings, int]:
+        """ذخیره تنظیمات فقط روی نود اصلی فعال (حذف Broadcast دوازده‌نودی و حفظ سهمیه Upstash)."""
         sanitized = sanitize_settings(new_settings.to_dict())
         encoded = json.dumps(sanitized.to_dict(), ensure_ascii=False, separators=(",", ":"))
-        written = await self._redis_broadcast_set(CONFIG_REDIS_KEY, encoded)
+        ok, _, _ = await self._redis_cmd_with_node(["SET", CONFIG_REDIS_KEY, encoded])
         self._cached_settings = sanitized
         self._cache_loaded_at = time.monotonic()
-        return sanitized, written
+        return sanitized, (1 if ok else 0)
 
     async def step_numeric_setting(
         self, field_name: str, direction: int, multiplier: int = 1
@@ -487,23 +562,23 @@ class CreditsManager:
         return 0
 
     # ---------------------------------------------------------
-    # موجودی، رزرو اتمیک و بازگشت کردیت (Daily + Bonus)
+    # موجودی، رزرو اتمیک و بازگشت کردیت (MGET بهینه + بدون ساخت کلید منفی)
     # ---------------------------------------------------------
 
     async def get_user_balance(self, user_id: int) -> Dict[str, Any]:
         settings = await self.get_settings()
         date_str = self.today_str()
+        self._prune_mem_caches(date_str)
         daily_key = f"octa:hd_credit:{date_str}:{user_id}"
         bonus_key = f"octa:hd_bonus:{user_id}"
 
-        ok_d, raw_d = await self._redis_cmd(["GET", daily_key])
-        if ok_d:
-            used_daily = max(0, int(raw_d or 0))
+        ok_m, raw_pair = await self._redis_cmd(["MGET", daily_key, bonus_key])
+        if ok_m and isinstance(raw_pair, list) and len(raw_pair) >= 2:
+            used_daily = max(0, int(raw_pair[0] or 0))
+            bonus = max(0, int(raw_pair[1] or 0))
         else:
             used_daily = max(0, int(self._mem_daily.get(daily_key, 0)))
-
-        ok_b, raw_b = await self._redis_cmd(["GET", bonus_key])
-        bonus = max(0, int(raw_b or 0)) if ok_b else 0
+            bonus = 0
 
         daily_limit = int(settings.daily_credits)
         rem_daily = max(0, daily_limit - used_daily)
@@ -518,6 +593,16 @@ class CreditsManager:
             "reset_in_fa": self.time_until_reset_fa(),
         }
 
+    def _insufficient_credit_error(
+        self, cost: int, total_avail: int, daily_limit: int
+    ) -> str:
+        return (
+            f"🔋 کردیت کیفیت بالای شما برای این درخواست کافی نیست.\n"
+            f"• هزینه این گزینه: {cost} کردیت\n"
+            f"• موجودی فعلی شما: {total_avail} از {daily_limit} کردیت\n"
+            f"🕒 ریست خودکار: {self.time_until_reset_fa()} دیگر (ساعت ۰۰:۰۰ تهران)"
+        )
+
     async def reserve_credits(
         self,
         user_id: int,
@@ -526,6 +611,7 @@ class CreditsManager:
     ) -> CreditReservation:
         settings = await self.get_settings()
         date_str = self.today_str()
+        self._prune_mem_caches(date_str)
         daily_limit = int(settings.daily_credits)
 
         if is_admin or cost <= 0:
@@ -542,22 +628,20 @@ class CreditsManager:
         daily_key = f"octa:hd_credit:{date_str}:{user_id}"
         bonus_key = f"octa:hd_bonus:{user_id}"
 
-        ok_inc, new_used_raw = await self._redis_cmd(["INCRBY", daily_key, int(cost)])
-        if not ok_inc:
+        # ۱) پیش‌بررسی سریع با یک دستور واحد MGET (رد کردن درخواست فاقد موجودی با ۱ دستور و بدون ساخت کلید منفی)
+        ok_m, raw_pair, used_idx = await self._redis_cmd_with_node(["MGET", daily_key, bonus_key])
+        if not ok_m or not isinstance(raw_pair, list) or len(raw_pair) < 2:
             cur_mem = int(self._mem_daily.get(daily_key, 0))
             if cur_mem + cost > daily_limit:
+                rem = max(0, daily_limit - cur_mem)
                 return CreditReservation(
                     ok=False,
                     user_id=user_id,
                     date_str=date_str,
                     cost=cost,
-                    remaining_daily=max(0, daily_limit - cur_mem),
+                    remaining_daily=rem,
                     daily_limit=daily_limit,
-                    error=(
-                        f"🔋 اعتبار کیفیت بالای امروز شما کافی نیست.\n"
-                        f"• نیاز این درخواست: {cost} کردیت | باقی‌مانده شما: {max(0, daily_limit - cur_mem)} از {daily_limit}\n"
-                        f"🕒 ریست خودکار: {self.time_until_reset_fa()} دیگر (ساعت ۰۰:۰۰ تهران)"
-                    ),
+                    error=self._insufficient_credit_error(cost, rem, daily_limit),
                 )
             self._mem_daily[daily_key] = cur_mem + cost
             return CreditReservation(
@@ -568,14 +652,83 @@ class CreditsManager:
                 daily_spent=cost,
                 remaining_daily=max(0, daily_limit - (cur_mem + cost)),
                 daily_limit=daily_limit,
+                endpoint_idx=-1,
+            )
+
+        cur_daily = max(0, int(raw_pair[0] or 0))
+        cur_bonus = max(0, int(raw_pair[1] or 0))
+        rem_daily_est = max(0, daily_limit - cur_daily)
+
+        if (rem_daily_est + cur_bonus) < cost:
+            return CreditReservation(
+                ok=False,
+                user_id=user_id,
+                date_str=date_str,
+                cost=cost,
+                remaining_daily=rem_daily_est,
+                remaining_bonus=cur_bonus,
+                daily_limit=daily_limit,
+                error=self._insufficient_credit_error(cost, rem_daily_est + cur_bonus, daily_limit),
+            )
+
+        # ۲) حالت صرفاً برداشت از کردیت هدیه (سهمیه روزانه از قبل تمام شده)
+        if rem_daily_est == 0:
+            ok_bd, new_bonus_raw, _ = await self._redis_cmd_with_node(
+                ["DECRBY", bonus_key, int(cost)], preferred_idx=used_idx
+            )
+            new_bonus = int(new_bonus_raw or -1) if ok_bd else -1
+            if ok_bd and new_bonus >= 0:
+                return CreditReservation(
+                    ok=True,
+                    user_id=user_id,
+                    date_str=date_str,
+                    cost=cost,
+                    daily_spent=0,
+                    bonus_spent=cost,
+                    remaining_daily=0,
+                    remaining_bonus=new_bonus,
+                    daily_limit=daily_limit,
+                    endpoint_idx=used_idx,
+                )
+            if ok_bd:
+                await self._redis_cmd_with_node(
+                    ["INCRBY", bonus_key, int(cost)], preferred_idx=used_idx
+                )
+            bal = await self.get_user_balance(user_id)
+            return CreditReservation(
+                ok=False,
+                user_id=user_id,
+                date_str=date_str,
+                cost=cost,
+                remaining_daily=bal["remaining_daily"],
+                remaining_bonus=bal["bonus_credits"],
+                daily_limit=daily_limit,
+                error=self._insufficient_credit_error(cost, bal["total_available"], daily_limit),
+            )
+
+        # ۳) کسر اتمیک از سهمیه روزانه (و در صورت نیاز تکمیل از کردیت هدیه)
+        ok_inc, new_used_raw, _ = await self._redis_cmd_with_node(
+            ["INCRBY", daily_key, int(cost)], preferred_idx=used_idx
+        )
+        if not ok_inc:
+            return CreditReservation(
+                ok=False,
+                user_id=user_id,
+                date_str=date_str,
+                cost=cost,
+                remaining_daily=rem_daily_est,
+                remaining_bonus=cur_bonus,
+                daily_limit=daily_limit,
+                error="⚠️ خطای موقت در بررسی اعتبار؛ لطفاً چند ثانیه بعد دوباره تلاش کنید.",
             )
 
         new_used = int(new_used_raw or 0)
-        await self._redis_cmd(["EXPIRE", daily_key, DAILY_KEY_EXPIRE_SEC])
+        if new_used == int(cost):
+            await self._redis_cmd_with_node(
+                ["EXPIRE", daily_key, DAILY_KEY_EXPIRE_SEC], preferred_idx=used_idx
+            )
 
         if new_used <= daily_limit:
-            ok_b, raw_b = await self._redis_cmd(["GET", bonus_key])
-            rem_bonus = max(0, int(raw_b or 0)) if ok_b else 0
             return CreditReservation(
                 ok=True,
                 user_id=user_id,
@@ -584,34 +737,45 @@ class CreditsManager:
                 daily_spent=cost,
                 bonus_spent=0,
                 remaining_daily=max(0, daily_limit - new_used),
-                remaining_bonus=rem_bonus,
+                remaining_bonus=cur_bonus,
                 daily_limit=daily_limit,
+                endpoint_idx=used_idx,
             )
 
+        # بخش مازاد بر سهمیه روزانه (مثلاً ۱ کردیت از روزانه + ۱ کردیت از هدیه)
         overflow = min(cost, new_used - daily_limit)
         daily_part = cost - overflow
-        await self._redis_cmd(["DECRBY", daily_key, overflow])
+        await self._redis_cmd_with_node(
+            ["DECRBY", daily_key, int(overflow)], preferred_idx=used_idx
+        )
 
-        ok_bd, new_bonus_raw = await self._redis_cmd(["DECRBY", bonus_key, overflow])
-        new_bonus = int(new_bonus_raw or -1) if ok_bd else -1
-
-        if ok_bd and new_bonus >= 0:
-            return CreditReservation(
-                ok=True,
-                user_id=user_id,
-                date_str=date_str,
-                cost=cost,
-                daily_spent=daily_part,
-                bonus_spent=overflow,
-                remaining_daily=0,
-                remaining_bonus=new_bonus,
-                daily_limit=daily_limit,
+        if cur_bonus >= overflow:
+            ok_bd, new_bonus_raw, _ = await self._redis_cmd_with_node(
+                ["DECRBY", bonus_key, int(overflow)], preferred_idx=used_idx
             )
+            new_bonus = int(new_bonus_raw or -1) if ok_bd else -1
+            if ok_bd and new_bonus >= 0:
+                return CreditReservation(
+                    ok=True,
+                    user_id=user_id,
+                    date_str=date_str,
+                    cost=cost,
+                    daily_spent=daily_part,
+                    bonus_spent=overflow,
+                    remaining_daily=0,
+                    remaining_bonus=new_bonus,
+                    daily_limit=daily_limit,
+                    endpoint_idx=used_idx,
+                )
+            if ok_bd:
+                await self._redis_cmd_with_node(
+                    ["INCRBY", bonus_key, int(overflow)], preferred_idx=used_idx
+                )
 
-        if ok_bd:
-            await self._redis_cmd(["INCRBY", bonus_key, overflow])
         if daily_part > 0:
-            await self._redis_cmd(["DECRBY", daily_key, daily_part])
+            await self._redis_cmd_with_node(
+                ["DECRBY", daily_key, int(daily_part)], preferred_idx=used_idx
+            )
 
         bal = await self.get_user_balance(user_id)
         return CreditReservation(
@@ -622,32 +786,49 @@ class CreditsManager:
             remaining_daily=bal["remaining_daily"],
             remaining_bonus=bal["bonus_credits"],
             daily_limit=daily_limit,
-            error=(
-                f"🔋 کردیت کیفیت بالای شما برای این درخواست کافی نیست.\n"
-                f"• هزینه این گزینه: {cost} کردیت\n"
-                f"• موجودی فعلی شما: {bal['total_available']} از {daily_limit} کردیت\n"
-                f"🕒 ریست خودکار: {bal['reset_in_fa']} دیگر (ساعت ۰۰:۰۰ تهران)"
-            ),
+            error=self._insufficient_credit_error(cost, bal["total_available"], daily_limit),
         )
 
     async def refund_credits(self, reservation: Optional[CreditReservation]) -> None:
         if not reservation or not reservation.ok or reservation.is_admin:
             return
+
+        target_idx: Optional[int] = (
+            reservation.endpoint_idx
+            if (reservation.endpoint_idx >= 0 and not self._is_quota_blocked(reservation.endpoint_idx))
+            else None
+        )
+
         if reservation.daily_spent > 0:
             daily_key = f"octa:hd_credit:{reservation.date_str}:{reservation.user_id}"
-            ok, new_val = await self._redis_cmd(["DECRBY", daily_key, int(reservation.daily_spent)])
-            if ok and int(new_val or 0) < 0:
-                await self._redis_cmd(["SET", daily_key, "0", "EX", DAILY_KEY_EXPIRE_SEC])
-            elif not ok:
+            if reservation.endpoint_idx == -1:
                 self._mem_daily[daily_key] = max(
                     0, int(self._mem_daily.get(daily_key, 0)) - reservation.daily_spent
                 )
-        if reservation.bonus_spent > 0:
+            else:
+                ok, new_val, used_idx = await self._redis_cmd_with_node(
+                    ["DECRBY", daily_key, int(reservation.daily_spent)],
+                    preferred_idx=target_idx,
+                )
+                if ok and int(new_val or 0) < 0:
+                    await self._redis_cmd_with_node(
+                        ["SET", daily_key, "0", "EX", DAILY_KEY_EXPIRE_SEC],
+                        preferred_idx=used_idx,
+                    )
+                elif not ok:
+                    self._mem_daily[daily_key] = max(
+                        0, int(self._mem_daily.get(daily_key, 0)) - reservation.daily_spent
+                    )
+
+        if reservation.bonus_spent > 0 and reservation.endpoint_idx != -1:
             bonus_key = f"octa:hd_bonus:{reservation.user_id}"
-            await self._redis_cmd(["INCRBY", bonus_key, int(reservation.bonus_spent)])
+            await self._redis_cmd_with_node(
+                ["INCRBY", bonus_key, int(reservation.bonus_spent)],
+                preferred_idx=target_idx,
+            )
 
     # ---------------------------------------------------------
-    # قفل هم‌زمانی فردی (HD و دانلود رایگان)، Cooldown و قطع‌کن سراسری ترافیک
+    # قفل هم‌زمانی فردی (با ردیابی نود مبدأ)، Cooldown و قطع‌کن سراسری ترافیک
     # ---------------------------------------------------------
 
     async def acquire_user_lock(
@@ -655,12 +836,14 @@ class CreditsManager:
     ) -> Tuple[bool, str]:
         if is_admin or not user_id:
             return True, ""
+        self._prune_mem_caches(self.today_str())
         lock_key = f"octa:hd_lock:{user_id}"
-        ok, res = await self._redis_cmd(
+        ok, res, used_idx = await self._redis_cmd_with_node(
             ["SET", lock_key, job_id or "active", "NX", "EX", USER_LOCK_TTL_SEC]
         )
         if ok:
             if res == "OK":
+                self._hd_lock_nodes[user_id] = used_idx
                 return True, ""
             return False, "⏳ شما هم‌اکنون یک دانلود باکیفیت در حال اجرا دارید. لطفاً تا پایان آن صبر کنید یا ابتدا آن را لغو نمایید."
 
@@ -669,25 +852,32 @@ class CreditsManager:
         if existing and existing[1] > now:
             return False, "⏳ شما هم‌اکنون یک دانلود باکیفیت در حال اجرا دارید. لطفاً تا پایان آن صبر کنید."
         self._mem_locks[user_id] = (job_id or "active", now + USER_LOCK_TTL_SEC)
+        self._hd_lock_nodes.pop(user_id, None)
         return True, ""
 
     async def release_user_lock(self, user_id: int, is_admin: bool = False) -> None:
         if is_admin or not user_id:
             return
         self._mem_locks.pop(user_id, None)
-        await self._redis_cmd(["DEL", f"octa:hd_lock:{user_id}"])
+        node_idx = self._hd_lock_nodes.pop(user_id, None)
+        await self._redis_cmd_with_node(
+            ["DEL", f"octa:hd_lock:{user_id}"],
+            preferred_idx=node_idx,
+        )
 
     async def acquire_general_lock(
         self, user_id: int, job_id: str, is_admin: bool = False
     ) -> Tuple[bool, str]:
         if is_admin or not user_id:
             return True, ""
+        self._prune_mem_caches(self.today_str())
         lock_key = f"octa:dl_lock:{user_id}"
-        ok, res = await self._redis_cmd(
+        ok, res, used_idx = await self._redis_cmd_with_node(
             ["SET", lock_key, job_id or "active", "NX", "EX", GENERAL_LOCK_TTL_SEC]
         )
         if ok:
             if res == "OK":
+                self._gen_lock_nodes[user_id] = used_idx
                 return True, ""
             return False, "⏳ یک لینک دیگر برای شما در حال دانلود است؛ لطفاً چند لحظه تا پایان آن صبر کنید."
 
@@ -696,13 +886,18 @@ class CreditsManager:
         if existing and existing[1] > now:
             return False, "⏳ یک لینک دیگر برای شما در حال دانلود است؛ لطفاً چند لحظه تا پایان آن صبر کنید."
         self._mem_gen_locks[user_id] = (job_id or "active", now + GENERAL_LOCK_TTL_SEC)
+        self._gen_lock_nodes.pop(user_id, None)
         return True, ""
 
     async def release_general_lock(self, user_id: int, is_admin: bool = False) -> None:
         if is_admin or not user_id:
             return
         self._mem_gen_locks.pop(user_id, None)
-        await self._redis_cmd(["DEL", f"octa:dl_lock:{user_id}"])
+        node_idx = self._gen_lock_nodes.pop(user_id, None)
+        await self._redis_cmd_with_node(
+            ["DEL", f"octa:dl_lock:{user_id}"],
+            preferred_idx=node_idx,
+        )
 
     async def check_cooldown(self, user_id: int, is_admin: bool = False) -> Tuple[bool, int]:
         if is_admin or not user_id:
@@ -729,12 +924,14 @@ class CreditsManager:
         settings = await self.get_settings()
         if settings.cooldown_sec <= 0:
             return
+        self._prune_mem_caches(self.today_str())
         cd_key = f"octa:hd_cd:{user_id}"
         self._mem_cooldowns[user_id] = time.time() + int(settings.cooldown_sec)
         await self._redis_cmd(["SET", cd_key, "1", "EX", int(settings.cooldown_sec)])
 
     async def get_global_daily_mb_used(self) -> int:
         date_str = self.today_str()
+        self._prune_mem_caches(date_str)
         key = f"octa:hd_global_mb:{date_str}"
         ok, raw = await self._redis_cmd(["GET", key])
         if ok:
@@ -758,11 +955,16 @@ class CreditsManager:
         if mb <= 0:
             return await self.get_global_daily_mb_used()
         date_str = self.today_str()
+        self._prune_mem_caches(date_str)
         key = f"octa:hd_global_mb:{date_str}"
-        ok, new_val = await self._redis_cmd(["INCRBY", key, mb])
+        ok, new_val, used_idx = await self._redis_cmd_with_node(["INCRBY", key, mb])
         if ok:
-            await self._redis_cmd(["EXPIRE", key, DAILY_KEY_EXPIRE_SEC])
-            return int(new_val or 0)
+            total_mb = int(new_val or 0)
+            if total_mb == mb:
+                await self._redis_cmd_with_node(
+                    ["EXPIRE", key, DAILY_KEY_EXPIRE_SEC], preferred_idx=used_idx
+                )
+            return total_mb
         self._mem_global_mb[key] = int(self._mem_global_mb.get(key, 0)) + mb
         return self._mem_global_mb[key]
 
@@ -938,7 +1140,7 @@ class CreditsManager:
             ]
         ]
 
-        # برای مقادیر با بازه گسترده، دکمه جهش سریع (۳ برابری) هم اضافه می‌کنیم
+        # برای مقادیر با بازه گسترده، دکمه جهش سریع (۳ یا ۴ برابری) هم اضافه می‌کنیم
         if (max_v - min_v) >= (step * 6):
             big_mult = 4 if (max_v - min_v) >= (step * 12) else 3
             big_step = step * big_mult
