@@ -1171,7 +1171,7 @@ async def resolve_and_download_music(
 
     artist_tokens = _extract_tokens(clean_artist, drop_stopwords=True)
     title_tokens = _extract_tokens(clean_title, drop_stopwords=True) or _extract_tokens(query_text, drop_stopwords=True)
-    is_iranian = _looks_iranian_track(clean_artist, clean_title, query_text)
+    is_iranian = _looks_iranian_track(clean_artist, clean_title, f"{query_text} {raw_query}")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="octa_mus_", dir=str(temp_store.base_dir)))
     try:
@@ -1183,8 +1183,15 @@ async def resolve_and_download_music(
 
             # لایه ۱ (برای آهنگ‌های ایرانی — فارسی یا فینگلیش): اسکرپ موازی سایت‌های معتبر فارسی
             if is_iranian and SERPER_API_KEYS:
+                fa_raw = re.sub(
+                    r"^(?:دانلود\s*(?:آهنگ|اهنگ|موزیک|ترانه)\s*)",
+                    "",
+                    (raw_query or "").strip(),
+                    flags=re.IGNORECASE,
+                ).strip()
+                serper_q = fa_raw if (fa_raw and _PERSIAN_CHAR_RE.search(fa_raw)) else query_text
                 serper_hit = await _download_via_serper_parallel(
-                    query=query_text,
+                    query=serper_q,
                     artist_tokens=artist_tokens,
                     title_tokens=title_tokens,
                     is_persian_site=True,
