@@ -6,10 +6,10 @@
 نسخه پرسرعت و ضد-خطا:
 1. استخراج مسابقه‌ای موازی (First-Wins Racing) برای ریلزهای اینستاگرام + استخراج تنبل کپشن (Lazy Caption)
 2. حذف کامل HEAD Probe اضافی برای لینک‌های CDN شناخته‌شده در حالت استاندارد (کاهش ۵۰۰ تا ۹۰۰ms)
-3. کش ۳۰ دقیقه‌ای لینک مستقیم ویدیو در RAM جهت حذف استخراج مجدد هنگام کلیک «تشخیص موزیک»
-4. حذف قطعی باگ موزیک رندوم (حذف تبدیل مکالمه عادی به شعر؛ تشخیص صرفاً با اثرانگشت صوتی Shazam/ACRCloud)
-5. برش سریع ۶ ثانیه‌ای ffmpeg + استخراج شناسه یکتای shazam_key جهت تطابق آنی با آرشیو دائمی موزیک
-6. پشتیبانی کامل از تلاش مجدد هوشمند ۳ مرحله‌ای (اسکن پنجره‌های زمانی مختلف + لیست سیاه ترک‌های ردشده)
+3. کش ۳۰ دقیقه‌ای لینک مستقیم ویدیو در RAM با ابطال خودکار در صورت انقضای لینک CDN
+4. تشخیص فوری عبور فایل از سقف ۵۰ مگابایت (_FileTooLargeError) جهت ارجاع قطعی به Octa-BigSize-Uploader
+5. تفکیک کامل خطای دسترسی به منبع (source_failed) از نبود موزیک جهت فعال شدن واقعی لایه پشتیبان دانلود آفلاین
+6. نوشتن اتمیک فایل‌های کوکی، هدر مرورگر پیش‌فرض در ffmpeg و تلاش مجدد هوشمند ۳ مرحله‌ای
 """
 
 from __future__ import annotations
@@ -79,6 +79,12 @@ _MEDIA_SRC_CACHE_MAX = 400
 _media_source_cache: OrderedDict[str, Tuple[Dict[str, Any], float]] = OrderedDict()
 
 
+def _fire_bg(coro: Any) -> None:
+    """اجرای تسک پس‌زمینه سبک با بلعیدن ایمن استثناهای احتمالی."""
+    task = asyncio.create_task(coro)
+    task.add_done_callback(lambda t: t.exception() if not t.cancelled() and t.exception() else None)
+
+
 def _cache_video_source(url_hash: str, slide: "MediaSlide", platform: str, canonical: str) -> None:
     if not url_hash or slide.media_type != "video" or not slide.direct_url:
         return
@@ -141,6 +147,10 @@ class DownloadCancelledError(Exception):
 
 class _ThrottledDownloadError(Exception):
     """پرتاب می‌شود زمانی که سرعت دانلود یک پروفایل بیش از چند ثانیه زیر 120KB/s بماند."""
+
+
+class _FileTooLargeError(Exception):
+    """پرتاب می‌شود زمانی که حجم واقعی ویدیو در حین دانلود از سقف ۵۰ مگابایت عبور کند."""
 
 
 @dataclass
@@ -648,6 +658,7 @@ class RecognizedTrack:
     cover_url: str = ""
     shazam_url: str = ""
     same_as_excluded: bool = False
+    source_failed: bool = False
     error: str = ""
 
     def track_signature(self) -> str:
@@ -912,16 +923,20 @@ def detect_platform(url: str) -> str:
 
 
 def _write_cookie_file(name: str, b64_content: str) -> Optional[str]:
+    """نوشتن اتمیک فایل کوکی برای جلوگیری از تداخل هم‌زمانی پس از Cold Start روی Serverless."""
     if not b64_content:
         return None
     target = temp_store.base_dir / f"cookies_{name}.txt"
     if target.exists() and target.stat().st_size > 20:
         return str(target)
+    tmp_path = temp_store.base_dir / f"cookies_{name}_{uuid.uuid4().hex[:8]}.tmp"
     try:
         raw = base64.b64decode(b64_content.strip())
-        target.write_bytes(raw)
+        tmp_path.write_bytes(raw)
+        os.replace(tmp_path, target)
         return str(target)
     except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
         log.warning("Invalid Base64 cookie for %s: %s", name, exc)
         return None
 
@@ -3304,7 +3319,7 @@ async def extract_social_media(
         )
 
     # ذخیره غیرمسدودکننده متادیتا در پس‌زمینه برای حداکثر سرعت تحویل ویدیو
-    asyncio.create_task(redis_pool.save_social_meta(url_hash, meta_updates))
+    _fire_bg(redis_pool.save_social_meta(url_hash, meta_updates))
     return result
 
 
@@ -3485,6 +3500,10 @@ def _ytdlp_download_file_sync(
                     tot = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
                     spd = float(d.get("speed") or 0.0)
 
+                    # تشخیص فوری عبور فایل از سقف ۵۰ مگابایت روی اولین چانک جهت ارجاع قطعی به MTProto
+                    if dl > max_bytes or (tot > 0 and tot > max_bytes):
+                        raise _FileTooLargeError(f"SIZE_EXCEEDED:{max(dl, tot)}")
+
                     if (
                         platform == "youtube"
                         and has_more_attempts
@@ -3559,7 +3578,6 @@ def _ytdlp_download_file_sync(
                     "format": active_fmt,
                     "merge_output_format": "mp4",
                     "outtmpl": output_template,
-                    "max_filesize": max_bytes,
                     "progress_hooks": [_progress_hook],
                     "postprocessor_hooks": [_pp_hook],
                 }
@@ -3580,6 +3598,9 @@ def _ytdlp_download_file_sync(
                     if mp4_p.exists() and mp4_p.stat().st_size > 1024:
                         return mp4_p
             except DownloadCancelledError:
+                _cleanup_temp_stem(output_template)
+                raise
+            except _FileTooLargeError:
                 _cleanup_temp_stem(output_template)
                 raise
             except _ThrottledDownloadError:
@@ -3649,6 +3670,10 @@ async def _download_youtube_direct_av(
                             total_len = int(cl)
                             prog[tot_key] = total_len
 
+                    # توقف آنی در لحظه کشف حجم کل بالای سقف مجاز پیش از مصرف پهنای باند
+                    if (prog["v_tot"] + prog["a_tot"]) > max_allowed:
+                        raise ValueError("FILE_TOO_LARGE")
+
                     got_in_range = 0
                     async for data in resp.aiter_bytes(chunk_size=131072):
                         if job_id and job_registry.is_cancelled(job_id):
@@ -3666,7 +3691,7 @@ async def _download_youtube_direct_av(
                             if both_totals_known
                             else max(int(slide.size_bytes or 0), prog["v_tot"] + prog["a_tot"])
                         )
-                        if cur_dl > max_allowed:
+                        if cur_dl > max_allowed or (prog["v_tot"] + prog["a_tot"]) > max_allowed:
                             raise ValueError("FILE_TOO_LARGE")
 
                         now = time.monotonic()
@@ -3743,6 +3768,10 @@ async def _download_youtube_direct_av(
         )
         await asyncio.wait_for(proc.communicate(), timeout=45.0)
         if proc.returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 2048:
+            if out_mp4.stat().st_size > max_allowed:
+                out_mp4.unlink(missing_ok=True)
+                slide.too_large = True
+                return None
             return out_mp4
         return None
     except DownloadCancelledError:
@@ -3810,6 +3839,8 @@ async def download_slide_to_temp(
                         if "text/html" not in ct:
                             cl = resp.headers.get("content-length")
                             total_expected = int(cl) if (cl and cl.isdigit()) else int(slide.size_bytes or 0)
+                            if total_expected > max_allowed:
+                                raise ValueError("FILE_TOO_LARGE")
                             written = 0
                             async with aiofiles.open(tmp_path, "wb") as f:
                                 async for chunk in resp.aiter_bytes(chunk_size=131072):
@@ -3869,19 +3900,26 @@ async def download_slide_to_temp(
 
         if not downloaded_ok and fallback_page_url and slide.media_type == "video":
             tmpl = str(temp_store.base_dir / f"{fid}.%(ext)s")
-            yt_path = await asyncio.to_thread(
-                _ytdlp_download_file_sync,
-                fallback_page_url,
-                tmpl,
-                platform,
-                slide.format_selector,
-                quality,
-                job_id,
-                q_label,
-                max_allowed,
-                slide.source_profile,
-                int(slide.quality_height or slide.height or 0),
-            )
+            try:
+                yt_path = await asyncio.to_thread(
+                    _ytdlp_download_file_sync,
+                    fallback_page_url,
+                    tmpl,
+                    platform,
+                    slide.format_selector,
+                    quality,
+                    job_id,
+                    q_label,
+                    max_allowed,
+                    slide.source_profile,
+                    int(slide.quality_height or slide.height or 0),
+                )
+            except _FileTooLargeError:
+                _cleanup_temp_stem(tmpl)
+                tmp_path.unlink(missing_ok=True)
+                slide.too_large = True
+                return None
+
             if yt_path and yt_path.exists():
                 if yt_path.stat().st_size > max_allowed:
                     yt_path.unlink(missing_ok=True)
@@ -4382,7 +4420,7 @@ async def _extract_audio_sample_ffmpeg(
     duration_sec: int = 10,
     extra_headers: Optional[Dict[str, str]] = None,
 ) -> bool:
-    """استخراج برش صوتی دقیق با ffmpeg برای اثرانگشت صوتی Shazam."""
+    """استخراج برش صوتی دقیق با ffmpeg برای اثرانگشت صوتی Shazam (همراه با هدر مرورگر پیش‌فرض)."""
     cmd: List[str] = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-probesize", "1000000",
@@ -4390,8 +4428,9 @@ async def _extract_audio_sample_ffmpeg(
     ]
 
     is_http = source_input.startswith(("http://", "https://"))
-    if is_http and extra_headers:
-        header_lines = "".join(f"{k}: {v}\r\n" for k, v in extra_headers.items())
+    if is_http:
+        merged_headers = {"User-Agent": DEFAULT_BROWSER_UA, **(extra_headers or {})}
+        header_lines = "".join(f"{k}: {v}\r\n" for k, v in merged_headers.items() if v)
         if header_lines:
             cmd.extend(["-headers", header_lines])
 
@@ -4541,11 +4580,12 @@ async def recognize_music_from_source(
 ) -> RecognizedTrack:
     """
     تشخیص دقیق موزیک صرفاً با اثرانگشت صوتی (Shazam و در صورت تنظیم ACRCloud).
-    هیچ‌گاه صدای مکالمه عادی را به‌عنوان شعر به موتور جستجو نمی‌فرستد (رفع قطعی باگ موزیک رندوم).
+    در صورت ناتوانی ffmpeg در خواندن لینک مستقیم، source_failed=True برمی‌گرداند تا لایه پشتیبان فعال شود.
     """
     excl = {s.strip().lower() for s in (excluded_tracks or set()) if s}
     windows = _compute_scan_windows(duration_hint, retry_step)
     fallback_same_track: Optional[RecognizedTrack] = None
+    clips_extracted = 0
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="octa_rec_", dir=str(temp_store.base_dir)))
     try:
@@ -4570,6 +4610,7 @@ async def recognize_music_from_source(
                 if not ok:
                     continue
 
+                clips_extracted += 1
                 found = await _recognize_with_shazam(clip_path)
                 if not found:
                     found = await _recognize_with_acrcloud(clip_path)
@@ -4581,7 +4622,7 @@ async def recognize_music_from_source(
 
                     if not is_excluded:
                         if url_hash:
-                            asyncio.create_task(
+                            _fire_bg(
                                 redis_pool.save_social_meta(
                                     url_hash,
                                     {
@@ -4597,8 +4638,6 @@ async def recognize_music_from_source(
                             )
                         return found
 
-                    # همان ترک قبلی دوباره شناخته شد؛ نگه می‌داریم تا اگر پنجره بعدی ترک جدیدی نیافت،
-                    # music_engine سراغ فایل MP3 جایگزین برای همین نام آهنگ برود
                     if fallback_same_track is None:
                         found.same_as_excluded = True
                         fallback_same_track = found
@@ -4606,8 +4645,16 @@ async def recognize_music_from_source(
         if fallback_same_track is not None:
             return fallback_same_track
 
+        if clips_extracted == 0:
+            return RecognizedTrack(
+                ok=False,
+                source_failed=True,
+                error="دسترسی مستقیم به جریان صوتی این لینک ناموفق بود.",
+            )
+
         return RecognizedTrack(
             ok=False,
+            source_failed=False,
             error="موزیک مشخصی در این ویدیو شناسایی نشد (ممکن است فقط مکالمه باشد یا آهنگ شناخته‌شده‌ای در پس‌زمینه نداشته باشد).",
         )
     finally:
@@ -4623,9 +4670,9 @@ async def recognize_music_for_social_url(
 ) -> RecognizedTrack:
     """
     شناسایی فوق‌سریع موزیک روی لینک شبکه اجتماعی:
-    ۱) در تلاش اولیه (retry_step==0 و force_audio_scan==False) از متادیتای کش‌شده استفاده می‌کند.
-    ۲) در صورت وجود لینک ویدیو در کش RAM (_media_source_cache)، بدون استخراج مجدد لینک، مستقیم Shazam می‌زند (~۱.۵s).
-    ۳) در تلاش‌های مجدد (retry_step >= 1)، متادیتای قبلی نادیده گرفته شده و پنجره‌های زمانی دیگر اسکن می‌شوند.
+    ۱) در تلاش اولیه از متادیتای کش‌شده استفاده می‌کند.
+    ۲) اگر لینک ویدیو در کش RAM موجود باشد، مستقیم Shazam می‌زند و در صورت انقضا (source_failed)، کش را پاک و بازاستخراج می‌کند.
+    ۳) اگر استریم مستقیم با ffmpeg شکست بخورد (مثل تیک‌تاک یا لینک‌های محدود)، خودکار سراغ download_slide_to_temp می‌رود.
     """
     canonical = normalize_social_url(raw_url)
     url_hash = compute_url_hash(canonical)
@@ -4644,7 +4691,7 @@ async def recognize_music_for_social_url(
                 cover_url=str(meta.get("music_cover") or ""),
             )
 
-    # میان‌بُر فوق‌سریع: اگر لینک مستقیم ویدیو در کش ۳۰ دقیقه‌ای رم موجود باشد، اصلاً دوباره استخراج نکن!
+    # میان‌بُر فوق‌سریع کش ۳۰ دقیقه‌ای رم (با پاک‌سازی خودکار در صورت انقضای لینک CDN)
     cached_src = _get_cached_video_source(url_hash)
     if cached_src and cached_src.get("direct_url"):
         fast_res = await recognize_music_from_source(
@@ -4657,8 +4704,9 @@ async def recognize_music_for_social_url(
         )
         if fast_res.ok:
             return fast_res
-        # اگر لینک CDN هنوز زنده بوده ولی هیچ آهنگی در ویدیو پیدا نشده، سریع نتیجه را برگردان
-        if "شناسایی نشد" in fast_res.error and not is_retry:
+        if fast_res.source_failed:
+            _media_source_cache.pop(url_hash, None)
+        elif not is_retry:
             return fast_res
 
     extracted = await extract_social_media(canonical)
@@ -4691,11 +4739,10 @@ async def recognize_music_for_social_url(
             retry_step=retry_step,
             excluded_tracks=excl,
         )
-        if res.ok:
-            return res
-        if "شناسایی نشد" in res.error:
+        if res.ok or not res.source_failed:
             return res
 
+    # پشتیبان واقعی: دانلود فایل ویدیو به /tmp و اسکن آفلاین (در صورت شکست استریم مستقیم ffmpeg)
     rec = await download_slide_to_temp(
         target_slide, fallback_page_url=canonical, platform=extracted.platform
     )
