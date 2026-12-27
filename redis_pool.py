@@ -514,6 +514,12 @@ class MultiAccountRedisPool:
 
     async def delete_key(self, key: str, use_core: bool = False) -> bool:
         self._ram.remove(key)
+        if self._core and self._pool and not use_core:
+            (ok_pool, _), (ok_core, _, _) = await asyncio.gather(
+                self.execute(["DEL", key], route_key=key, use_core=False),
+                self._send_command(self._core, ["DEL", key]),
+            )
+            return bool(ok_pool or ok_core)
         ok, _ = await self.execute(["DEL", key], route_key=key, use_core=use_core)
         return ok
 
