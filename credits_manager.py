@@ -228,7 +228,7 @@ class CreditsManager:
         self._http: Optional[httpx.AsyncClient] = None
         self._http_loop_id: Optional[int] = None
         self._endpoints: List[Tuple[str, str]] = []
-        self._active_idx: int = 0
+        self._endpoint_cooldowns: Dict[int, float] = {}
 
         self._cached_settings: CreditSettings = build_default_settings()
         self._cache_loaded_at: float = 0.0
@@ -265,15 +265,34 @@ class CreditsManager:
             self._endpoints = _discover_upstash_endpoints()
         return self._endpoints
 
+    @staticmethod
+    def _is_quota_err(status_code: int, text: str) -> bool:
+        if status_code in (402, 429):
+            return True
+        low = (text or "").lower()
+        return any(
+            k in low
+            for k in ("max requests", "limit exceeded", "quota", "rate limit", "too many requests", "over limit")
+        )
+
     async def _redis_cmd(self, cmd: List[Any]) -> Tuple[bool, Any]:
+        """اولویت همیشگی با اکانت Core (اندیس ۰) و Fallback موقت روی Extra فقط هنگام Cooldown کوتاه."""
         endpoints = self._ensure_endpoints()
         if not endpoints:
             return False, None
 
         client = self._get_http()
-        total = len(endpoints)
-        for offset in range(total):
-            idx = (self._active_idx + offset) % total
+        now = time.monotonic()
+        indices = list(range(len(endpoints)))
+        ready = [i for i in indices if self._endpoint_cooldowns.get(i, 0.0) <= now]
+        cooling = sorted(
+            (i for i in indices if self._endpoint_cooldowns.get(i, 0.0) > now),
+            key=lambda i: (self._endpoint_cooldowns.get(i, 0.0), i),
+        )
+        # همیشه ابتدا نودهای آماده به ترتیب اولویت (Core=0 اول) و در صورت اختلال همگی، نزدیک‌ترین به آزادشدن
+        order = ready if ready else cooling
+
+        for idx in order:
             url, token = endpoints[idx]
             try:
                 resp = await client.post(
@@ -288,10 +307,19 @@ class CreditsManager:
                 if resp.status_code == 200:
                     data = resp.json()
                     if isinstance(data, dict) and not data.get("error"):
-                        self._active_idx = idx
+                        self._endpoint_cooldowns.pop(idx, None)
                         return True, data.get("result")
+                    err_txt = str((data or {}).get("error") or "")
+                    cd = 1800.0 if self._is_quota_err(200, err_txt) else 45.0
+                    self._endpoint_cooldowns[idx] = time.monotonic() + cd
+                    log.warning("Credits Redis endpoint #%d error (cd=%ds): %s", idx, int(cd), err_txt[:120])
+                else:
+                    cd = 1800.0 if self._is_quota_err(resp.status_code, resp.text) else 45.0
+                    self._endpoint_cooldowns[idx] = time.monotonic() + cd
+                    log.warning("Credits Redis endpoint #%d HTTP %d (cd=%ds)", idx, resp.status_code, int(cd))
             except Exception as exc:
-                log.debug("Upstash endpoint #%d error: %s", idx, exc)
+                self._endpoint_cooldowns[idx] = time.monotonic() + 45.0
+                log.debug("Upstash endpoint #%d error (cd=45s): %s", idx, exc)
                 continue
         return False, None
 
